@@ -19,10 +19,12 @@ jobs:
       - uses: actions/checkout@v4
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y fontconfig
-      - run: rustup update stable
-      - run: rustup component add clippy
+      # The version whose lints the code is checked with. A newer one may know more, and warnings are errors here.
+      - run: rustup toolchain install 1.93.1 --profile minimal --component clippy
+      - run: rustup default 1.93.1
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - timeout-minutes: 30
+        run: cargo test --workspace --locked
 
   # What the rule of main waits for, so that it needs no change when a system is added.
   success:
