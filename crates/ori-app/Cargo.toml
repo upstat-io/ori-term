@@ -1,0 +1,77 @@
+[package]
+name = "ori-app"
+description = "The terminal: windows, input and the wiring of everything below."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ori-term"
+path = "src/main.rs"
+
+[dependencies]
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+accesskit = "0.25.2"
+anyhow.workspace = true
+base64.workspace = true
+ori-api = { path = "../ori-api" }
+ori-config = { path = "../ori-config" }
+ori-core = { path = "../ori-core" }
+ori-daemon = { path = "../ori-daemon" }
+ori-lua = { path = "../ori-lua" }
+ori-mcp = { path = "../ori-mcp" }
+ori-mux = { path = "../ori-mux" }
+ori-pty = { path = "../ori-pty" }
+ori-render = { path = "../ori-render" }
+ori-theme = { path = "../ori-theme" }
+ori-tmux = { path = "../ori-tmux" }
+# Pictures need the first and the watch on files the second, so both are there anyway.
+flate2 = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+ori-ui = { path = "../ori-ui" }
+ori-vt = { path = "../ori-vt" }
+serde.workspace = true
+serde_json.workspace = true
+softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
+# Without the title bar it would draw itself: building that takes longer than
+# opening the window, even for a window that has none.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
+
+unicode-segmentation.workspace = true
+sha2 = { version = "0.11", default-features = false }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+accesskit_unix = "0.24.2"
+# The window library uses the same, and shares its connection.
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+wl-clipboard-rs = "0.9.5"
+# The window library has it too, and only on its own connection can it let go of the pointer.
+x11-dl = "2.21"
+x11rb = { version = "0.13", default-features = false, features = ["cursor", "resource_manager", "shape"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSButton", "NSColor", "NSControl", "NSEvent", "NSGraphics", "NSMenu", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSTitlebarAccessoryViewController", "NSToolbar", "NSTrackingArea", "NSView", "NSViewController", "NSWindow", "NSWorkspace", "libc", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSDictionary", "NSGeometry", "NSKeyValueObserving", "NSNotification", "NSNotificationQueue", "NSObject", "NSError", "NSOperation", "NSSet", "NSString", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-foundation"] }
+
+[target.'cfg(windows)'.dependencies]
+# The drawing library has the same.
+windows = { version = "0.62", default-features = false, features = ["std", "Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_System_SystemInformation"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+title = "Vim and pane navigation"
+description = "Uses one set of keys to move through vim or neovim splits and into neighboring panes. Inspired by vim-tmux-navigator (https://github.com/christoomey/vim-tmux-navigator)."
+version = "1.0.0"
+api = 1
+rights = []
+events = ["pane.variable_changed"]

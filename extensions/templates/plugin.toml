@@ -1,0 +1,38 @@
+title = "Project setups"
+description = "Opens a project with all its tabs, panes, and programs at once, or shows it if already open. Inspired by tmuxinator (https://github.com/tmuxinator/tmuxinator)."
+version = "1.0.0"
+api = 1
+rights = []
+optional = ["processes"]
+
+[[commands]]
+id = "templates.open"
+title = "Open tabs from a project template"
+category = "Tabs"
+arguments = [{ name = "name", kind = { type = "text" }, default = "", help = "Name of the project template to open. If left out, a list of templates is shown." }]
+
+[[settings]]
+id = "templates.list"
+title = "Project templates"
+help = "Easier to edit in the settings file"
+docs = "Each entry has a name, a folder, and tabs with panes. Easiest to edit in the settings file."
+page = "Shell/Templates"
+default = {}
+
+[settings.kind]
+type = "map"
+
+[settings.kind.of]
+type = "record"
+fields = [
+    { name = "directory", kind = { type = "text" }, help = "Folder for the whole project." },
+    { name = "tabs", kind = { type = "list", of = { type = "record", fields = [
+        { name = "name", kind = { type = "text" }, default = "", help = "Name of the tab." },
+        { name = "panes", kind = { type = "list", of = { type = "record", fields = [
+            { name = "command", kind = { type = "list", of = { type = "text" } }, default = [], help = "Program and arguments to run. Runs the shell if empty." },
+            { name = "directory", kind = { type = "text" }, default = "", help = "Folder for this pane, relative to the project folder." },
+            { name = "side", kind = { type = "choice", options = ["right", "down", "left", "up"] }, default = "right", help = "Position relative to the previous pane. Ignored for the first pane." },
+            { name = "of", kind = { type = "integer", min = 0, max = 100 }, default = 0, help = "Pane number to place this next to, starting at 1. Defaults to the previous pane." },
+        ] } }, default = [], help = "Panes in this tab. Opens one pane with the shell if empty." },
+    ] } }, help = "" },
+]

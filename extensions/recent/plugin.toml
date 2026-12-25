@@ -1,0 +1,22 @@
+title = "Recent tab switcher"
+description = "Jumps back to the previous tab and lists all tabs with the most recently used first. Inspired by iTerm2 (https://iterm2.com/python-api/examples/mrutabs.html)."
+version = "1.0.0"
+api = 1
+rights = []
+events = ["tab.opened"]
+
+[[commands]]
+id = "recent.last"
+title = "Switch to last used tab"
+category = "Tabs"
+
+[[commands]]
+id = "recent.switch"
+title = "Step through tabs by recent use"
+category = "Tabs"
+arguments = [{ name = "back", kind = { type = "bool" }, default = false, help = "Step through tabs in reverse order." }]
+
+[[commands]]
+id = "recent.open"
+title = "Show tabs by recent use"
+category = "Tabs"

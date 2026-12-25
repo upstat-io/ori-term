@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.elucidsoft.ori-term</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>Ori Term</name>
+  <summary>Terminal with tabs, split panes, and a settings window</summary>
+  <description>
+    <p>A terminal that uses your GPU to draw windows, tabs, and split or floating panes. Customize it in the settings window or a settings file, and add features with plugins.</p>
+  </description>
+  <launchable type="desktop-id">ori-term.desktop</launchable>
+  <provides><binary>ori-term</binary></provides>
+  <categories><category>System</category><category>TerminalEmulator</category></categories>
+  <content_rating type="oars-1.1"/>
+</component>

@@ -1,6 +1,0 @@
-[terminal]
-cols = 120
-rows = 40
-
-[setup]
-pre_feed = ["\\x1b[?40h"]

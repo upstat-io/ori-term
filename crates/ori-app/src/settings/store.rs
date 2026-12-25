@@ -1,0 +1,696 @@
+//! The file the settings are kept in, what is wrong with it, and what follows from it.
+
+use super::now::{Columns, Half, Now, Profile, feature, resolve, value};
+use crate::bindings::{self, Binding};
+use crate::commands::Handler;
+use crate::features;
+use crate::highlights::{self, Rule};
+use crate::manifest;
+use crate::modes::{self, Mode};
+use crate::pane::Rules;
+use crate::theme::{self, Theme};
+use ori_config::{Change, Gathered, Problem, Settings, Watch};
+use ori_core::{Registry, Values};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// How often commands came or went, the person's keys, whether ours count, and those of ours
+/// that do not.
+type AboutKeys = (u64, Values, bool, Vec<String>);
+
+/// What was made of settings, with those that it was made of. Reading the file again is mostly
+/// about something else, and making the keys and modes anew was most of what that cost.
+struct Kept<From, Made>(Option<(From, Made)>);
+
+impl<From: PartialEq, Made> Kept<From, Made> {
+    fn of(&mut self, from: From, make: impl FnOnce(&From) -> Made) -> &Made {
+        if self.0.as_ref().is_none_or(|kept| kept.0 != from) {
+            let made = make(&from);
+            self.0 = Some((from, made));
+        }
+        &self.0.as_ref().expect("it is there by now").1
+    }
+}
+
+/// Which setting gives a scheme, of which profile if that has one of its own, and the
+/// scheme's name.
+type Chosen = (&'static str, Option<String>, String);
+
+pub struct Store {
+    pub path: PathBuf,
+    /// The file as it was read last, which may be broken.
+    pub(super) text: String,
+    pub(super) file: Settings,
+    pub now: Now,
+    pub bindings: Vec<Binding>,
+    pub modes: BTreeMap<String, Mode>,
+    pub highlights: Arc<[Rule]>,
+    /// What was wrong with the keys, by the commands there are and the settings about keys.
+    keys: Kept<AboutKeys, Vec<(String, String)>>,
+    /// The same of the modes.
+    moded: Kept<(u64, Values), modes::Problems>,
+    themes: BTreeMap<String, Arc<Theme>>,
+    /// What each profile has of them, and what counts without one.
+    chosen: BTreeMap<Option<String>, Chosen>,
+    /// Files that themes came from.
+    sources: Vec<PathBuf>,
+    /// The files that it takes in.
+    included: Vec<PathBuf>,
+    /// It could be read once.
+    known: bool,
+    pub(super) problems: Vec<Problem>,
+    /// What was changed by hand and is never in the file.
+    said: BTreeMap<String, Value>,
+    /// Changes that count already but are not in the file yet.
+    pub(super) draft: Vec<Change>,
+    /// Whether the desktop is set to light.
+    pub light: bool,
+    /// Its fonts, and by `Font` whether the person chose another.
+    pub fonts: crate::fonts::own::Own,
+    pub chosen_fonts: [bool; 2],
+    /// Colours that are being picked and are in no file, for all that has the scheme of
+    /// this name.
+    pub worn: Option<(String, Arc<Theme>)>,
+    /// Whether those are other ones than what is open shows.
+    pub wears_anew: bool,
+    /// A theme that was not saved when something else took its place.
+    pub unfinished: Option<Box<crate::themes::live::Making>>,
+    watch: Option<Watch>,
+    /// The files of plugins, which are watched too.
+    pub code: Vec<PathBuf>,
+    /// Plugins that may have a table in the file while they are not running.
+    pub absent: Vec<String>,
+    /// The plugins were looked at once.
+    pub settled: bool,
+}
+
+pub fn home() -> Option<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    set("HOME").or_else(|| set("USERPROFILE"))
+}
+
+/// A path with `~` for the person's own directory.
+pub fn expanded(path: &str) -> PathBuf {
+    match path.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\'])) {
+        Some(rest) => home().map_or_else(|| path.into(), |home| home.join(rest.trim_start_matches(['/', '\\']))),
+        None => path.into(),
+    }
+}
+
+/// A name for what an app has that goes by this file. One with settings of its own has its own.
+pub fn beside(settings: &Path, name: &str) -> String {
+    if settings == usual_path() {
+        return name.into();
+    }
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    std::path::absolute(settings).unwrap_or_else(|_| settings.into()).hash(&mut hasher);
+    format!("{name}-{:016x}", hasher.finish())
+}
+
+/// Where the settings are unless the person says otherwise. On a Mac too they are
+/// where people keep those of other programs for the terminal.
+pub fn usual_path() -> PathBuf {
+    let set = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = if cfg!(windows) { set("APPDATA") } else { set("XDG_CONFIG_HOME") };
+    let base = base.or_else(|| home().map(|h| h.join(".config"))).unwrap_or_default();
+    base.join("ori-term").join("settings.toml")
+}
+
+impl Store {
+    pub fn open(path: PathBuf, registry: &Registry<Handler>) -> Self {
+        let file = Settings::default();
+        let now = resolve(registry, &file);
+        let mut store = Self { path, text: String::new(), file, now, bindings: Vec::new(), modes: BTreeMap::new(), highlights: Arc::default(), keys: Kept(None), moded: Kept(None), themes: BTreeMap::new(), chosen: BTreeMap::new(), sources: Vec::new(), included: Vec::new(), known: false, problems: Vec::new(), said: BTreeMap::new(), draft: Vec::new(), light: false, fonts: Default::default(), chosen_fonts: [false; 2], worn: None, wears_anew: false, unfinished: None, watch: None, code: Vec::new(), absent: Vec::new(), settled: false };
+        store.load(registry);
+        store
+    }
+
+    /// Reads the file. One that is broken changes nothing but what is told of it.
+    pub fn load(&mut self, registry: &Registry<Handler>) {
+        self.absent = manifest::installed(&self.plugins()).into_iter().map(|p| p.0).chain(features::NAMES.map(String::from)).collect();
+        let read = ori_config::load(&self.path).and_then(|text| {
+            self.text = ori_config::change(&text.unwrap_or_default(), &self.draft)?;
+            ori_config::gather(&self.path, &self.text, registry, &self.absent, home().as_deref())
+        });
+        match read {
+            Ok(Gathered { settings, problems, files, whole }) => {
+                self.included = files;
+                // One of the others that is half written now is as it was before.
+                if whole || !self.known {
+                    (self.file, self.known) = (settings, true);
+                    self.problems = problems;
+                    self.settle(registry);
+                } else {
+                    self.settle(registry);
+                    self.problems = problems;
+                }
+            }
+            Err(problem) => {
+                // The desktop may have turned light, and at the first reading nothing is there yet.
+                self.settle(registry);
+                self.problems = vec![problem];
+            }
+        }
+        self.follow();
+    }
+
+    /// Changes what only a hand may change. What is taken back is the default again once
+    /// the settings are loaded.
+    pub fn say(&mut self, id: &str, value: Option<Value>) {
+        match value {
+            Some(value) => {
+                self.file.lay(id, value.clone());
+                self.said.insert(id.into(), value);
+            }
+            None => drop(self.said.remove(id)),
+        }
+    }
+
+    pub fn said(&self, id: &str) -> &Value {
+        self.said.get(id).unwrap_or(&Value::Null)
+    }
+
+    /// Works out everything that follows from the file.
+    fn settle(&mut self, registry: &Registry<Handler>) {
+        for (id, value) in &self.said {
+            self.file.lay(id, value.clone());
+        }
+        self.now = resolve(registry, &self.file);
+        self.chosen_fonts = ["text.family", "window.interface_font"].map(|id| !value::<Vec<String>>(registry, &self.file, id, None).is_empty());
+        let styles = &self.now.text.font;
+        if self.chosen_fonts != [false; 2] || !styles.bold.families.is_empty() || !styles.slanted.families.is_empty() {
+            self.fonts.named.begin(self.state().join("chosen-fonts"), crate::system::font_rules);
+        }
+        self.fonts.named.dress(&mut self.now.text);
+        self.fonts.dress(&mut self.now.text, self.chosen_fonts);
+        let mut wrong: Vec<(Vec<String>, String)> = Vec::new();
+        let path = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        if let Some(name) = self.now.profile.take_if(|name| !self.file.profiles().any(|p| p == name)) {
+            wrong.push((path(&["app", "profile"]), format!("Profile `{name}` does not exist. Choose an existing profile or create it first.")));
+        }
+        if self.now.place.is_none() {
+            let place: String = value(registry, &self.file, "window.place", None);
+            wrong.push((path(&["window", "place"]), format!("Window position `{place}` is not recognized. Use `center`, two whole numbers with a comma (`100,50`), or leave it empty.")));
+        }
+        let features: BTreeMap<String, u32> = value(registry, &self.file, "text.features", None);
+        for name in features.keys().filter(|name| feature(name).is_none()) {
+            wrong.push((path(&["text", "features", name]), format!("Font feature `{name}` has the wrong format. Use exactly four characters, with letters and digits only.")));
+        }
+        let own: Values = value(registry, &self.file, "input.keys", None);
+        let (ours, unbound): (bool, Vec<String>) = (value(registry, &self.file, "input.default_keys", None), value(registry, &self.file, "input.unbound", None));
+        for id in unbound.iter().filter(|id| registry.command(id).is_err()) {
+            wrong.push((path(&["input", "unbound"]), format!("No action has the ID `{id}`. Check the action ID.")));
+        }
+        let bad = self.keys.of((registry.commands_changed(), own, ours, unbound), |(_, own, ours, unbound)| {
+            let (bindings, bad) = bindings::all(registry, own, *ours, unbound);
+            self.bindings = bindings;
+            bad
+        });
+        wrong.extend(bad.iter().map(|(keys, what)| (path(&["input", "keys", keys]), what.clone())));
+        let bad = self.moded.of((registry.commands_changed(), value(registry, &self.file, "input.modes", None)), |(_, given)| {
+            let (modes, bad) = modes::read_all(registry, given);
+            self.modes = modes;
+            bad
+        });
+        wrong.extend(bad.iter().map(|(at, what)| (path(&["input", "modes"]).into_iter().chain(at.iter().cloned()).collect(), what.clone())));
+
+        let (highlights, bad) = highlights::read(&value(registry, &self.file, "text.highlights", None));
+        self.highlights = highlights;
+        wrong.extend(bad.into_iter().map(|(name, what)| (path(&["text", "highlights", &name]), what)));
+
+        let before = std::mem::take(&mut self.themes);
+        self.sources.clear();
+        let profiles = std::iter::once(None).chain(self.file.profiles().map(Some));
+        self.chosen = profiles.map(|p| (p.map(String::from), self.choose(registry, p))).collect();
+        for (id, own, name) in self.chosen.values().cloned() {
+            if self.themes.contains_key(&name) {
+                continue;
+            }
+            // One of ours is always the same, and no file can take its name.
+            if let Some(same) = before.get(&name).filter(|_| theme::is_built_in(&name)) {
+                self.themes.insert(name, same.clone());
+                continue;
+            }
+            let found = theme::find(&name, &expanded(&name), &self.themes_folder()).map(|(scheme, source)| {
+                self.sources.extend(source);
+                Arc::new(Theme::from(&scheme))
+            });
+            let theme = found.unwrap_or_else(|why| {
+                let place = own.iter().flat_map(|p| ["profiles", p]).chain(id.split('.')).map(String::from).collect();
+                wrong.push((place, why));
+                // One that was fine a moment ago is half written now.
+                before.get(&name).cloned().unwrap_or_else(|| Arc::new(Theme::built_in()))
+            });
+            self.themes.insert(name, theme);
+        }
+        for (path, what) in wrong {
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            self.problems.push(ori_config::problem_among(&self.text, &self.included, &path, what));
+        }
+        self.problems.sort_by_cached_key(|p| (p.file.clone(), p.line, p.column));
+    }
+
+    /// Settles again after commands or settings came or went with a plugin.
+    pub fn refresh(&mut self, registry: &Registry<Handler>) {
+        if let Ok(Gathered { settings, problems, whole: true, .. }) = ori_config::gather(&self.path, &self.text, registry, &self.absent, home().as_deref()) {
+            (self.file, self.problems) = (settings, problems);
+            self.settle(registry);
+        }
+    }
+
+    /// Calls back when the file or a theme from a file changes. The thread for it
+    /// sleeps until then.
+    pub fn watch(&mut self, changed: impl Fn() + Send + 'static) {
+        match Watch::new(changed) {
+            Ok(watch) => self.watch = Some(watch),
+            Err(error) => eprintln!("ori-term: Changes to the settings file will not be detected: {error}. Reload settings manually after editing."),
+        }
+        self.follow();
+    }
+
+    /// The folder that plugins are put in.
+    pub fn plugins(&self) -> PathBuf {
+        self.path.with_file_name("plugins")
+    }
+
+    /// Where a plugin keeps things.
+    pub fn storage(&self, plugin: &str) -> PathBuf {
+        self.state().join("plugins").join(plugin).with_extension("json")
+    }
+
+    /// Where the app keeps things. That is no part of what the person writes, and so not
+    /// beside it, unless they chose another file for this start.
+    pub fn state(&self) -> PathBuf {
+        let set = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+        let base = if cfg!(windows) { set("LOCALAPPDATA") } else { set("XDG_STATE_HOME") };
+        let usual = base.or_else(|| home().map(|h| h.join(".local/state"))).filter(|_| self.path == usual_path()).map(|b| b.join("ori-term"));
+        usual.unwrap_or_else(|| self.path.with_file_name("state"))
+    }
+
+    /// Whether the file has a table of this name.
+    pub fn mentions(&self, name: &str) -> bool {
+        self.text.contains(name)
+    }
+
+    pub fn follow(&mut self) {
+        let files = std::iter::once(&self.path).chain(&self.included).chain(&self.sources).chain(&self.code).map(PathBuf::as_path);
+        if let Some(watch) = &mut self.watch
+            && let Err(error) = watch.follow(files)
+        {
+            eprintln!("ori-term: Changes to the settings file will not be detected: {error}. Reload settings manually after editing.");
+        }
+    }
+
+    pub fn profile(&self, registry: &Registry<Handler>, name: Option<&str>) -> Profile {
+        let file = &self.file;
+        let directory: Option<String> = value(registry, file, "shell.directory", name);
+        Profile {
+            scrollback: value(registry, file, "scrollback.lines", name),
+            command: value(registry, file, "shell.command", name),
+            directory: directory.map(|d| expanded(&d)),
+            environment: value(registry, file, "shell.environment", name),
+            marks: value(registry, file, "shell.marks", name),
+            host: value::<Option<String>>(registry, file, "shell.host", name).filter(|h| !h.is_empty()),
+        }
+    }
+
+    /// What the terminal of a pane of this profile goes by.
+    pub fn rules(&self, registry: &Registry<Handler>, profile: Option<&str>) -> Rules {
+        Rules {
+            scrollback: value(registry, &self.file, "scrollback.lines", profile),
+            ambiguous_wide: value::<Columns>(registry, &self.file, "text.ambiguous_width", None) == Columns::Two,
+            key_texts: value(registry, &self.file, "input.key_overrides", None),
+            status_lines: value(registry, &self.file, "panes.status_line", None),
+            sums: value(registry, &self.file, "panes.checksums", None),
+        }
+    }
+
+    /// Has a change count that is not to be written yet.
+    pub fn propose(&mut self, change: Change) {
+        self.draft.retain(|c| (&c.id, &c.profile) != (&change.id, &change.profile));
+        self.draft.push(change);
+    }
+
+    /// The text that the file itself gives a setting there.
+    pub fn text_set(&self, registry: &Registry<Handler>, id: &str, profile: Option<&str>) -> Option<String> {
+        self.file.is_set(id, profile).then(|| value::<Option<String>>(registry, &self.file, id, profile)).flatten()
+    }
+
+    /// The folder that themes are put in.
+    pub fn themes_folder(&self) -> PathBuf {
+        self.path.with_file_name("themes")
+    }
+
+    /// The fonts asked for, in order.
+    pub fn families(&self, registry: &Registry<Handler>) -> Vec<String> {
+        value(registry, &self.file, "text.family", None)
+    }
+
+    /// Shells that the person wants in no list.
+    pub fn hidden_shells(&self, registry: &Registry<Handler>) -> Vec<String> {
+        value(registry, &self.file, "shell.hidden", None)
+    }
+
+    /// The names of the themes there are.
+    pub fn schemes(&self) -> Vec<String> {
+        let files = std::fs::read_dir(self.themes_folder()).into_iter().flatten().flatten();
+        let mut names: Vec<_> = files.filter_map(|e| Some(e.path().file_stem()?.to_str()?.to_string())).filter(|n| !n.starts_with('.')).collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names.dedup();
+        theme::built_in_names().map(String::from).chain(names).collect()
+    }
+
+    pub fn profiles(&self) -> impl Iterator<Item = &str> {
+        self.file.profiles()
+    }
+
+    /// The theme of a profile, or of the app without one.
+    pub fn theme(&self, profile: Option<&str>) -> &Arc<Theme> {
+        let name = self.scheme_of(profile).2;
+        self.worn.as_ref().filter(|w| w.0 == name).map_or_else(|| &self.themes[&name], |w| &w.1)
+    }
+
+    /// Where a profile has its scheme from, and its name. One that is not in the file has
+    /// what counts without any.
+    pub fn scheme_of(&self, profile: Option<&str>) -> Chosen {
+        self.chosen.get(&profile.map(String::from)).unwrap_or_else(|| &self.chosen[&None]).clone()
+    }
+
+    /// Looks into the folder of themes for a light half, so it is done once a reading.
+    fn choose(&self, registry: &Registry<Handler>, profile: Option<&str>) -> Chosen {
+        const EVER: &str = "colors.scheme";
+        const LIGHT: &str = "colors.light_scheme";
+        let set = |id: &str| profile.is_some_and(|p| self.file.is_set(id, Some(p)));
+        let own = profile.filter(|_| set(EVER)).map(String::from);
+        let usual: String = value(registry, &self.file, EVER, own.as_deref());
+        if !self.is_light(registry) {
+            return (EVER, own, usual);
+        }
+        // A profile with a scheme of its own keeps it from the light one of all.
+        let from = if set(LIGHT) || set(EVER) { profile } else { None };
+        let light: Option<String> = if from.is_some() && !set(LIGHT) { None } else { value(registry, &self.file, LIGHT, from) };
+        let name = light.unwrap_or_else(|| theme::light_half(&usual, &self.schemes()).cloned().unwrap_or(usual));
+        (LIGHT, from.map(String::from), name)
+    }
+
+    fn is_light(&self, registry: &Registry<Handler>) -> bool {
+        match value(registry, &self.file, "colors.mode", None) {
+            Half::System => self.light,
+            Half::Dark => false,
+            Half::Light => true,
+        }
+    }
+
+    /// Takes back a change that is not to be written, for the one there was before.
+    pub fn take_back(&mut self, id: &str, profile: Option<&str>, before: Option<Change>) {
+        self.draft.retain(|c| (c.id.as_str(), c.profile.as_deref()) != (id, profile));
+        self.draft.extend(before);
+    }
+
+    pub fn drafted(&self, id: &str, profile: Option<&str>) -> Option<&Change> {
+        self.draft.iter().find(|c| (c.id.as_str(), c.profile.as_deref()) == (id, profile))
+    }
+
+    /// The first thing wrong with the file, for the status bar.
+    pub fn problem(&self) -> Option<String> {
+        // Before the plugins were looked at, what is of one of them looks wrong.
+        let first = self.problems.first().filter(|_| self.settled)?;
+        let more = if self.problems.len() > 1 { format!(" (and {} more)", self.problems.len() - 1) } else { String::new() };
+        if first.file.is_some() {
+            return Some(format!("{first}{more}"));
+        }
+        Some(format!("{}, {first}{more}", self.path.file_name().unwrap_or_default().to_string_lossy()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ori_render::text::TextOptions;
+    use std::path::Path;
+    use crate::commands::registry;
+    use crate::window::Spot;
+    use ori_core::Kind;
+    use serde_json::json;
+
+    /// A settings file of its own that goes with the test.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../.local/test").join(format!("settings-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(path.join("themes")).unwrap();
+            Self(path)
+        }
+
+        fn store(&self, text: &str) -> Store {
+            let path = self.0.join("settings.toml");
+            std::fs::write(&path, text).unwrap();
+            Store { settled: true, ..Store::open(path, &registry()) }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn without_a_file_all_is_as_it_was_made() {
+        let (registry, scratch) = (registry(), Scratch::new("none"));
+        let store = Store::open(scratch.0.join("gone.toml"), &registry);
+        assert_eq!((store.now.text.clone(), store.now.text_size, store.now.opening), (TextOptions::default(), 15.0, (100, 34)));
+        assert_eq!((store.problem(), store.bindings.len()), (None, bindings::defaults().len()));
+        // Everything a pane goes by can be read as what it is used as.
+        assert_eq!(store.profile(&registry, None), Profile { scrollback: 10_000, command: vec![], directory: None, environment: BTreeMap::new(), marks: true, host: None });
+        // And the file that people start from says the same.
+        let printed = scratch.store(&ori_config::print(&registry));
+        assert_eq!((&printed.now, &printed.bindings, printed.problem()), (&store.now, &store.bindings, None));
+    }
+
+    #[test]
+    fn a_file_that_is_taken_in_counts_and_what_is_wrong_there_is_told() {
+        let (registry, scratch) = (registry(), Scratch::new("include"));
+        let other = scratch.0.join("other.toml");
+        std::fs::write(&other, "window.rows = 20\nwindow.columns = 90\n").unwrap();
+        let mut store = scratch.store("include = 'other.toml'\nwindow.columns = 80\n");
+        assert_eq!((store.now.opening, store.problem()), ((80, 20), None));
+        assert_eq!(store.included, std::slice::from_ref(&other));
+        // What was fine a moment ago stays while the file is written.
+        std::fs::write(&other, "window.rows = 21\nwindow.").unwrap();
+        store.load(&registry);
+        assert_eq!(store.now.opening, (80, 20));
+        assert!(store.problem().is_some_and(|p| p.starts_with(other.to_str().unwrap())), "{:?}", store.problem());
+        std::fs::write(&other, "window.rows = 22\nwindow.place = 'nowhere'\n").unwrap();
+        store.load(&registry);
+        assert_eq!(store.now.opening, (80, 22));
+        assert_eq!(store.problems.iter().map(|p| (p.file.as_deref(), p.line)).collect::<Vec<_>>(), [(Some(other.as_path()), 2)]);
+        // What the person sets goes into their own file and counts more.
+        store.draft = vec![Change { id: "window.rows".into(), profile: None, value: Some(json!(30)) }];
+        store.load(&registry);
+        assert_eq!(store.now.opening, (80, 30));
+    }
+
+    #[test]
+    fn a_place_that_is_none_is_told_and_leaves_it_to_the_desktop() {
+        let (registry, scratch) = (registry(), Scratch::new("place"));
+        for (text, place) in [("", Some(Spot::Any)), ("center", Some(Spot::Center)), ("100, -50", Some(Spot::At(100, -50))), ("100", None), ("1.5,2", None), ("99999999999,0", None), ("left", None)] {
+            let mut store = scratch.store(&format!("[window]\nrows = 30\nplace = \"{text}\"\n"));
+            store.load(&registry);
+            assert_eq!(store.now.place, place, "{text}");
+            assert_eq!(store.problems.iter().map(|p| p.line).collect::<Vec<_>>(), if place.is_none() { vec![3] } else { vec![] }, "{text}");
+        }
+    }
+
+    /// What follows from the file, to be compared. Only the highlights are left out, which
+    /// cannot be and are read anew each time.
+    fn whole(store: &Store) -> impl PartialEq + std::fmt::Debug + use<> {
+        let themes: BTreeMap<String, Theme> = store.themes.iter().map(|(name, theme)| (name.clone(), Theme::clone(theme))).collect();
+        let modes = format!("{:?}", store.modes);
+        (store.now.clone(), store.bindings.clone(), modes, themes, store.chosen.clone(), store.sources.clone(), store.chosen_fonts, store.problem())
+    }
+
+    fn written(value: &Value) -> String {
+        match value {
+            Value::Object(all) => format!("{{ {} }}", all.iter().map(|(key, value)| format!("{key:?} = {}", written(value))).collect::<Vec<_>>().join(", ")),
+            Value::Array(all) => format!("[{}]", all.iter().map(written).collect::<Vec<_>>().join(", ")),
+            value => value.to_string(),
+        }
+    }
+
+    /// Values other than the usual one, as the file has them.
+    fn others(setting: &ori_core::Setting) -> Vec<Value> {
+        // Some words mean something only here, and some only do something together.
+        let own = match setting.id.as_str() {
+            "colors.scheme" | "colors.light_scheme" => vec![json!("Brutal Light"), json!("mine"), json!("none")],
+            "app.profile" => vec![json!("work"), json!("none")],
+            "text.features" => vec![json!({ "zero": 1 }), json!({ "wrong name": 1 })],
+            "text.highlights" => vec![json!({ "e": { "pattern": "error", "text": "red" } }), json!({ "e": { "pattern": "(" } })],
+            "input.keys" => vec![json!({ "f5": "tab.new" }), json!({ "f5": "no.command" })],
+            "input.unbound" => vec![json!(["tab.new"]), json!(["no.command"])],
+            "input.modes" => vec![json!({ "m": { "keys": { "h": "tab.new" } } }), json!({ "m": { "keys": { "h": "no.command" } } }), json!({ "m": 1 })],
+            _ => vec![],
+        };
+        if !own.is_empty() {
+            return own;
+        }
+        fn of(kind: &Kind) -> Vec<Value> {
+            match kind {
+                Kind::Bool => vec![json!(true), json!(false)],
+                Kind::Integer { min, max } => vec![json!(min), json!(max)],
+                Kind::Number { min, max } => vec![json!(min), json!(max)],
+                Kind::Choice { options } => options.iter().map(|o| json!(o)).collect(),
+                Kind::Optional { of: kind } => of(kind),
+                Kind::List { of: kind } => of(kind).into_iter().map(|v| json!([v])).collect(),
+                Kind::Map { of: kind } => of(kind).into_iter().map(|v| json!({ "one": v })).collect(),
+                _ => vec![json!("one")],
+            }
+        }
+        of(&setting.kind).into_iter().filter(|v| *v != setting.default).collect()
+    }
+
+    /// What is kept from one reading to the next must never be what a fresh start would not
+    /// have, whatever changed and whatever was there before.
+    #[test]
+    fn a_change_leads_where_a_start_with_it_does() {
+        let (registry, scratch) = (registry(), Scratch::new("live"));
+        std::fs::write(scratch.0.join("themes/mine.json"), include_str!("../../../../assets/themes/brutal-light.json")).unwrap();
+        let profile = "[profiles.work.colors]\nscheme = \"Brutal Light\"\n";
+        let path = scratch.0.join("settings.toml");
+        let (mut live, start) = (scratch.store(profile), whole(&scratch.store(profile)));
+        let mut turns = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            live.load(&registry);
+            whole(&live)
+        };
+        let mut all = String::new();
+        for setting in registry.settings_as_declared().into_iter().filter(|s| s.scope != ori_core::SettingScope::Hand) {
+            let others = others(setting);
+            assert!(!others.is_empty(), "{} has no other value here", setting.id);
+            for value in &others {
+                let line = format!("{} = {}\n", setting.id, written(value));
+                let text = line.clone() + profile;
+                let now = turns(&text);
+                assert!(now == whole(&scratch.store(&text)), "{line}");
+                // And after all that came before it, with nothing in between.
+                let text = all.clone() + &line + profile;
+                let now = turns(&text);
+                assert!(now == whole(&scratch.store(&text)), "after the others, {line}");
+                assert!(turns(profile) == start, "{line} was taken back");
+            }
+            all += &format!("{} = {}\n", setting.id, written(&others[0]));
+        }
+    }
+
+    #[test]
+    fn a_broken_file_keeps_what_was() {
+        let (registry, scratch) = (registry(), Scratch::new("broken"));
+        let mut store = scratch.store("text.size = 20\n[input.keys]\nf5 = 'tab.new'\n");
+        let bindings = store.bindings.clone();
+        std::fs::write(&store.path, "text.size = 30\n[input.keys\n").unwrap();
+        store.load(&registry);
+        assert_eq!((store.now.text_size, &store.bindings), (20.0, &bindings));
+        assert!(store.problem().unwrap().starts_with("settings.toml, line 2, "), "{:?}", store.problem());
+        std::fs::write(&store.path, "text.size = 30\n").unwrap();
+        store.load(&registry);
+        assert_eq!((store.now.text_size, store.problem()), (30.0, None));
+        // One that is broken from the start leaves all defaults, keys among them.
+        assert_eq!(scratch.store("[").bindings.len(), bindings::defaults().len());
+    }
+
+    #[test]
+    fn profiles_and_their_colours() {
+        let (registry, scratch) = (registry(), Scratch::new("profiles"));
+        let sample: String = (0..16).map(|i| format!("color{i} #{i:x}0{i:x}040\n")).chain(["foreground #202020\nbackground #f0f0e8\n".into()]).collect();
+        std::fs::write(scratch.0.join("themes/Paper.conf"), sample).unwrap();
+        let store = scratch.store("app.profile = 'work'\n[profiles.work]\ncolors.scheme = 'paper'\nshell.directory = '~/x'\nscrollback.lines = 5\n[profiles.home.colors]\nscheme = 'gone'\n");
+        assert_eq!(store.now.profile.as_deref(), Some("work"));
+        assert!(store.theme(Some("work")) != store.theme(None) && **store.theme(Some("home")) == Theme::built_in());
+        let work = store.profile(&registry, Some("work"));
+        assert_eq!((work.scrollback, work.directory), (5, home().map(|h| h.join("x"))));
+        assert_eq!(store.sources, [scratch.0.join("themes/Paper.conf")]);
+        assert!(store.problem().unwrap().starts_with("settings.toml, line 7, ") && store.problem().unwrap().contains("gone"), "{:?}", store.problem());
+    }
+
+    #[test]
+    fn what_a_type_cannot_tell_is_told_with_its_place() {
+        let scratch = Scratch::new("wrong");
+        let store = scratch.store("app.profile = 'nobody'\n[text.features]\nss01 = 1\nlong_name = 1\n[input]\nunbound = ['tab.nwe']\nkeys.f1 = 'nothing.here'\n");
+        assert_eq!(store.problems.iter().map(|p| p.line).collect::<Vec<_>>(), [1, 4, 6, 7]);
+        assert_eq!((store.now.profile.clone(), store.now.text.font.features.clone()), (None, vec![(*b"ss01", 1)]));
+    }
+
+    #[test]
+    fn fonts_that_are_none_still_leave_text_to_read() {
+        let long = "x".repeat(100_000);
+        // Nothing, too much, one that holds only pictures, and what is no name.
+        for family in ["", &long, "Noto Color Emoji", "../../etc/passwd", "\u{0}", "%s%n"] {
+            let mut options = TextOptions::default();
+            options.font.families.insert(0, family.into());
+            for (weight, size) in [(1.0, 5.0), (1000.0, 200.0)] {
+                options.font.weight = weight;
+                let cells = ori_render::text::Text::new(options.clone(), 2048).cells(size, 1.0);
+                assert!((1..1000).contains(&cells.width) && (1..1000).contains(&cells.height), "{:.20}: {cells:?}", family);
+            }
+        }
+    }
+
+    #[test]
+    fn a_light_desktop_takes_the_light_half_and_never_a_theme_away() {
+        let scratch = Scratch::new("light");
+        let ours = |name: &str| ori_theme::export(&theme::built_in(name).unwrap());
+        for name in ["Paper", "Paper Light", "Stone"] {
+            std::fs::write(scratch.0.join(format!("themes/{name}.json")), ours("Brutal")).unwrap();
+        }
+        let registry = registry();
+        let with = |text: &str, light: bool, profile: Option<&str>| {
+            let mut store = scratch.store(text);
+            store.light = light;
+            store.load(&registry);
+            assert_eq!(store.problems, []);
+            store.theme(profile);
+            store.scheme_of(profile).2
+        };
+        assert_eq!((with("", false, None), with("", true, None)), ("Brutal".into(), "Brutal Light".into()));
+        assert_eq!(with("colors.mode = 'light'", false, None), "Brutal Light");
+        assert_eq!(with("colors.mode = 'dark'", true, None), "Brutal");
+        assert_eq!(with("colors.scheme = 'paper'", true, None), "Paper Light");
+        assert_eq!(with("colors.scheme = 'Stone'", true, None), "Stone");
+        let own = "[colors]\nlight_scheme = 'Paper'\n[profiles.work.colors]\nscheme = 'Stone'\n[profiles.home.colors]\nlight_scheme = 'Stone'\n[profiles.other]\n";
+        assert_eq!([None, Some("work"), Some("home"), Some("other")].map(|p| with(own, true, p)), ["Paper", "Stone", "Stone", "Paper"]);
+        assert_eq!([None, Some("work"), Some("home")].map(|p| with(own, false, p)), ["Brutal", "Stone", "Brutal"]);
+    }
+
+    #[test]
+    fn a_light_half_that_comes_later_counts_from_the_next_reading() {
+        let (registry, scratch) = (registry(), Scratch::new("later"));
+        let put = |name: &str, from: &str| std::fs::write(scratch.0.join(format!("themes/{name}.json")), ori_theme::export(&theme::built_in(from).unwrap())).unwrap();
+        put("Stone", "Brutal");
+        let mut store = scratch.store("colors = { mode = 'light', scheme = 'Stone' }\n[profiles.work]\n");
+        let dark = store.theme(None).clone();
+        put("Stone Light", "Brutal Light");
+        for profile in [None, Some("work"), Some("gone")] {
+            assert!(store.theme(profile) == &dark);
+            assert_eq!(store.scheme_of(profile).2, "Stone");
+        }
+        store.load(&registry);
+        assert!(store.theme(Some("work")) != &dark);
+        assert_eq!(store.scheme_of(None).2, "Stone Light");
+    }
+
+    #[test]
+    fn a_desktop_that_turns_light_is_followed_with_a_broken_file_too() {
+        let (registry, scratch) = (registry(), Scratch::new("turned"));
+        let mut store = scratch.store("text.size = 20\n");
+        let dark = store.theme(None).clone();
+        std::fs::write(&store.path, "text.size = 30\n[input.keys\n").unwrap();
+        store.light = true;
+        store.load(&registry);
+        assert!(store.theme(None) != &dark);
+        assert_eq!((store.now.text_size, store.problems.len()), (20.0, 1));
+    }
+}

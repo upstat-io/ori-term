@@ -1,0 +1,15 @@
+[package]
+name = "ori-config"
+description = "The settings file: read with every problem named, changed one line at a time, and watched."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+notify = "9.0.1"
+ori-core = { path = "../ori-core" }
+serde_json.workspace = true
+toml_edit = "0.25.22"
+
+[lints]
+workspace = true

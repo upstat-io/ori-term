@@ -1,0 +1,13 @@
+[package]
+name = "ori-core"
+description = "The registry of commands, settings and events that every front end reads."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

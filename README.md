@@ -1,92 +1,81 @@
-<img src="assets/icon.svg" width="128" height="128" alt="ori-term">
-
 # ori-term
 
-<p>
-  A GPU-accelerated, multiplexer-native terminal emulator written from scratch in Rust.
-  <br /><br />
-  <a href="#about">About</a>
-  ·
-  <a href="https://oriterm.com/install">Install</a>
-  ·
-  <a href="https://oriterm.com/features">Features</a>
-  ·
-  <a href="https://oriterm.com/docs">Documentation</a>
-  ·
-  <a href="https://oriterm.com/roadmap">Roadmap</a>
-</p>
+ori-term is a terminal emulator written in Rust for Linux, Windows, and macOS. It draws on the GPU and falls back to the CPU when no GPU is available.
 
-> **Status: alpha.** Daily-driver-capable on Linux, Windows, and macOS. Core terminal emulation, GPU-accelerated rendering, splits, floating panes, tabs, themes, ligatures, and inline images all work today. Sessions that survive after the window closes, remote shells over SSH/WSL, and a headless terminal-in-terminal client are still landing — see [Roadmap](#roadmap).
+<img src="https://oriterm.com/screenshots/multiplexer-2296.webp" width="1148" alt="An ori-term window with three tabs and three panes: vim with a Python file on the left, and a git log and a finished test run on the right.">
 
-## About
+## Installation
 
-ori-term is a terminal emulator that bundles three things normally stacked together — a terminal, a multiplexer, and a window shell — into one application:
+Downloads and checksums for each release are listed on the Install page.
 
-- **GPU-accelerated rendering.** Smooth scrolling under heavy output. Idle CPU drops to almost nothing when nothing is changing, so battery and fans stay quiet.
-- **Splits, tabs, and floating panes built in.** No tmux required. Drag tabs between windows; nested splits and floating panes layer freely.
-- **Cross-platform from day one.** Windows, Linux, and macOS get the same terminal — same features, same keybindings, same look. No platform was an afterthought.
+[Install page on oriterm.com](https://oriterm.com/install/)
 
-Full feature list and screenshots live on the website: [oriterm.com/features](https://oriterm.com/features).
+## Updates
 
-## Install
+ori-term does not update itself, check for new versions, or contact a server about them. To update, download a newer version from the website's Install page and install it over the current one; settings are kept. Watch this repository's GitHub releases or read the feed of changes on the website for new versions.
 
-Pre-built binaries for Linux, macOS, and Windows are on the [GitHub releases page](https://github.com/upstat-io/ori-term/releases).
+## Features
 
-On Linux and macOS, the install script picks the right binary, downloads it, and drops it in `~/.local/bin`:
+- **Panes, tabs, and windows**: Work in splits, tabs, floating panes, or a quick terminal shown and hidden from any program with one shortcut. Drag any tab or pane into another window or out into its own. [Docs](https://oriterm.com/features/multiplexer/)
+- **Sessions**: Background sessions keep programs running if a window closes or the app crashes, and windows come back. Save named workspaces, run panes on remote hosts over ssh, and show the windows of a tmux session as tabs and splits. [Docs](https://oriterm.com/docs/daemon/)
+- **Keyboard and search**: A command palette lists every action. Search the scrollback, select and open links with the keyboard, and move from prompt to prompt. [Docs](https://oriterm.com/docs/keybindings/)
+- **Appearance and settings**: A settings screen with a preview, color schemes imported from other terminals, and light and dark colors that follow the desktop. Text rendering supports ligatures, right-to-left and Indic scripts, and color emoji. [Docs](https://oriterm.com/docs/theming/)
+- **Images and output**: Images use kitty, Sixel, and iTerm2 protocols; programs, over ssh too, can show notifications, write the clipboard, and start file transfers. Clipboard reads and each file transfer ask first; notifications and writes do not. [Docs](https://oriterm.com/docs/images/)
+- **Plugins and automation**: Lua plugins run with only the permissions you give. Every action can be run from a shell or by a Model Context Protocol client, which stays off until allowed. [Docs](https://oriterm.com/docs/plugins/)
 
-```sh
-curl -fsSL https://oriterm.com/install.sh | sh
-```
+The documentation on oriterm.com lists every setting, action, shortcut, and event.
 
-See [oriterm.com/install](https://oriterm.com/install) for Windows downloads and per-platform notes.
+[Documentation on oriterm.com](https://oriterm.com/docs/)
 
-## Build from source
+## Platform testing
 
-The Cargo workspace lives in `term_repo/`. The toolchain is pinned in `rust-toolchain.toml` — `rustup` selects it automatically.
+| | |
+| --- | --- |
+| Linux | KDE on Wayland on real screens, daily use on NVIDIA; Intel graphics tested on a second computer, not daily. Built for X11: file drop, clipboard, numpad, and quick terminal shortcut tested without a screen, not on an X11 desktop. |
+| Windows | Windows 11 in virtual machines, without a real GPU. |
+| macOS | macOS 14 in virtual machines on Intel, without a GPU; not tested on Apple processors. |
 
-```sh
-git clone https://github.com/upstat-io/ori-term.git
-cd ori-term/term_repo
-cargo build --release
-```
+On Windows, every terminal gets output through the Windows console, even over ssh and in WSL. That console drops what it does not recognize. So these do not work in ori-term on Windows yet: Sixel images, kitty protocol images, `tmux -CC`, text in several sizes, and kitty's `kitten` file, drag, and clipboard tools. Images and file transfers using iTerm2's protocol do work.
 
-To cross-compile for Windows from Linux/WSL:
+## Building
+
+Building requires current stable Rust and a C compiler. No library development files are needed, including on Linux.
 
 ```sh
-rustup target add x86_64-pc-windows-gnu
-cargo build --release --target x86_64-pc-windows-gnu
+cargo run --release
+cargo test --workspace
 ```
 
-`./build-all.sh` runs both targets; `./test-all.sh` runs the workspace test suite.
+## Source structure
 
-## Roadmap
+The `crates` folder holds the parts of the app, each in its own crate. `ARCHITECTURE.md` explains how they fit together, and `SECURITY.md` lists the rules the code follows.
 
-| Step | Status |
-|------|--------|
-| Standards-compliant terminal emulation (full escape-sequence support, modes, palette, SGR, OSC, DCS) | Complete |
-| GPU-accelerated rendering with smooth scrolling and near-zero idle CPU | Complete |
-| Cross-platform window chrome (frameless, Aero Snap, transparent blur, vibrancy) | Complete |
-| Splits, floating panes, tabs, multi-window | Complete |
-| Multiplexer foundation (background process for shell sessions, embedded fallback for sandboxes) | Complete |
-| Image protocols (Kitty graphics, Sixel, iTerm2 inline images) — decoding shipped, animation/z-index hardening in progress | Partial |
-| Multi-process window architecture — separate process per window for crash isolation and shared sessions | Partial |
-| Terminal protocol extensions (terminfo query, broader window manipulation reports) | Partial |
-| Session persistence + remote domains (SSH, WSL) | Todo |
-| Remote attach + network transport (TCP+TLS, Mosh-style predictive echo) | Todo |
-| Headless TUI client (`oriterm-tui` — tmux replacement) | Todo |
-| Lua scripting + command palette + vi mode + hints | Todo |
-| macOS app bundle, native scrollbars, minimap | Todo |
+| | |
+| --- | --- |
+| [`ori-api`](crates/ori-api) | Drives a running terminal from outside using one JSON message per line over a private socket. |
+| [`ori-app`](crates/ori-app) | The `ori-term` program: windows, input, and wiring the other crates. |
+| [`ori-com`](crates/ori-com) | Windows shell wrapper for `ori-term`; starts the app and waits when a response is needed. |
+| [`ori-config`](crates/ori-config) | Reads the settings file naming every error, changes it one line at a time, and watches for edits. |
+| [`ori-core`](crates/ori-core) | Registry of actions, settings, and events shared by the other crates. |
+| [`ori-daemon`](crates/ori-daemon) | Owns shells in background sessions so they outlive the windows showing them. |
+| [`ori-font`](crates/ori-font) | Font discovery, fallback, text shaping, and glyph rendering. |
+| [`ori-lua`](crates/ori-lua) | Runs Lua plugins, each on its own thread, with limits and permissions. |
+| [`ori-mcp`](crates/ori-mcp) | Exposes terminal actions over the Model Context Protocol. |
+| [`ori-mux`](crates/ori-mux) | Windows, tabs, and panes as plain data, with moving any part anywhere. |
+| [`ori-pty`](crates/ori-pty) | Starts programs on a pseudo-terminal on Unix and Windows. |
+| [`ori-render`](crates/ori-render) | Draws terminal panes and the interface on the GPU. |
+| [`ori-setup`](crates/ori-setup) | Per-user installer for Linux and Windows with the app bundled; also replaces and removes it. |
+| [`ori-theme`](crates/ori-theme) | Reads color schemes from other terminals. |
+| [`ori-tmux`](crates/ori-tmux) | Shows running tmux sessions over tmux control mode. |
+| [`ori-ui`](crates/ori-ui) | Interface as data: takes a tree of views and produces what to draw and where clicks land. |
+| [`ori-vt`](crates/ori-vt) | Terminal state: parser, cell grid, scrollback, and terminal modes, with no I/O or GPU. |
 
-Live roadmap: [oriterm.com/roadmap](https://oriterm.com/roadmap).
+## Plugins
 
-## Inspiration
+The `extensions` folder contains example plugins. They are not part of the app; plugin documentation is on the website.
 
-ori-term borrows ideas from many terminal emulators and UI projects: Alacritty (terminal state model, lock discipline), Ghostty (cell-by-cell reflow, fast mode tables), WezTerm (multiplexer domain model, portable PTY abstraction), Chrome (tab drag-and-drop, GPU UI), VS Code (frameless window chrome), tmux (daemon architecture), Mosh (predictive echo), Catppuccin (default palette), and Ratatui / termenv / lipgloss (testing and color-detection patterns).
-
-## The Name
-
-**ori** — from the Japanese 折り (folding). Tabs fold between windows the way you fold paper.
+[Plugin documentation on oriterm.com](https://oriterm.com/docs/plugins/)
 
 ## License
 
-MIT.
+The source is licensed under the MIT License. IBM Plex Mono in `assets/fonts` uses the SIL Open Font License.

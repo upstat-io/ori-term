@@ -1,0 +1,18 @@
+[package]
+name = "ori-theme"
+description = "Reads the colour schemes of other terminals and writes them in our format."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+# Schemes for WezTerm may be programs. Only the core of the language is built in.
+omnilua.workspace = true
+ori-vt = { path = "../ori-vt" }
+saphyr-parser = { version = "0.4", default-features = false }
+serde_json.workspace = true
+toml = { version = "1.1", default-features = false, features = ["parse", "std"] }
+
+[lints]
+workspace = true

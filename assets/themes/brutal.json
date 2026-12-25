@@ -1,0 +1,34 @@
+{
+  "name": "Brutal",
+  "chrome": {
+    "base": "#0e0e12",
+    "surface": "#16161c",
+    "raised": "#1c1c24",
+    "hover": "#24242e",
+    "active": "#2a2a36",
+    "input": "#12121a",
+    "border": "#2a2a36",
+    "border_subtle": "#1e1e28",
+    "border_strong": "#3a3a48",
+    "text": "#d4d4dc",
+    "text_muted": "#9494a8",
+    "text_faint": "#8c8ca0",
+    "text_bright": "#eeeeef",
+    "accent": "#6d9be0",
+    "accent_hover": "#85ade8",
+    "accent_wash": "#6d9be024",
+    "danger": "#c87878",
+    "success": "#6bffb8",
+    "warning": "#e0c454"
+  },
+  "terminal": {
+    "foreground": "#d4d4dc",
+    "background": "#0e0e12",
+    "cursor": "#6d9be0",
+    "selection_background": "#2a2a36",
+    "palette": [
+      "#1c1c24", "#c87878", "#98c379", "#e0c454", "#6d9be0", "#c678dd", "#56b6c2", "#d4d4dc",
+      "#7f879a", "#d89090", "#6bffb8", "#f0d878", "#85ade8", "#d89aea", "#7ccad4", "#eeeeef"
+    ]
+  }
+}

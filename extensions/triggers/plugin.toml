@@ -1,0 +1,29 @@
+title = "Output pattern watcher"
+description = "Watches output for text patterns, then adds a status label to the tab, sends a notification, or runs something. Inspired by iTerm2 (https://iterm2.com/documentation-triggers.html)."
+version = "1.0.0"
+api = 1
+rights = ["screens"]
+optional = ["processes", "input"]
+
+[[settings]]
+id = "triggers.list"
+title = "Watch rules"
+help = "Easier to edit in the settings file"
+docs = "Checks each line of output against regular expressions. Easiest to edit in the settings file."
+page = "Shell/Triggers"
+default = []
+
+[settings.kind]
+type = "list"
+
+[settings.kind.of]
+type = "record"
+fields = [
+    { name = "pattern", kind = { type = "text" }, help = "Regular expression to match, such as `^panic` or `([0-9]+) errors`." },
+    { name = "name", kind = { type = "text" }, default = "", help = "Text for the status label. Uses the start of the output line if empty." },
+    { name = "mark", kind = { type = "bool" }, default = true, help = "Shows a status label on the tab until you switch to that pane." },
+    { name = "notify", kind = { type = "bool" }, default = false, help = "Sends a notification with the line unless you are typing in that pane." },
+    { name = "command", kind = { type = "text" }, default = "", help = "ID of an app action to run." },
+    { name = "answer", kind = { type = "text" }, default = "", help = "Text to type in the pane, followed by Enter. Never used at password prompts, over ssh, or on Windows. Needs `input` permission." },
+    { name = "program", kind = { type = "list", of = { type = "text" } }, default = [], help = "Program and arguments to run. Needs `processes` permission. Replaces {0} with the line and {1} with the first match group." },
+]

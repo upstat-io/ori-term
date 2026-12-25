@@ -1,0 +1,19 @@
+title = "Project and tab switcher"
+description = "Searches open tabs and project folders in one list. Pick one to show or open it."
+version = "1.0.0"
+api = 1
+rights = ["processes", "files"]
+
+[[commands]]
+id = "projects.open"
+title = "Show project folders and open tabs"
+category = "Tabs"
+
+[[settings]]
+id = "projects.folders"
+title = "Search folders"
+help = "Example: `~/code`"
+docs = "For example, `~/code`. If zoxide is installed, folders it knows are added at the end of the list."
+page = "Shell/Projects"
+kind = { type = "list", of = { type = "path" } }
+default = []

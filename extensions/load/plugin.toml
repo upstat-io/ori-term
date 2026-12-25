@@ -1,0 +1,22 @@
+title = "CPU, memory, and battery"
+description = "Adds CPU use, memory use, and battery level to the status bar, in percent. Linux only. Inspired by tmux-cpu (https://github.com/tmux-plugins/tmux-cpu) and tmux-battery (https://github.com/tmux-plugins/tmux-battery)."
+version = "1.0.0"
+api = 1
+rights = ["files"]
+
+[[settings]]
+id = "load.show"
+title = "System stats"
+docs = "Items appear in the order listed here."
+page = "window/status"
+kind = { type = "list", of = { type = "choice", options = ["processor", "memory", "battery"] } }
+default = ["processor", "memory", "battery"]
+
+[[settings]]
+id = "load.seconds"
+title = "Stats refresh interval"
+help = "2 to 3600 seconds"
+docs = "From 2 to 3600 seconds. Battery info still updates every 60 seconds."
+page = "window/status"
+kind = { type = "integer", min = 2, max = 3600 }
+default = 10

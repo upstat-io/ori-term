@@ -1,0 +1,17 @@
+[package]
+name = "ori-tmux"
+description = "Shows what runs in tmux, over the line that its control mode is spoken on."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ori-pty = { path = "../ori-pty" }
+serde_json.workspace = true
+
+[dev-dependencies]
+ori-vt = { path = "../ori-vt" }
+
+[lints]
+workspace = true

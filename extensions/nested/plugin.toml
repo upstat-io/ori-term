@@ -1,0 +1,37 @@
+title = "Shortcuts for tmux, screen, and zellij"
+description = "Sends all shortcuts to tmux, screen, or zellij while one runs in the current pane, except the shortcut to turn this off. Inspired by tmux-suspend (https://github.com/MunifTanjim/tmux-suspend)."
+version = "1.0.0"
+api = 1
+rights = []
+events = ["pane.program_changed"]
+
+[[commands]]
+id = "nested.toggle"
+title = "Start or stop sending shortcuts to the pane"
+category = "Panes"
+
+[[settings]]
+id = "nested.programs"
+title = "Send shortcuts to"
+help = "Program names, like `tmux`"
+docs = "Starts and ends automatically with the program."
+page = "keys/more"
+kind = { type = "list", of = { type = "text" } }
+default = ["tmux", "zellij", "screen"]
+
+[[settings]]
+id = "nested.leave"
+title = "Stop sending shortcuts"
+docs = "The running program never receives this key."
+page = "keys/more"
+kind = { type = "text" }
+default = "ctrl+shift+backspace"
+
+[[settings]]
+id = "nested.keep"
+title = "Shortcuts never sent"
+help = "Action IDs, such as `edit.copy`"
+docs = "Use action IDs, such as `edit.copy`."
+page = "keys/more"
+kind = { type = "list", of = { type = "text" } }
+default = ["edit.copy", "edit.paste"]

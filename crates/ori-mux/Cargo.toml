@@ -1,0 +1,15 @@
+[package]
+name = "ori-mux"
+description = "Windows, tabs and panes as pure data: splits, layout, and moving any part anywhere."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

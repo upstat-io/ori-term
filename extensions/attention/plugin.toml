@@ -1,0 +1,19 @@
+title = "Tabs needing attention"
+description = "Adds a status label to tabs where a program needs an answer, and offers an action to jump there. Inspired by zellij-attention (https://github.com/KiryuuLight/zellij-attention)."
+version = "1.0.0"
+api = 1
+rights = []
+events = ["pane.variable_changed", "pane.notified", "pane.rang", "pane.asked"]
+
+[[commands]]
+id = "attention.next"
+title = "Switch to pane waiting longest for an answer"
+category = "Panes"
+
+[[settings]]
+id = "attention.on"
+title = "Show for"
+docs = "Any one of the chosen items is enough."
+page = "Shell/Attention"
+kind = { type = "list", of = { type = "choice", options = ["status", "notification", "password", "bell"] } }
+default = ["status", "notification", "password"]

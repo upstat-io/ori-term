@@ -1,0 +1,282 @@
+//! Windows whose programs run on without them: leaving one so, seeing which there are, and
+//! having one back.
+
+use super::{Kept, Was, with_all};
+use crate::app::App;
+use crate::commands::{Declared, Outcome, act};
+use crate::overlay::Open;
+use crate::picker::{Choice, Item, Picker};
+use anyhow::{Context, Result, bail};
+use ori_core::{Effect, Kind, Right, Schema, Values};
+use ori_mux::{SavedChild, SavedFloat, SavedNode, SavedSession, SavedTab, SavedWindow, WindowId};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use winit::event_loop::ActiveEventLoop;
+
+/// What was left together, by the number of its first program.
+struct Left {
+    number: u64,
+    kept: Kept,
+}
+
+impl Left {
+    fn new(kept: Kept) -> Option<Self> {
+        Some(Self { number: *kept.shells().first()?, kept })
+    }
+
+    fn panes(&self) -> Vec<Was> {
+        let mut all = Vec::new();
+        self.kept.session.clone().map(|was| all.push(was));
+        all
+    }
+
+    /// What ran in each when it was left, by the best name that is known.
+    fn names(&self) -> Vec<String> {
+        let name = |was: Was| [was.command, was.title].into_iter().find(|n| !n.is_empty()).unwrap_or_else(|| "a shell".into());
+        self.panes().into_iter().map(name).collect()
+    }
+
+    fn folder(&self) -> Option<PathBuf> {
+        self.panes().into_iter().find_map(|was| was.directory)
+    }
+
+    fn tabs(&self) -> usize {
+        self.kept.session.windows.iter().map(|w| w.tabs.len()).sum()
+    }
+}
+
+/// Everything that runs without a window: what was left together stays so, and what nobody
+/// wrote down comes by itself.
+fn sorted(kept: Vec<Kept>, left: &[u64]) -> Vec<Left> {
+    let mut rest = left.to_vec();
+    let mut all: Vec<Left> = Vec::new();
+    for kept in kept {
+        let own: Vec<u64> = kept.shells().into_iter().filter(|s| rest.contains(s)).collect();
+        rest.retain(|s| !own.contains(s));
+        all.extend(with_all(Some(kept), &own).and_then(Left::new));
+    }
+    all.extend(rest.iter().filter_map(|s| with_all(None, &[*s]).and_then(Left::new)));
+    all.sort_by_key(|l| l.number);
+    all
+}
+
+/// Only the panes that `only` has something for. What was used last is not known any more.
+fn thinned(session: SavedSession<Was>, only: &mut dyn FnMut(Was) -> Option<Was>) -> SavedSession<Was> {
+    fn node(of: SavedNode<Was>, only: &mut dyn FnMut(Was) -> Option<Was>) -> Option<SavedNode<Was>> {
+        let mut all = |children: Vec<SavedChild<Was>>| -> Option<Vec<_>> {
+            let left: Vec<_> = children.into_iter().filter_map(|c| Some(SavedChild { weight: c.weight, node: node(c.node, only)? })).collect();
+            (!left.is_empty()).then_some(left)
+        };
+        Some(match of {
+            SavedNode::Pane(was) => SavedNode::Pane(only(was)?),
+            SavedNode::Row(children) => SavedNode::Row(all(children)?),
+            SavedNode::Column(children) => SavedNode::Column(all(children)?),
+        })
+    }
+    let mut tab = |tab: SavedTab<Was>| {
+        let root = node(tab.root, only);
+        let mut floats: Vec<_> = tab.floats.into_iter().filter_map(|f| Some(SavedFloat { root: node(f.root.clone(), only)?, ..f })).collect();
+        // What floated over nothing takes the place.
+        let root = root.or_else(|| (!floats.is_empty()).then(|| floats.remove(0).root))?;
+        Some(SavedTab { root, floats, recent: vec![], zoomed: false, name: tab.name, names: vec![] })
+    };
+    let windows = session.windows.into_iter().map(|w| SavedWindow { tabs: w.tabs.into_iter().filter_map(&mut tab).collect(), recent: vec![] });
+    SavedSession { windows: windows.filter(|w| !w.tabs.is_empty()).collect() }
+}
+
+/// The most that is taken over from another machine at once.
+const MOST: usize = 256;
+
+/// What runs without a window on another machine. It says so itself and is not to be trusted:
+/// it names no file, profile or command of this machine, and every pane has a program there.
+fn from_there(host: &str, shells: &[u64], kept: &[String]) -> Vec<Left> {
+    let shells = &shells[..shells.len().min(MOST)];
+    let plain = |text: String| text.chars().filter(|c| !c.is_control()).take(200).collect::<String>();
+    let mut known = Vec::new();
+    let mut with = |was: Was| {
+        let shell = was.shell.filter(|s| was.host.is_none() && shells.contains(s) && !known.contains(s))?;
+        known.push(shell);
+        Some(Was { shell: Some(shell), tmux: was.tmux, directory:
+ was.directory, title: plain(was.title), command: plain(was.command), ..Was::default() })
+    };
+    let windows = kept.iter().filter_map(|text| serde_json::from_str::<Kept>(text).ok());
+    let windows = windows.map(|kept| {
+        let mut session = thinned(kept.session, &mut with);
+        session.windows.iter_mut().flat_map(|w| &mut w.tabs).for_each(|t| t.name = t.name.take().map(plain));
+        Kept { ended: None, session, looks: vec![] }
+    });
+    let mut all = sorted(windows.filter(|k| !k.session.windows.is_empty()).collect(), shells);
+    for left in &mut all {
+        let session = std::mem::replace(&mut left.kept.session, SavedSession { windows: vec![] });
+        left.kept.session = session.map(|was| Was { host: Some(host.into()), ..was });
+    }
+    all
+}
+
+impl Kept {
+    /// The part of it that is on another machine, as that one would write it down.
+    pub fn seen_from(&self, host: &str) -> Option<Self> {
+        let mut own = |was: Was| (was.host.as_deref() == Some(host)).then_some(Was { host: None, text: None, ..was });
+        let session = thinned(self.session.clone(), &mut own);
+        (!session.windows.is_empty()).then(|| Self { ended: None, session, looks: vec![] })
+    }
+}
+
+impl App {
+    /// Whether anything in a window can run on without it.
+    pub fn can_leave(&self, window: WindowId) -> bool {
+        let mut panes = self.session.panes().filter(|(_, s)| s.window == window);
+        panes.any(|(p, _)| self.can_go_on(p.content))
+    }
+
+    /// Closes a window, and what runs in it goes on.
+    pub fn leave_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) -> Result<()> {
+        self.leave_tmux_of(id);
+        if self.session.window(id).is_none() {
+            // It had nothing else.
+            self.settle(event_loop);
+            return Ok(());
+        }
+        if !self.can_leave(id) {
+            bail!("None of the programs in this window can keep running after the window closes");
+        }
+        let mut kept = self.kept_of(|w| w == id);
+        // Its text goes with the programs, and is as new as they are.
+        kept.session = kept.session.map(|was| Was { text: None, ..was });
+        let text = serde_json::to_string(&kept)?;
+        let (closed, _) = self.session.take_out_window(id)?;
+        // The programs of each machine, and what it is to know of them.
+        let mut left: HashMap<Option<String>, Vec<u64>> = HashMap::new();
+        for pane in closed.panes() {
+            let Some(console) = self.consoles.remove(&pane.content) else { continue };
+            if let Some(number) = console.pane.number().filter(|_| console.pane.leave()) {
+                self.edited.let_go(pane.content);
+                left.entry(self.hosts.of(pane.content).map(String::from)).or_default().push(number);
+            }
+        }
+        for (host, numbers) in left {
+            match host {
+                None => self.host.set_down(&text, &numbers),
+                Some(name) => {
+                    let seen = kept.seen_from(&name).and_then(|k| serde_json::to_string(&k).ok()).unwrap_or_default();
+                    self.hosts.set_down(&name, &seen, &numbers);
+                }
+            }
+        }
+        self.settle(event_loop);
+        Ok(())
+    }
+
+    fn all_left(&self) -> Vec<Left> {
+        let left = self.host.left();
+        if left.is_empty() {
+            return Vec::new();
+        }
+        sorted(self.host.kept().iter().filter_map(|text| serde_json::from_slice(text.as_bytes()).ok()).collect(), &left)
+    }
+
+    fn choose_left(&mut self, at: usize, all: &[Left], host: Option<&str>) {
+        let one = |left: &Left| {
+            let folder = left.folder().map_or(String::new(), |f| f.display().to_string());
+            let detail = match left.tabs() {
+                0 | 1 => folder,
+                tabs => format!("{tabs} tabs  {folder}"),
+            };
+            let given = Values::from_iter([("number".to_string(), json!(left.number)), ("host".to_string(), json!(host))]);
+            Item { title: left.names().join(", "), detail, keys: String::new(), also: String::new(), choice: Choice::Sure("window.take".into(), given) }
+        };
+        self.open_overlay(at, Open::list(Picker::new("Reopen background session", all.iter().map(one).collect())), None);
+    }
+
+    /// Another machine told what runs there without a window.
+    pub fn take_from(&mut self, event_loop: &ActiveEventLoop, host: &str, window: WindowId, number: Option<u64>, shells: &[u64], kept: &[String]) -> Result<()> {
+        let at = self.windows.iter().position(|w| w.id == window).unwrap_or(0);
+        self.take_left(event_loop, at, from_there(host, shells, kept), number, Some(host)).map(drop)
+    }
+
+    fn take_left(&mut self, event_loop: &ActiveEventLoop, at: usize, mut all: Vec<Left>, number: Option<u64>, host: Option<&str>) -> Result<Outcome> {
+        let which = match number {
+            Some(number) => all.iter().position(|l| l.number == number).with_context(|| match host {
+                Some(host) => format!("There is no background session {number} on remote host {host}"),
+                None => format!("There is no background session {number}"),
+            })?,
+            None if all.is_empty() => match host {
+                Some(host) => bail!("There are no background sessions on remote host {host}"),
+                None => bail!("There are no background sessions"),
+            },
+            None if all.len() > 1 => {
+                self.choose_left(at, &all, host);
+                return Ok(Outcome::DONE);
+            }
+            None => 0,
+        };
+        let new = self.take_up(event_loop, all.swap_remove(which).kept)?;
+        Ok(json!(new.iter().map(|w| w.0).collect::<Vec<_>>()).into())
+    }
+}
+
+pub fn commands() -> Vec<Declared> {
+    let all = Schema::default().with_default("all", Kind::Bool, false, "Include all windows instead of only the current one.");
+    let which = Schema::default().with_default("number", Kind::Integer { min: 0, max: i64::MAX }.optional(), Value::Null, "Number from `window.left`. If omitted and more than one exists, asks you to pick.").with_default("host", Kind::Text.optional(), Value::Null, "Remote host to search. If omitted, searches this computer.");
+    vec![
+        act("window.leave", "Send window to background session", "Windows", Effect::Risks, all, |app, event_loop, at, given| {
+            let own = app.windows[at].id;
+            let windows: Vec<_> = app.session.windows().iter().map(|w| w.id()).filter(|w| *w == own || given["all"] == json!(true)).collect();
+            for window in windows {
+                // Where nothing can run on there is nothing to lose but a window that waits.
+                if window == own || app.can_leave(window) { app.leave_window(event_loop, window)? } else { app.shut_window(event_loop, window)? }
+            }
+            Ok(Outcome::DONE)
+        }),
+        act("window.take", "Reopen background session", "Windows", Effect::Risks, which, |app, event_loop, at, given| {
+            let number = given["number"].as_u64();
+            let Some(host) = given["host"].as_str().filter(|h| !h.is_empty()) else { return app.take_left(event_loop, at, app.all_left(), number, None) };
+            let window = app.windows[at].id;
+            app.hosts.list(host, window, number, &app.settings.now.ssh, &app.proxy)?;
+            Ok(Outcome::DONE)
+        }).needs(&[Right::Processes]),
+        act("window.left", "Lists running background sessions", "Windows", Effect::Reads, Schema::default(), |app, _, _, _| {
+            let one = |l: &Left| json!({ "number": l.number, "tabs": l.tabs(), "programs": l.names(), "directory": l.folder().as_deref().map(Path::to_string_lossy) });
+            Ok(app.all_left().iter().map(one).collect::<Value>().into())
+        }).unlisted(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn window(shells: &[Option<u64>]) -> Kept {
+        let tab = |shell: &Option<u64>| SavedTab { root: SavedNode::Pane(Was { shell: *shell, command: shell.map_or(String::new(), |s| format!("job {s}")), ..Was::default() }), floats: vec![], recent: vec![], zoomed: false, name: None, names: vec![] };
+        Kept { ended: None, session: SavedSession { windows: vec![SavedWindow { tabs: shells.iter().map(tab).collect(), recent: vec![] }] }, looks: vec![] }
+    }
+
+    #[test]
+    fn what_was_left_together_stays_together_and_nothing_is_lost_or_told_twice() {
+        // Of the first window one has ended meanwhile, and two windows wrote down the same.
+        let all = sorted(vec![window(&[Some(4), Some(5), None]), window(&[Some(7), Some(4)]), window(&[Some(9)])], &[2, 4, 7]);
+        let told: Vec<_> = all.iter().map(|l| (l.number, l.kept.shells(), l.tabs())).collect();
+        assert_eq!(told, [(2, vec![2], 1), (4, vec![4], 3), (7, vec![7], 2)]);
+        assert_eq!(all[0].names(), ["a shell"]);
+        assert_eq!(all[1].names()[0], "job 4");
+        assert!(sorted(vec![window(&[Some(1)])], &[]).is_empty());
+    }
+
+    #[test]
+    fn another_machine_is_told_of_its_own_panes_and_believed_no_more_than_that() {
+        let pane = |shell, host: Option<&str>| SavedNode::Pane(Was { shell: Some(shell), host: host.map(String::from), ..Was::default() });
+        let split = |all: Vec<SavedNode<Was>>| SavedNode::Row(all.into_iter().map(|node| SavedChild { weight: 1.0, node }).collect());
+        let mut kept = window(&[Some(1)]);
+        kept.session.windows[0].tabs[0].root = split(vec![pane(1, None), pane(7, Some("far")), split(vec![pane(3, Some("other"))])]);
+        let told = kept.seen_from("far").unwrap();
+        assert_eq!(told.shells(), [7]);
+        assert!(window(&[Some(1)]).seen_from("far").is_none());
+
+        let mut hostile = window(&[Some(7), Some(7), Some(8), None]);
+        hostile.session = hostile.session.map(|was| Was { title: "a\x1b]0;b".into(), text: Some("/etc/passwd".into()), run: true, profile: Some("work".into()), ..was });
+        let all = from_there("far", &[7, 9], &[serde_json::to_string(&hostile).unwrap(), "{".into()]);
+        assert_eq!(all.iter().map(|l| (l.number, l.panes().len())).collect::<Vec<_>>(), [(7, 1), (9, 1)]);
+        let was = all[0].panes().remove(0);
+        assert_eq!(was, Was { shell: Some(7), host: Some("far".into()), title: "a]0;b".into(), command: "job 7".into(), ..Was::default() });
+    }
+}

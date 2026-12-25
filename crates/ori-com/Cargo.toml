@@ -1,0 +1,9 @@
+[package]
+name = "ori-com"
+description = "What a Windows shell runs for `ori-term`: it starts the app, and waits where an answer is wanted."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+title = "Git branch and clock"
+description = "Adds a clock to the status bar, plus the current branch in git folders."
+version = "1.0.0"
+api = 1
+rights = ["processes"]
+
+[[settings]]
+id = "segments.show"
+title = "Git and clock"
+docs = "Items appear in the order listed here."
+page = "window/status"
+kind = { type = "list", of = { type = "choice", options = ["branch", "clock"] } }
+default = ["branch", "clock"]
+
+[[settings]]
+id = "segments.clock"
+title = "Clock format"
+help = "Example: `%H:%M` for 14:30"
+docs = "Uses the same format codes as `date`: `%H:%M` gives 14:30, and `%a %d %b` gives Tue 05 Mar."
+page = "window/status"
+kind = { type = "text" }
+default = "%H:%M"

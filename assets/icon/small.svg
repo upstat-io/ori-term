@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+<title>Ori Term</title>
+<rect width="16" height="16" rx="3.5" fill="#565c66"/>
+<rect x="0.5" y="0.5" width="15" height="15" rx="3" fill="#08090b"/>
+<polygon points="3,2.5 6,2.5 9,8 6,8" fill="#ffffff"/>
+<polygon points="6,8 9,8 6,13.5 3,13.5" fill="#a3abb5"/>
+<rect x="9" y="11.5" width="4" height="1.5" fill="#2ee66b"/>
+</svg>

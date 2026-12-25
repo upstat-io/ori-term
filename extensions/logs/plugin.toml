@@ -1,0 +1,27 @@
+title = "Pane output recorder"
+description = "Records pane output to a file from when you turn it on until you turn it off. Inspired by tmux-logging (https://github.com/tmux-plugins/tmux-logging)."
+version = "1.0.0"
+api = 1
+rights = ["screens", "files"]
+
+[[commands]]
+id = "logs.toggle"
+title = "Start or stop recording pane output to a file"
+category = "Panes"
+
+[[settings]]
+id = "logs.folder"
+title = "Save folder"
+docs = "Each recording gets its own file named by date and time. Only your user account can read it."
+page = "Shell/Logs"
+kind = { type = "path" }
+default = "~/terminal-logs"
+
+[[settings]]
+id = "logs.megabytes"
+title = "Size limit"
+help = "Megabytes; recording stops when reached"
+docs = "From 1 to 1000 megabytes. Recording stops when the file reaches this size."
+page = "Shell/Logs"
+kind = { type = "integer", min = 1, max = 1000 }
+default = 20

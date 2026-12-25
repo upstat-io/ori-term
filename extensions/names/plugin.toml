@@ -1,0 +1,32 @@
+title = "Automatic tab names"
+description = "Names tabs after their project folder and running program. Names you type yourself are never changed. Inspired by tmux-window-name (https://github.com/ofirgall/tmux-window-name)."
+version = "1.0.0"
+api = 1
+rights = ["processes"]
+events = ["tab.opened", "pane.selected", "pane.moved", "pane.program_changed"]
+
+[[settings]]
+id = "names.show"
+title = "Auto title format"
+docs = "Items are used in the order listed here. No program is named while the shell is idle."
+page = "tabs/bar"
+kind = { type = "list", of = { type = "choice", options = ["project", "program"] } }
+default = ["project", "program"]
+
+[[settings]]
+id = "names.between"
+title = "Auto title separator"
+help = "Keeps spaces you type"
+docs = "Spaces count, as in `: ` or ` - `."
+page = "tabs/bar"
+kind = { type = "text" }
+default = ": "
+
+[[settings]]
+id = "names.own"
+title = "Self-naming programs"
+help = "Program names, like `vim`"
+docs = "While one of these programs is running, its own title is used."
+page = "tabs/bar"
+kind = { type = "list", of = { type = "text" } }
+default = ["ssh", "mosh-client", "tmux", "zellij"]

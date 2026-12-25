@@ -1,0 +1,37 @@
+title = "Remote hosts from ssh"
+description = "Searches all remote hosts from your ssh settings. Pick one to connect. Inspired by sshs (https://github.com/quantumsheep/sshs)."
+version = "1.0.0"
+api = 1
+rights = ["files", "processes"]
+
+[[commands]]
+id = "hosts.open"
+title = "Connect to remote host over ssh"
+category = "Tabs"
+
+[[settings]]
+id = "hosts.files"
+title = "SSH config files"
+help = "Example: `~/.ssh/config`"
+docs = "Files named by `Include` inside these files are read as well."
+page = "Shell/Hosts"
+kind = { type = "list", of = { type = "text" } }
+default = ["~/.ssh/config"]
+
+[[settings]]
+id = "hosts.command"
+title = "Connect command"
+help = "Remote host name added at the end"
+docs = "The name of the remote host is added at the end."
+page = "Shell/Hosts"
+kind = { type = "list", of = { type = "text" } }
+default = ["ssh"]
+
+[[settings]]
+id = "hosts.hidden"
+title = "Excluded remote hosts"
+help = "Example: `*.example.com`"
+docs = "Use `*` to match any text, such as `*.example.com`."
+page = "Shell/Hosts"
+kind = { type = "list", of = { type = "text" } }
+default = []

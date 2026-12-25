@@ -1,0 +1,26 @@
+{
+  "name": "Brutal Light",
+  "variant": "light",
+  "chrome": {
+    "base": "#f6f6f9",
+    "surface": "#ebebf0",
+    "hover": "#dedee6",
+    "border": "#d2d2dc",
+    "border_strong": "#b2b2c2",
+    "text": "#24242c",
+    "text_muted": "#58586a",
+    "text_bright": "#0e0e12",
+    "accent": "#2a5cae",
+    "danger": "#a13434"
+  },
+  "terminal": {
+    "foreground": "#24242c",
+    "background": "#f6f6f9",
+    "cursor": "#2a5cae",
+    "selection_background": "#c9d7ee",
+    "palette": [
+      "#24242c", "#a83636", "#34701f", "#7c5e00", "#2a5cae", "#8a34a2", "#126a76", "#686879",
+      "#5c5c6e", "#8c2424", "#235614", "#614900", "#1d4690", "#6e2084", "#0a525c", "#3e3e4c"
+    ]
+  }
+}

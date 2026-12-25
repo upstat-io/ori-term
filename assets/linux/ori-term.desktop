@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Ori Term
+GenericName=Terminal
+Comment=Terminal with tabs, split panes, and a settings window
+Icon=ori-term
+TryExec=ori-term
+Exec=ori-term
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;cli;
+StartupNotify=true
+StartupWMClass=ori-term
+X-TerminalArgExec=-e
+X-TerminalArgDir=--directory

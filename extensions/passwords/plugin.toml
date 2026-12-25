@@ -1,0 +1,19 @@
+title = "Password manager typing"
+description = "Types a password from your password manager when you ask for it, and only at a prompt that hides typing. Inspired by tmux-1password (https://github.com/yardnsm/tmux-1password) and tmux-bitwarden (https://github.com/Alkindi42/tmux-bitwarden)."
+version = "1.0.0"
+api = 1
+rights = ["screens", "processes", "input"]
+
+[[commands]]
+id = "passwords.fill"
+title = "Type password from the password manager"
+category = "Edit"
+
+[[settings]]
+id = "passwords.list"
+title = "Passwords"
+help = "Example: `server = [\"pass\", \"show\", \"server\"]`"
+docs = "Give a name and the program that prints the password, as in `server = [\"pass\", \"show\", \"server\"]`. Never put the password itself here."
+page = "Shell/Passwords"
+kind = { type = "map", of = { type = "list", of = { type = "text" } } }
+default = {}

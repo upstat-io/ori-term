@@ -1,0 +1,28 @@
+//! Windows, tabs and panes as pure data.
+//!
+//! A [`Session`] is a value. Every rearrangement is one operation,
+//! [`Session::rearrange`], which takes a [`Part`] out and puts it at a [`Place`].
+//! It either succeeds and says what changed, or leaves the session as it was.
+//! While something is dragged, the same operation runs on a copy.
+//!
+//! No I/O, threads, clock or GPU, and no knowledge of what a pane shows.
+
+#![forbid(unsafe_code)]
+
+mod arrange;
+mod drop;
+mod exact;
+mod floating;
+mod layout;
+mod saved;
+mod session;
+mod tree;
+
+pub use arrange::{Arrangement, Large};
+pub use drop::{Target, View};
+pub use exact::{Cells, Given};
+pub use floating::{Float, FloatId, Floating, Room};
+pub use layout::{Divider, DividerId, Frame, Layout, Rect, Size};
+pub use saved::{Invalid, SavedChild, SavedFloat, SavedNode, SavedSession, SavedTab, SavedWindow};
+pub use session::{Change, Closed, Delta, Name, Part, Place, Refusal, Session, Spot, Tab, TabId, Window, WindowId};
+pub use tree::{Axis, ContentId, MAX_DEPTH, MAX_PANES, Node, Pane, PaneId, Side, Split, SplitId};

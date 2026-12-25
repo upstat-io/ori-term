@@ -1,0 +1,22 @@
+[package]
+name = "ori-render"
+description = "Draws terminals and interface alike as pixel-aligned quads on the GPU."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+etagere = "0.2"
+ori-font = { path = "../ori-font" }
+ori-vt = { path = "../ori-vt" }
+png.workspace = true
+pollster = "0.4"
+thiserror = "2"
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "metal", "dx12", "gles", "glsl", "wgsl"] }
+
+[lints]
+workspace = true

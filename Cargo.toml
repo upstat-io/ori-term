@@ -1,88 +1,122 @@
 [workspace]
-members = [
-    "oriterm_core",
-    "oriterm",
-    "oriterm_ui",
-    "oriterm_ipc",
-    "oriterm_mux",
-    "crates/oriterm_test_support",
-]
-exclude = [
-    "crates/portable-pty",
-    "crates/vte",
-    "crates/wgpu-hal",
-]
-resolver = "2"
+resolver = "3"
+members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.0-alpha.20260528"
+version = "0.9.1"
 edition = "2024"
-license = "MIT"
+repository = "https://github.com/upstat-io/ori-term"
+publish = false
 
-[workspace.lints.rust]
-unsafe_code = "deny"
-dead_code = "deny"
-rust_2018_idioms = { level = "warn", priority = -1 }
-future_incompatible = { level = "warn", priority = -1 }
-unused_import_braces = "warn"
-unused_lifetimes = "warn"
-unused_qualifications = "warn"
+# What more than one crate uses. What only one uses stands in its own manifest.
+[workspace.dependencies]
+anyhow = "1"
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+libc = "0.2"
+omnilua = { version = "0.7.6", default-features = false }
+png = "0.18"
+rustix = "1.1.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1.14"
+unicode-width = "0.2.3"
+windows-sys = "0.61"
 
+# Every piece of unsafe code says why it is sound.
 [workspace.lints.clippy]
-# Deny all default clippy warnings (from Alacritty)
-all = { level = "deny", priority = -1 }
-# Pedantic as warnings (from Ratatui)
-pedantic = { level = "warn", priority = -1 }
-# Nursery as warnings
-nursery = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
 
-# Specific denies (from Alacritty)
-enum_glob_use = "deny"
-if_not_else = "deny"
+[profile.dev]
+opt-level = 1
+# Enough for backtraces, at a fraction of the disk space.
+debug = "line-tables-only"
 
-# Specific warns from Ratatui (restriction group, not covered by pedantic/nursery)
-as_underscore = "warn"
-deref_by_slicing = "warn"
-else_if_without_else = "warn"
-empty_line_after_doc_comments = "warn"
-equatable_if_let = "warn"
-fn_to_numeric_cast_any = "warn"
-format_push_string = "warn"
-map_err_ignore = "warn"
-mixed_read_write_in_expression = "warn"
-needless_raw_strings = "warn"
-or_fun_call = "warn"
-redundant_type_annotations = "warn"
-rest_pat_in_fully_bound_structs = "warn"
-string_lit_chars_any = "warn"
-string_slice = "warn"
-unnecessary_self_imports = "warn"
+[profile.dev.package."*"]
+opt-level = 3
 
-# Allow noisy pedantic/nursery lints (from Ratatui + Alacritty common practice)
-cast_lossless = "allow"
-cast_possible_truncation = "allow"
-cast_possible_wrap = "allow"
-cast_precision_loss = "allow"
-cast_sign_loss = "allow"
-collapsible_if = "allow"
-manual_let_else = "allow"
-missing_const_for_fn = "allow"
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
-module_name_repetitions = "allow"
-must_use_candidate = "allow"
-option_if_let_else = "allow"
-redundant_pub_crate = "allow"
-significant_drop_tightening = "allow"
-similar_names = "allow"
-suboptimal_flops = "allow"
-too_many_arguments = "deny"
-too_many_lines = "deny"
-uninlined_format_args = "allow"
-unreadable_literal = "deny"
-unused_self = "deny"
+[profile.release]
+# Each crate as one piece makes the program a sixth smaller and all of it a little faster.
+# `fat` makes it smaller still, but reading output then takes a third more instructions.
+lto = "thin"
+codegen-units = 1
+# The names of functions, a seventh of the file, serve only debuggers and profilers.
+# `CARGO_PROFILE_RELEASE_STRIP=none` keeps them. A panic says its file and line without.
+strip = "symbols"
 
-[patch.crates-io]
-vte = { path = "crates/vte" }
-wgpu-hal = { path = "crates/wgpu-hal" }
-portable-pty = { path = "crates/portable-pty" }
+[profile.release.package]
+# None of these has a part in what is printed, typed or drawn, and made for speed they are
+# 1.2 MB larger. Ours: the daemon and tmux pass on control, never what programs print.
+ori-config = { opt-level = "s" }
+ori-daemon = { opt-level = "s" }
+ori-mcp = { opt-level = "s" }
+ori-setup = { opt-level = "s" }
+ori-tmux = { opt-level = "s" }
+# Colour schemes are read when they are chosen.
+ori-theme = { opt-level = "s" }
+# The desktop, its clipboard and its fonts, and screen readers.
+accesskit = { opt-level = "s" }
+accesskit_atspi_common = { opt-level = "s" }
+accesskit_consumer = { opt-level = "s" }
+accesskit_unix = { opt-level = "s" }
+atspi = { opt-level = "s" }
+atspi-common = { opt-level = "s" }
+atspi-proxies = { opt-level = "s" }
+calloop = { opt-level = "s" }
+smithay-client-toolkit = { opt-level = "s" }
+softbuffer = { opt-level = "s" }
+tree_magic_mini = { opt-level = "s" }
+wayland-backend = { opt-level = "s" }
+wayland-client = { opt-level = "s" }
+wayland-cursor = { opt-level = "s" }
+wayland-protocols = { opt-level = "s" }
+wayland-protocols-plasma = { opt-level = "s" }
+wayland-protocols-wlr = { opt-level = "s" }
+wl-clipboard-rs = { opt-level = "s" }
+x11rb = { opt-level = "s" }
+x11rb-protocol = { opt-level = "s" }
+xcursor = { opt-level = "s" }
+x11-dl = { opt-level = "s" }
+fontique = { opt-level = "s" }
+yeslogic-fontconfig-sys = { opt-level = "s" }
+zbus = { opt-level = "s" }
+zbus_names = { opt-level = "s" }
+zbus_xml = { opt-level = "s" }
+zvariant = { opt-level = "s" }
+zvariant_utils = { opt-level = "s" }
+# Files that are read when they change, and code of plugins before it runs.
+lua-code = { opt-level = "s" }
+lua-lex = { opt-level = "s" }
+lua-parse = { opt-level = "s" }
+nom = { opt-level = "s" }
+notify = { opt-level = "s" }
+# Patterns are read once; what searches with them stays fast.
+regex-syntax = { opt-level = "s" }
+quick-xml = { opt-level = "s" }
+saphyr-parser = { opt-level = "s" }
+toml = { opt-level = "s" }
+toml_edit = { opt-level = "s" }
+toml_parser = { opt-level = "s" }
+toml_writer = { opt-level = "s" }
+xxhash-rust = { opt-level = "s" }
+# Shaders are translated once at the start, and those of the person when they are set.
+codespan-reporting = { opt-level = "s" }
+glow = { opt-level = "s" }
+gpu-allocator = { opt-level = "s" }
+khronos-egl = { opt-level = "s" }
+naga = { opt-level = "s" }
+petgraph = { opt-level = "s" }
+pp-rs = { opt-level = "s" }
+# What the others are built with.
+anyhow = { opt-level = "s" }
+async-executor = { opt-level = "s" }
+async-io = { opt-level = "s" }
+async-process = { opt-level = "s" }
+filedescriptor = { opt-level = "s" }
+indexmap = { opt-level = "s" }
+inotify = { opt-level = "s" }
+mio = { opt-level = "s" }
+os_pipe = { opt-level = "s" }
+portable-pty = { opt-level = "s" }
+serial2 = { opt-level = "s" }
+sha2 = { opt-level = "s" }
+uuid = { opt-level = "s" }

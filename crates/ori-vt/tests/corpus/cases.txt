@@ -1,0 +1,2197 @@
+# Edge cases of terminal behaviour. The format is described in README.md.
+
+# == wide ==
+
+case a wide character at the last column moves to the next row
+  size 3x4
+  in abc中x
+  screen |abc|中x|
+  wraps 1
+  cell 1;4 wrap-spacer
+  see ghostty:Terminal.zig "print wide char at edge creates spacer head"
+
+case a wide character ending at the last column waits to wrap
+  size 3x4
+  in ab中
+  cursor 1;4
+  screen |ab中|
+  see foot:CHANGELOG.md Crash when printing double-width
+
+case a wide character does not fit without auto-wrap
+  size 2x5
+  in \e[?7lAAAA中
+  screen |AAAA|
+  cursor 1;5
+  see ghostty:Terminal.zig "disabled wraparound with wide char and one space"
+
+case a wide character without auto-wrap leaves a full row alone
+  size 2x5
+  in \e[?7lAAAAA中
+  screen |AAAAA|
+  cursor 1;5
+  see ghostty:Terminal.zig "disabled wraparound with wide char and no space"
+
+case writing on the left half blanks the right half
+  in 中\e[Hx
+  screen |x|
+  cell 1;2 plain
+  see ghostty:Terminal.zig "print over wide char at 0,0"
+
+case writing on the right half blanks the left half
+  in 中\e[1;2Hx
+  screen | x|
+  cell 1;1 plain
+  see ghostty:Terminal.zig "print over wide spacer tail"
+
+case a wide character over the halves of two others
+  in 中文\e[1;2H字x
+  screen | 字x|
+  see kitty:screen_tests.json "writing_with_cursor_on_trailer_of_wide_character"
+
+case a run of text starting and ending inside wide characters
+  in 中文字\e[1;2Habc
+  screen | abc字|
+  see ghostty:Terminal.zig "printSlice wide, space, wide at the right edge"
+
+case halves keep the background they had
+  in \e[41m中\e[m\e[1;2Hx
+  cell 1;1 bg=1
+  cell 1;2 plain
+  see ghostty:Terminal.zig "print over wide char with bg color"
+
+case the kernel's way to rub out half a wide character
+  in ⛅\b \b
+  cursor 1;2
+  screen |
+  see kitty:screen_tests.json "backspace_wide_characters"
+
+case deleting the left half does not leave the right one behind
+  in 漢x\e[H\e[P
+  screen | x|
+  cell 1;1 plain
+  see alacritty#9140
+
+case deleting from the right half
+  in 漢x\e[1;2H\e[P
+  screen | x|
+  see ghostty:Terminal.zig "deleteChars split wide character from spacer tail"
+
+case deleting up to the middle of a wide character
+  in ab漢x\e[1;1H\e[3P
+  screen | x|
+  see ghostty:Terminal.zig "deleteChars split wide character from end"
+
+case deleting next to a wide character across the right margin
+  size 3x8
+  in ab漢cdefg\e[?69h\e[1;3s\e[1;1H\e[P
+  screen |b   cdef|g|
+  cell 1;2 plain
+  see ghostty:Terminal.zig "deleteChars wide char across right margin"
+
+case inserting at the right half blanks both
+  in 漢x\e[1;2H\e[@
+  screen |   x|
+  see ghostty:Terminal.zig "insertBlanks split multi-cell character from tail"
+
+case inserting pushes half a wide character off the end
+  size 2x5
+  in abc漢\e[H\e[@
+  screen | abc|
+  cell 1;5 plain
+  see ghostty:Terminal.zig "insertBlanks split multi-cell character"
+
+case inserting before a wide character on the right margin
+  size 3x8
+  in ab漢cd\e[?69h\e[1;3s\e[H\e[@
+  screen | ab cd|
+  cell 1;4 plain
+  see ghostty:Terminal.zig "insertBlanks wide char straddling right margin"
+
+case erasing characters from the right half
+  in 漢字x\e[1;2H\e[X
+  screen |  字x|
+  see ghostty:Terminal.zig "eraseChars wide char splits proper cell boundaries"
+
+case erasing to the end of the line from the right half
+  in ab漢c\e[1;4H\e[K
+  screen |ab|
+  cell 1;3 plain
+  see ghostty:Terminal.zig "eraseLine right wide character"
+
+case erasing to the start of the line up to the left half
+  in ab漢c\e[1;3H\e[1K
+  screen |    c|
+  cell 1;4 plain
+  see ghostty:Terminal.zig "eraseLine left wide character"
+
+case erasing the display below from the right half
+  in 漢\r\n漢\r\n漢\e[2;2H\e[J
+  screen |漢|
+  see ghostty:Terminal.zig "eraseDisplay below split multi-cell"
+
+case erasing the display above up to the left half
+  in 漢\r\n漢x\r\n漢\e[2;1H\e[1J
+  screen ||  x|漢|
+  see ghostty:Terminal.zig "eraseDisplay above split multi-cell"
+
+case scrolling between margins that cut wide characters
+  size 3x6
+  in x中y\r\nx文y\r\nx字y\e[?69h\e[1;2s\e[S
+  screen |x  y|x  y|   y|
+  see ghostty:Terminal.zig "deleteLines wide characters split by left/right scroll region boundaries"
+
+case inserting lines between margins that cut wide characters
+  size 3x6
+  in x中y\r\nx文y\e[?69h\e[3;4s\e[1;3H\e[L
+  screen |x|x  y|   y|
+  see kitty:screen_tests.json "wide_collision_at_scroll_margin"
+
+case a wide character in insert mode pushes two columns
+  size 2x5
+  in abcd\e[H\e[4h中
+  screen |中abc|
+  cursor 1;3
+  see ghostty:Terminal.zig "insert mode with wide characters"
+
+case insert mode pushes a wide character off whole
+  size 2x5
+  in abc中\e[H\e[4hx
+  screen |xabc|
+  cell 1;5 plain
+  see ghostty:Terminal.zig "insert mode pushing off wide character"
+
+case copying a rectangle that cuts wide characters
+  size 3x8
+  in a中文b\e[1;3;1;4;1;3;1;1$v
+  screen |a中文b|
+  cell 3;1 plain
+  see ghostty:Terminal.zig "deleteLines wide characters split by left/right scroll region boundaries"
+
+case filling a rectangle over half of a wide character
+  in 中文\e[88;1;2;1;3$x
+  screen | XX|
+  see xterm:charproc.c CASE_DECFRA
+
+case a column of width two holds one wide character a row
+  size 3x2
+  in 中文字
+  screen |中|文|字|
+  wraps 1 2
+  see ghostty:Terminal.zig "print wide char with 1-column width"
+
+case a wide character narrower than the margins cannot hold is not drawn half
+  size 2x6
+  in \e[?69h\e[2;3s\e[1;3H中
+  screen || 中|
+  cell 1;3 plain
+  see ghostty:Terminal.zig "print wide char at right margin does not create spacer head"
+
+case a wide character outside the right margin wraps onto the left one
+  size 3x6
+  in \e[?69h\e[2;4s\e[1;6H中
+  screen || 中|
+  cursor 2;4
+  see ghostty:Terminal.zig "print wide wrapping from outside right margin lands on margin"
+
+case replacing what follows an early wrap clears the spacer
+  size 3x4
+  in abc中\e[1;4Hx
+  screen |abcx|中|
+  wraps
+  cell 1;4 plain
+  see ghostty:Terminal.zig "eraseChars wide char wrap boundary conditions"
+
+case deleting characters moves no spacer into the line
+  size 3x4
+  in abc中\e[1;1H\e[P
+  screen |bc|中|
+  cell 1;3 plain
+  see ghostty:Terminal.zig "deleteChars with a spacer head at the end"
+
+# == clusters ==
+
+case a combining mark joins the character before it
+  in e\u{301}x
+  screen |e\u{301}x|
+  cursor 1;3
+  see ghostty:Terminal.zig "print invalid VS16 with second char (combining)"
+
+case a combining mark at a pending wrap stays on its row
+  size 2x4
+  in abce\u{306}
+  screen |abce\u{306}|
+  cursor 1;4
+  see kitty:screen_tests.json "draw_combining_and_nul"
+
+case a combining mark with nothing before it is dropped
+  in \u{301}\u{200d}a
+  screen |a|
+  cursor 1;2
+  see ghostty:Terminal.zig "zero-width character at start"
+
+case a combining mark joins a wide character from its right half
+  in 😸\e[1;2H\u{304}
+  screen |😸\u{304}|
+  cursor 1;2
+  see kitty:screen_tests.json "writing_with_cursor_on_trailer_of_wide_character"
+
+case marks on one cell are limited
+  in a\*500{\xcc\x81}b
+  cursor 1;3
+  see ghostty:Terminal.zig "caps zero-width codepoints attached to one cell"
+
+case overwriting a cluster clears its marks
+  in e\u{301}\e[Hx
+  screen |x|
+  see ghostty:Terminal.zig "overwrite grapheme should clear grapheme data"
+
+case deleting moves clusters whole
+  in ae\u{301}b\e[H\e[P
+  screen |e\u{301}b|
+  see ghostty:Terminal.zig "insertBlanks shift graphemes"
+
+case inserting lines moves clusters whole
+  in e\u{301}\e[H\e[L
+  screen ||e\u{301}|
+  see ghostty:Terminal.zig "insertLines multi-codepoint graphemes"
+
+case an emoji joined from three
+  in 👨\u{200d}👩\u{200d}👧|
+  cursor 1;4
+  see ghostty:Terminal.zig "print multicodepoint grapheme, mode 2027"
+
+case joined emoji without cluster mode take their own cells
+  in \e[?2027l👨\u{200d}👩
+  cursor 1;5
+  see ghostty:Terminal.zig "print multicodepoint grapheme, disabled mode 2027"
+
+case a joiner between letters joins nothing
+  in X\u{200d}Y
+  cursor 1;3
+  see kitty:screen_tests.json "zwj"
+
+case a flag takes two columns
+  in 🇮🇳x
+  cursor 1;4
+  see kitty:screen_tests.json "regional_indicators"
+
+case three regional indicators are a flag and one more
+  in 🇮🇳🇫
+  cursor 1;4
+  see ghostty:Terminal.zig "enabling grapheme mode handles stored breaks"
+
+case a skin tone joins its base
+  in 👩🏽x
+  cursor 1;4
+  see kitty:screen_tests.json "emoji_skin_tone_modifiers"
+
+case a skin tone after a quote stands alone
+  in "🏿"
+  cursor 1;5
+  see ghostty:Terminal.zig "Fitzpatrick skin tone next to non-base"
+
+case a skin tone widens a narrow base
+  in ☝🏽x
+  cursor 1;4
+  see ghostty:Terminal.zig "Fitzpatrick skin tone widens a narrow base like VS16"
+
+case the emoji selector widens
+  in ❤\u{fe0f}x
+  cell 1;1 wide
+  cell 1;2 spacer
+  cursor 1;4
+  see kitty:screen_tests.json "variation_selectors"
+
+case the emoji selector does not widen without cluster mode
+  in \e[?2027l❤\u{fe0f}x
+  cursor 1;3
+  see ghostty:Terminal.zig "VS16 doesn't make character with 2027 disabled"
+
+case the emoji selector on a letter changes nothing
+  in x\u{fe0f}y
+  cursor 1;3
+  see ghostty:Terminal.zig "print invalid VS16 grapheme"
+
+case the emoji selector on a wide character changes nothing
+  in ⛔\u{fe0f}\u{fe0f}x
+  cursor 1;4
+  see kitty:screen_tests.json "variation_selectors"
+
+case widening in the last two columns fills the row
+  size 2x3
+  in a#\u{fe0f}b
+  screen |a#\u{fe0f}|b|
+  wraps 1
+  see ghostty:Terminal.zig "VS16 to make wide character with pending wrap"
+
+case widening in the last column moves to the next row
+  size 2x3
+  in ab#\u{fe0f}
+  screen |ab|#\u{fe0f}|
+  cursor 2;3
+  wraps 1
+  cell 1;3 wrap-spacer
+  see ghostty:Terminal.zig "VS16 to make wide character on next line"
+
+case widening moves the link along
+  size 2x3
+  in ab\e]8;;http://a\a#\u{fe0f}
+  cell 2;1 wide link=http://a
+  cell 2;2 spacer link=http://a
+  see ghostty:Terminal.zig "VS16 to make wide character on next line with hyperlink"
+
+case widening on the last row scrolls
+  size 1x3
+  in ab#\u{fe0f}
+  screen |#\u{fe0f}|
+  history |ab|
+  see ghostty:Terminal.zig "grapheme transfer when widening scrolls a single row"
+
+case widening without auto-wrap stays narrow at the edge
+  size 2x5
+  in \e[?7lAAAA❤\u{fe0f}
+  cursor 1;5
+  cell 1;5 plain
+  see ghostty:Terminal.zig "disabled wraparound with wide grapheme and half space"
+
+case widening in insert mode pushes the text along
+  in ab\e[H\e[4h❤\u{fe0f}
+  screen |❤\u{fe0f}ab|
+  see foot#1947
+
+case widening over half of a wide character blanks it
+  in x中\e[H▶\u{fe0f}
+  screen |▶\u{fe0f}|
+  cell 1;3 plain
+  see kitty:screen_tests.json "wide_character_after_scaled_text_collision"
+
+case the text selector narrows
+  in 😐\u{fe0e}x
+  cursor 1;3
+  cell 1;1 plain
+  see kitty#8794
+
+case the text selector clears a pending wrap
+  size 2x4
+  in 🍋☔\u{fe0e}
+  cursor 1;4
+  cell 1;4 plain
+  see ghostty:Terminal.zig "VS15 to make narrow character with pending wrap"
+
+case the text selector on a character without a text form
+  in 🧠\u{fe0e}x
+  cursor 1;4
+  see ghostty:Terminal.zig "print invalid VS15 following emoji is wide"
+
+case a row of keycap stars wraps each whole
+  size 5x3
+  in *\u{fe0f}*\u{fe0f}
+  screen |*\u{fe0f}|*\u{fe0f}|
+  see kitty:screen_tests.json "variation_selectors"
+
+case a Devanagari conjunct is one wide cell
+  in क\u{94d}ष
+  cursor 1;3
+  cell 1;1 wide
+  see ghostty:Terminal.zig "print Devanagari grapheme should be wide"
+
+case Thai sara am widens its consonant once
+  in จำ
+  cursor 1;3
+  see kitty:screen_tests.json "spacing_marks_widen_cells"
+
+case more spacing marks than two columns hold go on
+  in จำำ
+  cursor 1;4
+  see kitty:screen_tests.json "spacing_marks_widen_cells"
+
+case a cursor movement ends the cluster
+  in 🇫\e[C\e[D🇷
+  cursor 1;3
+  see foot#2383
+
+# glibc and xterm count one. With none, as kitty has it, a program that writes over
+# the row leaves the last character of what was there before.
+case a soft hyphen takes a column, as programs count it
+  in a\u{ad}b
+  cursor 1;4
+  see xterm:wcwidth.c, against kitty:screen_tests.json "soft_hyphen"
+
+case Hangul letters compose in one cell
+  in \u{1112}\u{1161}\u{11ab}x
+  cursor 1;4
+  see ghostty:Terminal.zig "graphemeWidth parity"
+
+# == wrap ==
+
+case the last column waits for the next character
+  size 3x5
+  in ABCDE
+  cursor 1;5
+  screen |ABCDE|
+  wraps
+  see ghostty:Terminal.zig "soft wrap"
+
+case an exact row then a new line leaves no gap
+  size 3x5
+  in ABCDE\r\nF
+  screen |ABCDE|F|
+  wraps
+  see ghostty:Terminal.zig "linefeed unsets pending wrap"
+
+case a carriage return cancels the pending wrap
+  size 3x5
+  in ABCDE\rX
+  screen |XBCDE|
+  see ghostty:Terminal.zig "carriage return unsets pending wrap"
+
+case moving to where the cursor is cancels the pending wrap
+  size 3x5
+  in ABCDE\e[1;5HX
+  screen |ABCDX|
+  see ghostty:Terminal.zig "cursorPos resets wrap"
+
+case moving right at the edge cancels the pending wrap
+  size 3x5
+  in ABCDE\e[CX
+  screen |ABCDX|
+  see ghostty:Terminal.zig "cursorRight resets wrap"
+
+case moving up cancels the pending wrap
+  size 3x5
+  in \r\nABCDE\e[AX
+  screen |    X|ABCDE|
+  see ghostty:Terminal.zig "cursorUp resets wrap"
+
+case moving down cancels the pending wrap
+  size 3x5
+  in ABCDE\e[BX
+  screen |ABCDE|    X|
+  see ghostty:Terminal.zig "cursorDown resets wrap"
+
+case a backspace from a pending wrap moves off the last column
+  size 3x5
+  in ABCDE\bX
+  screen |ABCXE|
+  see ghostty:Terminal.zig "cursorLeft unsets pending wrap state"
+
+case scrolling keeps the pending wrap
+  size 5x5
+  in \e[3;1HABCDE\e[SX
+  screen ||ABCDE|     |X|
+  see ghostty:Terminal.zig "scrollUp preserves pending wrap"
+
+case colours keep the pending wrap
+  size 3x5
+  in ABCDE\e[31mX
+  screen |ABCDE|X|
+  wraps 1
+  see alacritty#6513
+
+case erasing with a wrap pending erases the last column
+  size 3x5
+  in ABCDE\e[KX
+  screen |ABCDX|
+  see ghostty:Terminal.zig "eraseLine resets pending wrap"
+
+case erasing to the start with a wrap pending stays on the row
+  size 2x2
+  in 世\r\nxy\e[1K
+  screen |世|
+  see kitty:screen_tests.json "erase_to_start_of_line_with_wrap_pending"
+
+case deleting with a wrap pending takes the last column
+  size 2x4
+  in ab界\e[Px
+  screen |ab x|
+  see kitty#10921
+
+case inserting with a wrap pending
+  size 2x4
+  in abcd\e[@x
+  screen |abcx|
+  see kitty#10921
+
+case erasing characters with a wrap pending
+  size 2x5
+  in ABCDE\e[XX
+  screen |ABCDX|
+  see ghostty:Terminal.zig "eraseChars resets pending wrap"
+
+case inserting lines with a wrap pending returns to the left
+  size 3x5
+  in ABCDE\e[LB
+  screen |B|ABCDE|
+  see ghostty:Terminal.zig "insertLines resets pending wrap"
+
+case a tab at a pending wrap stays at the edge
+  size 2x4
+  in abcd\tx
+  screen |abcd|x|
+  see xterm:tabs.c TabToNextStop
+
+case a back tab cancels the pending wrap
+  size 2x10
+  in 0123456789\e[ZX
+  screen |01234567X9|
+  see foot:csi.c term_cursor_left
+
+case auto-wrap off overwrites the last column
+  size 2x4
+  in \e[?7labcdef
+  screen |abcf|
+  see alacritty:term/mod.rs wrapline
+
+case auto-wrap turned back on wraps what was pending
+  size 2x4
+  in \e[?7labcd\e[?7hx
+  screen |abcd|x|
+  see xterm:charproc.c dotext
+
+case text over a wrapped row's end makes it a line of its own
+  size 3x5
+  in ABCDEF\e[1;5HX
+  screen |ABCDX|F|
+  wraps
+  see alacritty:term/mod.rs WRAPLINE
+
+case text over the middle of a wrapped row keeps it wrapped
+  size 3x5
+  in ABCDEF\e[1;2HX
+  wraps 1
+  see alacritty:term/mod.rs WRAPLINE
+
+case erasing the end of a wrapped row cuts the line
+  size 3x5
+  in ABCDEF\e[1;1H\e[K
+  screen ||F|
+  wraps
+  see ghostty:Terminal.zig "eraseLine resets wrap"
+
+case deleting characters cuts a wrapped line
+  size 3x5
+  in ABCDEF\e[1;1H\e[P
+  screen |BCDE|F|
+  wraps
+  see ghostty:Terminal.zig "deleteChars resets wrap"
+
+case back index from a pending wrap
+  size 3x5
+  in ABCDE\e6X
+  screen |ABCXE|
+  see ghostty:Terminal.zig "backIndex moves cursor left"
+
+case a wrap below the scroll region stays on the last row
+  size 3x4
+  in \e[1;2r\e[3;1Habcdef
+  screen |||efcd|
+  wraps
+  see ghostty:Terminal.zig "index from the bottom outside of scroll region"
+
+# == reverse wrap ==
+
+case reverse wrap returns to the end of a wrapped row
+  size 3x5
+  in \e[?45hABCDE1\e[2DX
+  screen |ABCDX|1|
+  see ghostty:Terminal.zig "cursorLeft reverse wrap"
+
+case reverse wrap stops at a line that did not wrap
+  size 3x5
+  in \e[?45hABCDE\r\n1\e[2DX
+  screen |ABCDE|X|
+  see ghostty:Terminal.zig "cursorLeft reverse wrap with no soft wrap"
+
+case reverse wrap counts the pending wrap as a column
+  size 3x5
+  in \e[?45hABCDE\e[DX
+  screen |ABCDX|
+  see ghostty:Terminal.zig "cursorLeft reverse wrap with pending wrap state"
+
+case extended reverse wrap crosses line ends
+  size 3x5
+  in \e[?1045hABCDE\r\n1\e[2DX
+  screen |ABCDX|1|
+  see ghostty:Terminal.zig "cursorLeft extended reverse wrap"
+
+case extended reverse wrap goes round to the bottom
+  size 3x5
+  in \e[?1045hABCDE\r\n1\e[7DX
+  screen |ABCDE|1|    X|
+  see ghostty:Terminal.zig "cursorLeft extended reverse wrap bottom wraparound"
+
+case extended reverse wrap above the region stops at the top
+  size 5x5
+  in \e[?1045h\e[3;5r\e[2;1H\e[1000D
+  cursor 1;1
+  see ghostty:Terminal.zig "cursorLeft extended reverse wrap above top scroll region"
+
+case reverse wrap needs auto-wrap
+  size 3x5
+  in ABCDE1\e[?45h\e[?7l\e[5D
+  cursor 2;1
+  see xterm:cursor.c CursorBack
+
+case a backspace wraps back too
+  size 3x5
+  in \e[?45hABCDE1\b\bX
+  screen |ABCDX|1|
+  see kitty:screen_tests.json "backspace"
+
+case without reverse wrap a huge move stops at the left
+  size 3x5
+  in ABCDE1\e[100D
+  cursor 2;1
+  see kitty:screen_tests.json "backspace"
+
+# == cursor ==
+
+case positions beyond the screen are clamped
+  in \e[500;500HX
+  cursor 5;10
+  see ghostty:Terminal.zig "cursorPos off the screen"
+
+case zero means one in a position
+  in ab\e[0;0HX
+  screen |Xb|
+  see wezterm:csi.rs test_cup
+
+case an empty first parameter keeps its default
+  in \e[;5HX
+  screen |    X|
+  see wezterm:csi.rs test_hvp
+
+case a negative number is not a position
+  in a\r\nb\e[-2dX
+  screen |a|bX|
+  see wezterm:csi.rs test_vpa
+
+case the row alone is set by VPA
+  in abc\e[3dX
+  screen |abc||   X|
+  see wezterm:csi.rs test_vpa
+
+case the column alone is set by CHA and HPA
+  in abcdef\e[2GX\e[4`Y
+  screen |aXcYef|
+  see wezterm:csi.rs test_cha
+
+case next and previous line start at the left
+  in abc\e[2EX\e[FY
+  screen |abc|Y|X|
+  see kitty:parser_tests.json "csi_simple_codes"
+
+case moving up stops at the top margin from inside
+  in \e[3;5r\e[4;1H\e[9AX
+  screen |||X|
+  see ghostty:Terminal.zig "cursorUp below top scroll margin"
+
+case moving up above the region reaches the top
+  in \e[3;5r\e[2;1H\e[9AX
+  screen |X|
+  see ghostty:Terminal.zig "cursorUp above top scroll margin"
+
+case moving down stops at the bottom margin from inside
+  in \e[1;3r\e[9BX
+  screen |||X|
+  see ghostty:Terminal.zig "cursorDown above bottom scroll margin"
+
+case moving down below the region reaches the bottom
+  in \e[1;3r\e[4;1H\e[9BX
+  screen |||||X|
+  see ghostty:Terminal.zig "cursorDown below bottom scroll margin"
+
+case moving left stops at the left margin from inside
+  in \e[?69h\e[3;5s\e[1;4H\e[9DX
+  screen |  X|
+  see ghostty:Terminal.zig "cursorLeft stops at left margin"
+
+case moving left of the left margin reaches the edge
+  in \e[?69h\e[3;5s\e[1;2H\e[9DX
+  screen |X|
+  see ghostty:Terminal.zig "cursorLeft left of left margin"
+
+case moving right stops at the right margin from inside
+  in \e[?69h\e[3;5s\e[1;1H\e[99CX
+  screen |    X|
+  see ghostty:Terminal.zig "cursorRight left of right margin"
+
+case moving right of the right margin reaches the edge
+  in \e[?69h\e[3;5s\e[1;6H\e[99CX
+  screen |         X|
+  see ghostty:Terminal.zig "cursorRight right of right margin"
+
+case a carriage return inside the margins goes to the left one
+  in \e[?69h\e[3;5s\e[1;4H\rX
+  screen |  X|
+  see ghostty:Terminal.zig "carriage return right of left margin moves to left margin"
+
+case a carriage return left of the margins goes to the edge
+  in \e[?69h\e[3;5s\e[1;2H\rX
+  screen |X|
+  see ghostty:Terminal.zig "carriage return left of left margin moves to zero"
+
+case vertical tab and form feed are line feeds
+  in a\x0bb\x0cc
+  screen |a| b|  c|
+  see wezterm:c0.rs test_lf
+
+case new line mode returns too
+  in \e[20ha\nb
+  screen |a|b|
+  see ghostty:Terminal.zig "linefeed mode automatic carriage return"
+
+case NEL is a line feed and a return
+  in ab\eEc
+  screen |ab|c|
+  see wezterm:c1.rs test_nel
+
+# == saved cursor ==
+
+case a restore without a save goes home and resets the pen
+  in ab\e[31m\e8X
+  screen |Xb|
+  cell 1;1 plain
+  see xterm:cursor.c CursorRestore
+
+case the pending wrap is saved
+  size 3x6
+  in violet\e7\e[3;2H\e8!
+  screen |violet|!|
+  wraps 1
+  see kitty:screen_tests.json "pending_wrap_on_restore"
+
+case a cursor saved on the last column has no pending wrap
+  size 3x6
+  in violet\e[1;6H\e7\e[3;2H\e8!
+  screen |viole!|
+  see kitty:screen_tests.json "pending_wrap_on_restore"
+
+case origin mode is saved
+  in \e[2;4r\e[?6h\e7\e[?6l\e8X
+  screen ||X|
+  modes ?6
+  see alacritty#8636
+
+case the pen and the character set are saved
+  in \e[1;31m\e(0\e7\e[m\e(B\e8q
+  screen |─|
+  cell 1;1 bold fg=1
+  see ghostty:Terminal.zig "saveCursor"
+
+case protection is saved
+  in \e[1"q\e7\e[0"q\e8X
+  cell 1;1 protected
+  see ghostty:Terminal.zig "saveCursor protected pen"
+
+case each screen has its own saved cursor
+  in ab\e7\e[?47h\e[3;3H\e7\e[?47l\e8X
+  screen |abX|
+  see xterm:cursor.c CursorSave
+
+case the short forms save and restore
+  in \e[2;3H\e[s\e[H\e[uX
+  screen ||  X|
+  see ghostty:stream.zig "SCOSC"
+
+case with side margins on, CSI s sets them
+  in \e[?69h\e[3;5sX\e[4GY
+  screen |X  Y|
+  see ghostty:stream.zig "SCOSC"
+
+case the saved cursor follows its text to a wider screen
+  size 5x5
+  in OOOOOOX\e[D\e7
+  resize 5x20
+  in \e8Y
+  screen |OOOOOOY|
+  see ghostty#5718
+
+case the saved cursor follows its text to a narrower screen
+  size 5x10
+  in OOOOOOOX\e[D\e7\e[H
+  resize 5x5
+  in \e8Y
+  screen |OOOOO|OOY|
+  see wezterm#6669
+
+case a saved pending wrap finds room on a wider screen
+  size 3x4
+  in ABCD\e7\e[H
+  resize 3x6
+  in \e8X
+  screen |ABCDX|
+  see foot#1954
+
+case a saved cursor outside a smaller screen is brought in
+  size 5x10
+  in \e[5;10H\e7\e[H
+  resize 2x4
+  in \e8
+  cursor 2;4
+  see ghostty:Terminal.zig "saveCursor resize"
+
+# == scroll regions ==
+
+case a region of one row is refused
+  in \e[2;2r\eP$qr\e\\
+  reply \eP1$r1;5r\e\\
+  see ghostty:Terminal.zig "setTopAndBottomMargin top equal to bottom"
+
+case a region with its bottom above its top is refused
+  in ab\e[4;2r\eP$qr\e\\
+  cursor 1;3
+  reply \eP1$r1;5r\e\\
+  see alacritty:CHANGELOG.md Discard scrolling region escape
+
+case a region beyond the screen is cut to it
+  in \e[2;9999r\eP$qr\e\\
+  reply \eP1$r2;5r\e\\
+  see xterm:charproc.c CASE_DECSTBM
+
+case a region that starts beyond the screen is refused
+  in \e[9;12r\eP$qr\e\\
+  reply \eP1$r1;5r\e\\
+  see ghostty/GHSA-hcr9-7hcr-mjm8
+
+case setting a region moves the cursor home
+  in abc\e[2;4rX
+  screen |Xbc|
+  see ghostty:Terminal.zig "setTopAndBottomMargin simple"
+
+case a line feed at the bottom margin scrolls the region
+  in a\r\nb\r\nc\r\nd\r\ne\e[2;4r\e[4;1H\nX
+  screen |a|c|d|X|e|
+  see ghostty:Terminal.zig "index inside scroll region"
+
+case a line feed below the region stops at the last row
+  in \e[1;2r\e[5;1Hx\n\ny
+  screen |||||xy|
+  see alacritty:ref/newline_with_cursor_beyond_scroll_region
+
+case a region at the top fills the scrollback
+  size 3x4
+  in \e[1;2ra\r\nb\r\nc\e[3;1Hs
+  screen |b|c|s|
+  history |a|
+  see ghostty:Terminal.zig "index bottom of scroll region creates scrollback"
+
+case a region below the top fills no scrollback
+  size 3x4
+  in \e[2;3r\e[2;1Ha\r\nb\r\nc
+  screen ||b|c|
+  history |
+  see ghostty:Terminal.zig "index bottom of scroll region no scrollback"
+
+case reverse index at the top margin
+  in a\r\nb\r\nc\e[2;3r\e[2;1H\eMX
+  screen |a|X|b|
+  see ghostty:Terminal.zig "reverseIndex top/bottom margins"
+
+case reverse index above the region
+  in a\r\nb\r\nc\e[3;5r\e[2;1H\eM\eMX
+  screen |X|b|c|
+  see ghostty:Terminal.zig "reverseIndex outside top/bottom margins"
+
+case a line feed outside the side margins does not scroll
+  in a\r\nb\e[?69h\e[2;5s\e[1;2r\e[2;1H\nX
+  screen |a|X|
+  see ghostty:Terminal.zig "index outside left/right margin"
+
+case a line feed between the side margins scrolls only them
+  size 3x5
+  in ABC\r\nDEF\r\nGHI\e[?69h\e[2;3s\e[3;2H\n
+  screen |AEF|DHI|G|
+  history |
+  see ghostty:Terminal.zig "index inside left/right margin"
+
+case a scroll count beyond everything
+  size 3x4
+  in a\r\nb\r\nc\e[2147483647S
+  screen |
+  history |a|b|c|
+  see kitty#10333
+
+case a scroll down beyond everything
+  size 3x4
+  in a\r\nb\r\nc\e[2147483647T
+  screen |
+  history |
+  see kitty:screen_tests.json "scroll_huge_count"
+
+case scrolling down takes nothing from the history
+  size 2x4
+  in a\r\nb\r\nc\e[T
+  screen ||b|
+  history |a|
+  see alacritty:CHANGELOG.md Scroll down escape
+
+case scroll down with five parameters is mouse highlighting
+  in a\e[1;2;3;4;5T
+  screen |a|
+  see xterm:charproc.c CASE_TRACK_MOUSE
+
+case new rows take the background
+  size 2x3
+  in a\r\nb\e[44m\n
+  cell 2;3 bg=4
+  see ghostty:Terminal.zig "index bottom of primary screen background sgr"
+
+case inserting lines pushes the rest down inside the region
+  in 0\r\n1\r\n2\r\n3\r\n4\e[2;4r\e[2;1H\e[L
+  screen |0||1|2|4|
+  see kitty:screen_tests.json "insert_and_delete_lines"
+
+case inserting more lines than fit
+  in 0\r\n1\r\n2\r\n3\r\n4\e[2;4r\e[2;1H\e[10L
+  screen |0||||4|
+  see kitty:screen_tests.json "insert_and_delete_lines"
+
+case inserting lines outside the region does nothing
+  in 0\r\n1\r\n2\e[1;2r\e[3;1H\e[L
+  screen |0|1|2|
+  see ghostty:Terminal.zig "insertLines outside of scroll region"
+
+case deleting lines between side margins
+  in ABC123\r\nDEF456\r\nGHI789\e[?69h\e[2;4s\e[2;2H\e[M
+  screen |ABC123|DHI756|G   89|
+  see ghostty:Terminal.zig "deleteLines left/right scroll region"
+
+case deleting lines keeps them out of the history
+  size 2x3
+  in a\r\nb\e[H\e[M
+  screen |b|
+  history |
+  see ghostty:Terminal.zig "deleteLines simple"
+
+case deleting half of a wrapped line cuts the rest off
+  size 5x3
+  in aaaAAA\r\nbbbBB\e[2;1H\e[M
+  screen |aaa|bbb|BB|
+  wraps 2
+  see ghostty:Terminal.zig "insertLines and deleteLines soft wrap state"
+
+case inserting inside a wrapped line cuts it
+  size 5x3
+  in aaaAA\e[2;1H\e[L
+  screen |aaa||AA|
+  wraps
+  see ghostty:Terminal.zig "insertLines and deleteLines soft wrap state"
+
+case a wrapped line pushed half out of the region is cut
+  size 5x3
+  in aaaAA\r\nbbbBB\e[1;4r\e[1;1H\e[L
+  screen ||aaa|AA|bbb|
+  wraps 2
+  see ghostty:Terminal.zig "insertLines and deleteLines soft wrap state"
+
+case a line that wraps at the bottom margin stays whole
+  size 4x3
+  in \e[2;3r\e[3;1Habcde
+  screen ||abc|de|
+  wraps 2
+  see ghostty:Terminal.zig "input that forces scroll"
+
+case inserting columns between margins
+  in ABCDE\r\nFGHIJ\e[?69h\e[2;4s\e[1;3H\e['}
+  screen |AB CE|FG HJ|
+  see ghostty:Terminal.zig "insertColumns with margins"
+
+case deleting columns between margins
+  in ABCDE\r\nFGHIJ\e[?69h\e[2;4s\e[1;2H\e['~
+  screen |ACD E|FHI J|
+  see ghostty:Terminal.zig "deleteColumns with margins"
+
+case back index at the left margin scrolls right
+  in ABC\r\nDEF\e[H\e6
+  screen | ABC| DEF|
+  see ghostty:Terminal.zig "backIndex scrolls at left margin"
+
+case forward index at the right margin scrolls left
+  size 2x4
+  in ABCD\r\nEFGH\e[1;4H\e9
+  screen |BCD|FGH|
+  see ghostty:Terminal.zig "forwardIndex scrolls at right margin"
+
+case side margins need their mode
+  in \e[2;4s\eP$qs\e\\
+  reply \eP1$r1;10s\e\\
+  see ghostty:Terminal.zig "setLeftAndRightMargin mode 69 unset"
+
+case turning side margins off drops them
+  in \e[?69h\e[2;4s\e[?69l\eP$qs\e\\
+  reply \eP1$r1;10s\e\\
+  see xterm:charproc.c srm_DECLRMM
+
+# == origin mode ==
+
+case origin mode homes the cursor into the region
+  in \e[3;5r\e[?6hX
+  screen |||X|
+  see alacritty#8636
+
+case origin mode cannot leave the region
+  in \e[2;3r\e[?6h\e[99;99HX
+  screen |||         X|
+  see ghostty:Terminal.zig "cursorPos relative to origin"
+
+case origin mode counts columns from the left margin
+  in \e[?69h\e[3;5s\e[2;4r\e[?6h\e[1;2HX
+  screen ||   X|
+  see ghostty:Terminal.zig "cursorPos relative to origin with left/right"
+
+case positions are reported from the origin
+  in \e[3;5r\e[?6h\e[2;4H\e[6n
+  reply \e[2;4R
+  see kitty:screen_tests.json "cursor_position_report_origin_mode"
+
+case leaving origin mode homes the cursor
+  in \e[3;5r\e[?6hab\e[?6lX
+  screen |X||ab|
+  see alacritty:ref/vttest_origin_mode_1
+
+case an origin beyond 16 bits does not overflow
+  in \e[4;5r\e[?6h\e[65535;65535H\e[6n
+  reply \e[2;10R
+  see ghostty:Terminal.zig "setCursorPos saturates overflowing origin offsets"
+
+case rectangles count from the origin
+  in \e[2;4r\e[?69h\e[2;6s\e[?6h\e[88;1;1;1;2$x
+  screen || XX|
+  see xterm:charproc.c CASE_DECFRA
+
+case a copy lands at the origin
+  in ab\e[2;4r\e[?69h\e[3;8s\e[?6hxy\e[1;1;1;2;1;2;3$v
+  screen |ab|  xy|    xy|
+  see xterm:charproc.c CASE_DECCRA
+
+# == erase and edit ==
+
+case erased cells keep only the background
+  in \e[1;4;31;44mabc\e[H\e[K
+  cell 1;1 bg=4
+  cell 1;9 bg=4
+  see ghostty:Terminal.zig "eraseLine right preserves background sgr"
+
+case deleting shifts blanks with the background in
+  size 1x4
+  in abcd\e[H\e[42m\e[2P
+  screen |cd|
+  cell 1;4 bg=2
+  see ghostty:Terminal.zig "deleteChars preserves background sgr"
+
+case zero counts as one
+  in abc\e[H\e[0@\e[0P\e[0X
+  screen | bc|
+  see ghostty:stream.zig "insert characters explicit zero clamps to 1"
+
+case erasing characters stops at the edge
+  in hey!wat?\e[1;3H\e[99X
+  screen |he|
+  see wezterm:csi.rs test_ech
+
+case deleting more characters than there are
+  in hello\e[1;3H\e[99P
+  screen |he|
+  see ghostty:Terminal.zig "deleteChars more than line width"
+
+case inserting outside the side margins does nothing
+  in abcdef\e[?69h\e[3;5s\e[1;1H\e[@
+  screen |abcdef|
+  see ghostty:Terminal.zig "insertBlanks outside left/right scroll region"
+
+case inserting inside the side margins stops at the right one
+  in abcdefg\e[?69h\e[2;4s\e[1;2H\e[@
+  screen |a bcefg|
+  see ghostty:Terminal.zig "insertBlanks inside left/right scroll region"
+
+case an unknown erase does nothing
+  in abc\e[H\e[7J\e[9K
+  screen |abc|
+  see kitty:screen_tests.json "erase_in_screen"
+
+case erasing the display keeps the cursor
+  in ab\r\ncd\e[2JX
+  screen ||  X|
+  see ghostty:Terminal.zig "eraseDisplay complete preserves cursor"
+
+case erasing the scrollback keeps the screen
+  size 2x4
+  in a\r\nb\r\nc\e[3J
+  screen |b|c|
+  history |
+  see wezterm:csi.rs test_ed_erase_scrollback
+
+case kitty's clear keeps the screen in the history
+  size 3x4
+  in a\r\nb\e[22J
+  screen |
+  history |a|b|
+  see ghostty:Terminal.zig "eraseDisplay scroll complete"
+
+case clearing the screen cuts a line that came from the history
+  size 2x3
+  in abcdefg\e[H\e[2JX
+  history |abc|
+  resize 2x10
+  screen |abc|X|
+  see alacritty:CHANGELOG.md Linewrap tracking
+
+case selective erase spares protected cells
+  in a\e[1"qb\e[0"qc\e[H\e[?J
+  screen | b|
+  see ghostty:Terminal.zig "eraseDisplay protected below"
+
+case plain erase ignores protection
+  in \e[1"qab\e[H\e[J
+  screen |
+  see ghostty:Terminal.zig "eraseDisplay below protected attributes ignored with dec set"
+
+case SGR 0 does not end protection
+  in \e[1"q\e[ma\e[2K\e[Hb\e[?2K
+  screen |b|
+  see ghostty:stream.zig "DECSCA"
+
+case the alignment pattern resets margins and homes
+  size 2x3
+  in \e[2;2r\e[?6h\e[31mxy\e#8
+  screen |EEE|EEE|
+  cursor 1;1
+  cell 1;1 plain
+  see ghostty:Terminal.zig "decaln reset margins"
+
+case insert mode at the last column drops the character there
+  size 2x4
+  in abcd\e[1;4H\e[4hX
+  screen |abcX|
+  see ghostty:Terminal.zig "insert mode does nothing at the end of the line"
+
+case insert mode does not wrap what it pushes off
+  size 2x4
+  in abcd\e[H\e[4hX
+  screen |Xabc|
+  see ghostty:Terminal.zig "insert mode doesn't wrap pushed characters"
+
+case copying to a place beyond the screen
+  in ab\e[1;1;1;2;1;1;9999$v\e[1;1;1;2;1;9999;1$vX
+  screen |abX|
+  see foot#2352
+
+case copying over itself
+  in abcd\e[1;1;1;3;1;1;2$v
+  screen |aabc|
+  see foot#2352
+
+case a rectangle turned inside out is nothing
+  in abcd\e[1;3;1;2$z
+  screen |abcd|
+  see kitty:parser_tests.json "deccara"
+
+case filling with a control or a wide character is refused
+  in abc\e[7;1;1;1;3$x\e[20013;1;1;1;3$x
+  screen |abc|
+  see xterm:charproc.c CASE_DECFRA
+
+case a rectangle is filled by the set on the left
+  in \e(0\e[113;1;1;1;3$x\e[233;2;1;2;3$x
+  screen |───|ééé|
+  see xterm:charproc.c CASE_DECFRA
+
+case a rectangle is filled by the set on the right
+  in \e.F\e[225;1;1;1;3$x
+  screen |ααα|
+  see xterm:charproc.c CASE_DECFRA
+
+case a set for the next letter waits for one that is printed
+  in \e*0\eN\e[113;2;1;2;3$xq
+  screen |─|qqq|
+  see xterm:charproc.c CASE_DECFRA
+
+case UTF-8 text fills with characters beyond the sets
+  in \e[9731;1;1;1;3$x
+  screen |☃☃☃|
+  see xterm:charproc.c CASE_DECFRA
+
+case the places of controls fill nothing
+  in abc\e[31;1;1;1;3$x\e[127;1;1;1;3$x\e[155;1;1;1;3$x
+  screen |abc|
+  see xterm:charproc.c CASE_DECFRA
+
+case without UTF-8 only what the sets have fills
+  in abc\e%@\e[9731;1;1;1;3$x\e[233;2;1;2;3$x
+  screen |abc|ééé|
+  see wt:adaptDispatch.cpp "FillRectangularArea"
+
+case no character fills with spaces
+  in abcd\e[;1;1;1;1$x\e[0;1;3;1;3$x
+  screen | b d|
+  see wt:adaptDispatch.cpp "FillRectangularArea"
+
+# == large lines ==
+
+case the cursor sent beyond the half of a large line stays where it shows
+  size 3x20
+  in \e#6\e[1;15Hx
+  screen |         x|
+  cursor 1;10
+  see xterm:cursor.c "CursorSet"
+
+case a line that becomes large takes the cursor along
+  size 3x20
+  in \e[1;15H\e#6
+  cursor 1;10
+  see xterm:doublechr.c "repaint_line"
+
+case the alignment pattern makes large lines ordinary
+  size 3x10
+  in \e#6\e#8
+  screen |EEEEEEEEEE|EEEEEEEEEE|EEEEEEEEEE|
+  see xterm:doublechr.c "xterm_ResetDouble"
+
+case erasing the display from the start of a large line makes it ordinary
+  size 3x10
+  in \e#6\e[J0123456789
+  screen |0123456789|
+  see wt#15575
+
+case erasing the display from within a large line keeps its size
+  size 3x10
+  in \e#6ab\e[J0123456789
+  screen |ab012|3456789|
+  see xterm:util.c "ClearBelow"
+
+case letters are inserted and deleted within the half of a large line
+  size 3x10
+  in 0123456789\e#6\r\e[2@
+  screen |  012|
+  in \e[3P
+  screen |12|
+  in \r\e#5
+  screen |12   56789|
+  see xterm:util.c "InsertChar"
+
+case the display is not erased within a line that stays large
+  size 3x10
+  in \e#6ab\e[2K\r0123456789
+  screen |01234|56789|
+  see xterm:util.c "ClearLine"
+
+# == repeat ==
+
+case REP repeats the last character
+  in x\e[3by
+  screen |xxxxy|
+  see wezterm:csi.rs test_rep
+
+case REP with nothing to repeat
+  in \e[5b
+  screen |
+  see ghostty:Terminal.zig "printRepeat no previous character"
+
+case REP wraps
+  size 3x4
+  in ab\e[4b
+  screen |abbb|bb|
+  wraps 1
+  see ghostty:Terminal.zig "printRepeat wrap"
+
+case REP keeps its character across a movement
+  in x\e[1;3H\e[b
+  screen |x x|
+  see kitty:parser_tests.json "csi_code_rep"
+
+case REP repeats line drawing as drawn
+  in \e(0q\e(B\e[2b
+  screen |───|
+  see ghostty:Terminal.zig "printSlice charset single shift and repeat"
+
+case REP repeats wide characters whole
+  in 中\e[2b
+  screen |中中中|
+  see foot:CHANGELOG.md REP
+
+case REP after a combining mark repeats the letter
+  in e\u{301}\e[2b
+  screen |e\u{301}ee|
+  see kitty:parser_tests.json "csi_code_rep"
+
+case REP with a huge count ends
+  size 2x3
+  in a\e[2147483647b
+  screen |aaa|a|
+  see kitty#10333
+
+# == tabs ==
+
+case tabs stop every eight columns
+  size 1x30
+  in a\tb\tc
+  screen |a       b       c|
+  see ghostty:Terminal.zig "horizontal tabs"
+
+case a tab stops at the last column
+  in \t\t\tX
+  screen |         X|
+  see kitty:parser_tests.json "cht_large_count"
+
+case a huge tab count
+  size 1x80
+  in \e[2147483647I
+  cursor 1;80
+  see kitty:parser_tests.json "cht_large_count"
+
+case a tab stops at the right margin
+  size 1x20
+  in \e[?69h\e[3;6s\e[1;1Ha\tX
+  screen |a    X|
+  see ghostty:Terminal.zig "horizontal tabs with right margin"
+
+case back tabs reach the edge past a left margin
+  size 1x20
+  in \e[?69h\e[5;12s\e[1;7H\e[ZX
+  screen |X|
+  see xterm:tabs.c TabToPrevStop
+
+case back tabs stop at the left margin in origin mode
+  size 1x20
+  in \e[?69h\e[3;12s\e[?6h\e[1;3H\e[ZX
+  screen |  X|
+  see ghostty:Terminal.zig "horizontal tabs with left margin in origin mode"
+
+case clearing one stop leaves the others
+  size 1x30
+  in \e[1;9H\e[g\r\tX
+  screen |                X|
+  see ghostty:Terminal.zig "tabClear single"
+
+case clearing all stops
+  size 1x30
+  in \e[3g\tX
+  cursor 1;30
+  see ghostty:Terminal.zig "tabClear all"
+
+case an unknown tab clear changes nothing
+  size 1x30
+  in \e[1;9H\e[4g\e[65536g\r\t
+  cursor 1;9
+  see ghostty:stream.zig "tab clear with overflowing param"
+
+case stops can be put back
+  size 1x30
+  in \e[3g\e[?5W\t
+  cursor 1;9
+  see ghostty:stream.zig "CSI ? W reset tab stops"
+
+case stops are set and cleared by CTC
+  size 1x30
+  in \e[5W\e[4G\e[W\e[7G\e[0W\e[12G\e[0W\e[7G\e[2W\r\tA\tB\tC
+  screen |   A       B                 C|
+  see ghostty:stream.zig "Cursor Tabulation Control"
+
+case what CTC has for lines changes no stop
+  size 1x30
+  in \e[9G\e[1W\e[3W\e[4W\e[6W\r\tA
+  screen |        A|
+  see ghostty:stream.zig "Cursor Tabulation Control"
+
+case a stop set by the program
+  size 1x30
+  in \e[1;4H\eH\r\tX
+  screen |   X|
+  see wezterm:c1.rs test_hts
+
+case a wider screen has stops in its new columns
+  size 1x10
+  resize 1x30
+  in \t\t\t
+  cursor 1;25
+  see ghostty:Terminal.zig "resize preserves tabstops on allocation failure"
+
+# == character sets ==
+
+case line drawing covers underscore to tilde
+  in \e(0`abcdefghijklmnopqrstuvwxyz{|}~_/
+  size 2x40
+  screen |◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£· /|
+  see kitty:parser_tests.json "charsets"
+
+case G1 is chosen by SO and left by SI
+  in \e)0q\x0eq\x0fq
+  screen |q─q|
+  see kitty:parser_tests.json "charsets"
+
+case the British set changes one character
+  in \e(A#a\e(B#
+  screen |£a#|
+  see ghostty:Terminal.zig "print charset"
+
+case line drawing leaves other scripts alone
+  in \e(0中é
+  screen |中é|
+  see ghostty:Terminal.zig "print charset outside of ASCII"
+
+# == colours and styles ==
+
+case a colour in semicolon form
+  in \e[38;2;1;2;3;48;5;200mx
+  cell 1;1 fg=#010203 bg=200
+  see ghostty:sgr.zig "24-bit bg color"
+
+case a colour in colon form, with and without its space
+  in \e[38:2:1:2:3mx\e[38:2::4:5:6my\e[38:2:0:7:8:9mz
+  cell 1;1 fg=#010203
+  cell 1;2 fg=#040506
+  cell 1;3 fg=#070809
+  see ghostty:sgr.zig "direct fg/bg/underline ignore optional color space"
+
+case what follows a colon colour still counts
+  in \e[38:2:1:2:3;1mx
+  cell 1;1 bold fg=#010203
+  see ghostty:sgr.zig "direct fg colon no colorspace and extra param"
+
+case a colour cut short changes nothing
+  in \e[38mx\e[48;5my\e[38;2;1;2mz
+  cell 1;1 plain
+  cell 1;2 plain
+  cell 1;3 plain
+  see ghostty:sgr.zig "direct color fg missing color"
+
+case a colour out of range changes nothing
+  in \e[38;5;256mx\e[38;2;300;0;0my
+  cell 1;1 plain
+  cell 1;2 plain
+  see ghostty:sgr.zig "256 color"
+
+case underline styles
+  in \e[4:3ma\e[4:4mb\e[4:5mc\e[21md\e[4:0me
+  cell 1;1 curly
+  cell 1;2 dotted
+  cell 1;3 dashed
+  cell 1;4 double
+  cell 1;5 plain
+  see ghostty:sgr.zig "underline styles"
+
+case an unknown underline style changes nothing
+  in \e[4:9ma\e[4:2:3mb
+  cell 1;1 plain
+  cell 1;2 plain
+  see ghostty:sgr.zig "underline style with too many colons"
+
+case sub-parameters on other attributes void them
+  in \e[1:2;3mx
+  cell 1;1 italic
+  see ghostty:sgr.zig "unsupported with colon"
+
+case an empty parameter is a reset
+  in \e[31mx\e[;1my
+  cell 1;2 bold
+  see kitty:parser_tests.json "csi_sgr"
+
+case bold and faint end together
+  in \e[1;2mx\e[22my
+  cell 1;1 bold faint
+  cell 1;2 plain
+  see wezterm:csi.rs test_789
+
+case an underline colour alone and its reset
+  in \e[58:5:9mx\e[59my
+  cell 1;1 ul=9
+  cell 1;2 plain
+  see ghostty:sgr.zig "reset underline color"
+
+case seventeen parameters and more
+  in \e[4:3;38;2;51;51;51;48;2;170;170;170;58;2;255;97;136mx
+  cell 1;1 curly fg=#333333 bg=#aaaaaa ul=#ff6188
+  see ghostty:stream.zig "SGR with 17+ parameters for underline color"
+
+case a private SGR is not SGR
+  in \e[?1mx\e[>31my
+  cell 1;1 plain
+  cell 1;2 plain
+  see kitty:parser_tests.json "malformed_csi_subparam_does_not_corrupt_sgr"
+
+# == alternate screen ==
+
+case the alternate screen starts blank and gives the primary back
+  in ab\e[?1049hALT\e[?1049lc
+  screen |abc|
+  alternate false
+  see ghostty:Terminal.zig "mode 1049 alt screen plain"
+
+case the alternate screen gives back a pending wrap
+  size 3x6
+  in violet\e[?1049hALT\e[?1049l!
+  screen |violet|!|
+  see kitty:screen_tests.json "pending_wrap_on_restore"
+
+case mode 47 keeps what was on the alternate screen
+  in \e[?47hALT\e[?47l\e[?47h
+  screen |ALT|
+  alternate true
+  see ghostty:Terminal.zig "mode 47 alt screen plain"
+
+case mode 1047 clears the alternate screen
+  in \e[?47hALT\e[?47l\e[?1047h
+  screen |
+  see ghostty:Terminal.zig "mode 1047 alt screen plain"
+
+case modes 47 and 1047 carry the cursor over
+  in ab\e[?47hc\e[?47ld
+  screen |ab d|
+  see ghostty:Terminal.zig "mode 47 copies cursor both directions"
+
+case leaving the primary screen does nothing
+  in ab\e7cd\e[?1049lX
+  screen |abcdX|
+  see kitty:screen_tests.json "as_text_cursor_and_alternate_screen"
+
+case entering the alternate screen twice changes nothing
+  in ab\e[?1049hcd\e[?1049he\e[?1049lX
+  screen |abX|
+  see foot:csi.c case 1049
+
+case the alternate screen has no history
+  size 2x4
+  in \e[?1049ha\r\nb\r\nc
+  screen |b|c|
+  history |
+  see ghostty:Terminal.zig "index bottom of alt screen full region"
+
+case a program's colours clear the alternate screen
+  size 2x3
+  in \e[45m\e[?1049h
+  cell 2;3 bg=5
+  see ghostty:Terminal.zig "mode 1049 erases alt screen with primary bg"
+
+case the cursor returns to its text after a resize on the alternate screen
+  size 4x6
+  in one two $ \e[?1049hvim
+  resize 4x20
+  in \e[?1049lx
+  screen |one two $ x|
+  see kitty#8325
+
+# == reflow ==
+
+case a full row has room again on a wider screen
+  size 3x4
+  in ABCD
+  resize 6x6
+  in X
+  screen |ABCDX|
+  see ghostty:Terminal.zig "resize pending wrap live and saved cursors"
+
+case a full row still full after narrowing
+  size 3x4
+  in ABCD
+  resize 6x2
+  in X
+  screen |AB|CD|X|
+  wraps 1 2
+  see ghostty:Terminal.zig "resize pending wrap live and saved cursors"
+
+case a full row that ends inside a narrower one
+  size 3x4
+  in ABCD
+  resize 6x3
+  in X
+  screen |ABC|DX|
+  see ghostty:Terminal.zig "resize pending wrap live and saved cursors"
+
+case a height change keeps the pending wrap
+  size 3x4
+  in ABCD
+  resize 6x4
+  in X
+  screen |ABCD|X|
+  see ghostty:Terminal.zig "resize pending wrap live and saved cursors"
+
+case a pending wrap after a wide character
+  size 3x4
+  in AB界
+  resize 3x6
+  in X
+  screen |AB界X|
+  see ghostty:Terminal.zig "resize pending wrap live and saved cursors"
+
+case wrapped rows join on a wider screen
+  size 4x4
+  in ABCDEFGH
+  resize 4x6
+  in X
+  screen |ABCDEF|GHX|
+  see ghostty:Terminal.zig "resize pending wrap live and saved cursors"
+
+case the gap before a wrapped wide character goes away
+  size 4x4
+  in abc中d
+  resize 4x10
+  screen |abc中d|
+  see foot:CHANGELOG.md Regression: reflowing (resizing the window) a line that ends
+
+case a narrower screen makes a gap before a wide character
+  size 4x6
+  in ab中文
+  resize 4x3
+  screen |ab|中|文|
+  wraps 1 2
+  see ghostty:Terminal.zig "resize less cols with wide char then print"
+
+case empty lines stay when lines are rewrapped
+  size 6x4
+  in a\r\n\r\n\r\nb
+  resize 6x8
+  screen |a|||b|
+  see foot#2011
+
+case spaces at a wrap stay in the history
+  size 2x4
+  in ab  cd\r\nx\r\ny
+  history |ab  |cd|
+  resize 2x8
+  screen |x|y|
+  history |ab  cd|
+  see alacritty:CHANGELOG.md Incorrectly deleted lines when increasing width with a prompt wrapped using spaces
+
+case a line across the edge of the history is joined
+  size 2x4
+  in 11112222ab
+  resize 2x6
+  screen |111122|22ab|
+  history |
+  see kitty:screen_tests.json "resize"
+
+case a cursor above long lines keeps its row
+  size 4x8
+  in top\r\n$ \r\nbbbbbbbb\r\ncccccccc\e[2;3H
+  resize 4x4
+  in X
+  history |top|
+  screen |$ X|bbbb|bbbb|cccc|
+  see kitty#10981
+
+case rows come back from the history on a taller screen
+  size 2x4
+  in a\r\nb\r\nc
+  resize 4x4
+  screen |a|b|c|
+  cursor 3;2
+  history |
+  see kitty:screen_tests.json "scrollback_fill_after_resize"
+
+case a shorter screen drops blank rows first
+  size 5x4
+  in a\r\nb
+  resize 2x4
+  screen |a|b|
+  history |
+  see kitty:screen_tests.json "cursor_after_resize"
+
+case the alternate screen is cut, not rewrapped
+  size 3x6
+  in \e[?1049habcdef
+  resize 3x3
+  screen |abc|
+  resize 3x6
+  screen |abc|
+  see ghostty:Terminal.zig "resize less cols without reflow cutting wide char tail"
+
+case cutting the alternate screen blanks half a character
+  size 3x4
+  in \e[?1049ha中
+  resize 3x2
+  screen |a|
+  cell 1;2 plain
+  see ghostty:Terminal.zig "resize less cols without reflow cutting wide char tail"
+
+case a resize resets the margins
+  in \e[2;3r\e[?69h\e[2;4s
+  resize 6x12
+  in \eP$qr\e\\\eP$qs\e\\
+  reply \eP1$r1;6r\e\\\eP1$r1;12s\e\\
+  see ghostty:Terminal.zig "resize with left and right margin set"
+
+case the smallest screen
+  size 1x1
+  in ab中\e[5;5Hx
+  resize 1x1
+  in y
+  cursor 1;2
+  see ghostty/GHSA-hp9c-qp4q-cpw3
+
+case a link survives rewrapping
+  size 3x4
+  in ab\e]8;;http://a\acdef\e]8;;\a
+  resize 5x2
+  screen |ab|cd|ef|
+  cell 2;1 link=http://a
+  cell 3;2 link=http://a
+  see ghostty:Terminal.zig "reflow after a hyperlink capacity step that adds no room"
+
+# == links and marks ==
+
+case a link ends with an empty one
+  in \e]8;;http://a\aL\e]8;;\ax
+  cell 1;1 link=http://a
+  cell 1;2 plain
+  see ghostty:Terminal.zig "print and end hyperlink"
+
+case an address may hold semicolons
+  in \e]8;id=1;http://a/?b;c\e\\L
+  cell 1;1 link=http://a/?b;c
+  see kitty:parser_tests.json "osc_codes"
+
+case a malformed link is no link
+  in \e]8;moo\aL\e]8\aM
+  cell 1;1 plain
+  cell 1;2 plain
+  see kitty:parser_tests.json "osc_codes"
+
+case a link stays on what it was written on
+  in \e]8;;http://a\aLM\e]8;;http://b\a\e[1;2HN
+  cell 1;1 link=http://a
+  cell 1;2 link=http://b
+  see ghostty:Terminal.zig "overwrite hyperlink"
+
+case erased cells carry no link
+  in \e]8;;http://a\aLM\e[2K
+  cell 1;1 plain
+  see ghostty:Terminal.zig "scrollUp clears hyperlink"
+
+case a prompt and its output are marked
+  in \e]133;A\a$ \e]133;B\als\r\n\e]133;C\aout\r\n\e]133;D;1\a
+  marks Prompt Output
+  events [CommandStarted, CommandFinished { exit: Some(1) }]
+  see ghostty:Terminal.zig "semantic prompt"
+
+case a broken mark is ignored
+  in \e]133\a\e]133;\a\e]133;Z;"\a\e]133;D;x\aok
+  screen |ok|
+  events [CommandFinished { exit: None }]
+  see kitty/GHSA-86c2-9jg7-6v94
+
+# == keyboard flags ==
+
+case flags are set, added and removed
+  in \e[=9u\e[?u\e[=3;2u\e[?u\e[=6;3u\e[?u
+  reply \e[?9u\e[?11u\e[?9u
+  see kitty:screen_tests.json "key_encoding_flags_stack"
+
+case flags pushed and popped
+  in \e[>3u\e[=15u\e[>2u\e[?u\e[<u\e[?u\e[<u\e[?u
+  reply \e[?2u\e[?15u\e[?0u
+  see kitty:screen_tests.json "key_encoding_flags_stack"
+
+case popping more than there is empties the stack
+  in \e[>1u\e[>2u\e[<99999u\e[?u\e[<u\e[?u
+  reply \e[?0u\e[?0u
+  see ghostty:stream.zig "pop kitty keyboard with no params defaults to 1"
+
+case an overfull stack drops its oldest entry
+  in \*40{\e[>1u}\e[>5u\e[<40u\e[?u
+  reply \e[?0u
+  see kitty:screen_tests.json "key_encoding_flags_stack"
+
+case each screen has its own flags
+  in \e[>1u\e[?1049h\e[?u\e[>8u\e[?1049l\e[?u
+  reply \e[?0u\e[?1u
+  see ghostty:Terminal.zig "fullReset clears alt screen kitty keyboard state"
+
+case unknown flags are dropped
+  in \e[>255u\e[?u
+  reply \e[?31u
+  see kitty:screen_tests.json "key_encoding_flags_stack"
+
+case the state of other modified keys
+  in \e[?4m\e[>4;2m\e[?4m\e[>4m\e[?4m
+  reply \e[>4;0m\e[>4;2m\e[>4;0m
+  see ghostty:stream.zig "XTQMODKEYS query modifyOtherKeys (CSI ? 4 m)"
+
+# == reports ==
+
+case the device names itself
+  in \e[c\e[0c\e[1c\e[>c\e[=c
+  reply \e[?62;4;6;21;22;28;43;52c\e[?62;4;6;21;22;28;43;52c\e[>1;1;0c\eP!|00000000\e\\
+  see ghostty:stream_terminal.zig "device attributes: primary DA"
+
+case status reports
+  in \e[5n\e[99n\e[?99n
+  reply \e[0n
+  see ghostty:stream.zig "device status dispatch"
+
+case a pending wrap reports the last column
+  size 2x4
+  in abcd\e[6n\e[?6n
+  reply \e[1;4R\e[?1;4;1R
+  see ghostty:stream_terminal.zig "device status: extended cursor position", xterm:charproc.c "CASE_DSR"
+
+case modes known, set and unknown
+  in \e[?7$p\e[?1$p\e[4$p\e[?65535$p\e[$p
+  reply \e[?7;1$y\e[?1;2$y\e[4;2$y\e[?65535;0$y\e[0;0$y
+  see ghostty:modes.zig "getReport large unknown modes"
+
+case synchronized output is set, asked for and reset
+  in \e[?2026h\e[?2026$p\e[?2026l\e[?2026$p
+  reply \e[?2026;1$y\e[?2026;2$y
+  see kitty:parser_tests.json "dcs_codes"
+
+case synchronized output does not hold the screen's state back
+  in \e[?2026hab\e[6n
+  screen |ab|
+  reply \e[1;3R
+  see ghostty:stream_terminal.zig "render hold effect fires on synchronized output transitions only"
+
+case a setting is described so that it can be sent back
+  in \e[1;3;4:3;38:5:200;58:2:10:11:12m\eP$qm\e\\
+  reply \eP1$r0;1;3;4:3;38:5:200;58:2::10:11:12m\e\\
+  see kitty:parser_tests.json "dcs_codes"
+
+case a query with a sequence inside is refused, not echoed
+  in \eP$qm;rm\e\\\eP$q\e\\
+  reply \eP0$r\e\\\eP0$r\e\\
+  see kitty:parser_tests.json "dcs_codes"
+
+case capability names that are not hex get no reply
+  in \eP+q4;zz;;+1\e\\\eP+q544e\e\\
+  reply \eP1+r544e=787465726D2D323536636F6C6F72\e\\
+  see foot:CHANGELOG.md XTGETTCAP
+
+case the title is never reported
+  in \e]2;x;rm -rf\a\e[21t\e[20t
+  title x;rm -rf
+  reply
+  see ghostty/GHSA-5hcq-3j4q-4v6p
+
+case the size in cells and pixels
+  size 4x6
+  resize 5x10
+  in \e[18t\e[14t\e[16t
+  reply \e[8;5;10t\e[4;80;80t\e[6;16;8t
+  see ghostty:stream_terminal.zig "size report csi_14_t with effect"
+
+case resize reports begin with the size
+  in \e[?2048h
+  resize 6x12
+  in \e[?2048l
+  resize 5x10
+  reply \e[48;5;10;0;0t\e[48;6;12;96;96t
+  see ghostty:stream_terminal.zig "mode 2048 enable reports current geometry and disable is silent"
+
+# == modes ==
+
+case 132 columns need permission
+  in ab\e[?3h\e[?3$p
+  screen |ab|
+  reply \e[?3;2$y
+  see ghostty:Terminal.zig "DECCOLM without DEC mode 40"
+
+case 132 columns clear the screen and ask for the size
+  in ab\e[2;3r\e[?40h\e[?3hX\eP$qr\e\\
+  screen |X|
+  reply \eP1$r1;5r\e\\
+  events [Wish(Cells(Size { rows: 5, columns: 132 }))]
+  see ghostty:Terminal.zig "DECCOLM requests a resize without changing the grid"
+
+case only the listed modes are saved
+  in \e[?1h\e[?1s\e[?1l\e[?7s\e[?1r
+  modes ?1
+  see ghostty:stream.zig "restore mode"
+
+case restoring the mouse modes one by one
+  in \e[?1000h\e[?1000;1002s\e[?1002h\e[?1000;1002r
+  modes ?1000 !?1002
+  see xterm:charproc.c srm_VT200_MOUSE
+
+case restoring a mode that did not change does not act
+  in \e[?6s\e[3;3H\e[?6rX
+  screen |||  X|
+  see ghostty:stream.zig "restore mode"
+
+case mouse modes replace one another
+  in \e[?1000h\e[?1003h
+  modes ?1003 !?1000
+  see ghostty:stream.zig "dec set mode (SM) and reset mode (RM)"
+
+case several modes in one sequence
+  in \e[?1;2004;99999;1004h
+  modes ?1 ?2004 ?1004
+  see kitty:parser_tests.json "csi_modes"
+
+case a soft reset keeps the screen and the cursor
+  size 2x5
+  in \e[1;31m\e[4h\e[?6h\e[?7labcde\e[!pX
+  screen |abcdX|
+  cell 1;5 plain
+  modes ?7 !4 !?6
+  see kitty:screen_tests.json "soft_reset"
+
+case a full reset forgets everything
+  size 3x5
+  in a\r\nb\r\nc\r\nd\e[?1049h\e[1;3r\e[?6h\e[31m\e[>5u\ecX\e[?u
+  screen |X|
+  history |
+  cell 1;1 plain
+  alternate false
+  reply \e[?0u
+  see ghostty:Terminal.zig "fullReset clears alt screen kitty keyboard state"
+
+# == colour queries ==
+
+case colours asked for in one sequence
+  in \e]4;1;#010203;1;?;0;?\a
+  reply \e]4;1;rgb:0101/0202/0303\a\e]4;0;rgb:0000/0000/0000\a
+  see kitty:screen_tests.json "osc_color_table"
+
+case the reply ends as the query did
+  in \e]11;#102030\a\e]11;?\e\\\e]11;?\a
+  reply \e]11;rgb:1010/2020/3030\e\\\e]11;rgb:1010/2020/3030\a
+  see ghostty:stream_terminal.zig "OSC color query responses"
+
+case further values belong to the next colours
+  in \e]10;#111;#222;#333\a\e]10;?;?;?\a
+  reply \e]10;rgb:1111/1111/1111\a\e]11;rgb:2222/2222/2222\a\e]12;rgb:3333/3333/3333\a
+  see kitty:screen_tests.json "osc_dynamic_colors"
+
+case bad indexes and colours are skipped
+  in \e]4;256;?;-1;?;x;?;1;nonsense;2;#040506;2;?\a
+  reply \e]4;256;rgb:e6e6/e6e6/e6e6\a\e]4;-1;rgb:e6e6/e6e6/e6e6\a\e]4;2;rgb:0404/0505/0606\a
+  see kitty:screen_tests.json "osc_color_table"
+
+case an odd field at the end is ignored
+  in \e]4;1;#010203;2\a\e]4;1;?\a\e]4\a\e]4;\a
+  reply \e]4;1;rgb:0101/0202/0303\a
+  see kitty:screen_tests.json "osc_color_table"
+
+case a colour goes back to the theme
+  in \e]12;#010203\a\e]112\a\e]12;?\a
+  reply \e]12;rgb:e6e6/e6e6/e6e6\a
+  see ghostty:stream_terminal.zig "OSC 12 set and reset cursor color"
+
+case a query never carries what the program wrote
+  in \e]21;foreground=?;$(id)=?\a\e]4;?;?\a
+  reply \e]21;foreground=rgb:e6/e6/e6;unknown=JChpZCk\a
+  see kitty/GHSA-5gmr-9gwg-hhq6
+
+# == malformed ==
+
+case CAN ends a sequence
+  in \e[31\x18mX
+  screen |mX|
+  cell 1;2 plain
+  see ghostty:osc.zig "Parser end with CAN or SUB cancels the command"
+
+case SUB ends a string without acting on it
+  in \e]2;no\x1aX
+  screen |X|
+  title
+  see ghostty:stream_terminal.zig "window_title not changed by cancelled OSC"
+
+case an escape starts a sequence over
+  in \e[1;2\e[3CX
+  screen |   X|
+  see kitty:parser_tests.json "csi_framing"
+
+case controls act inside a sequence
+  in ab\e[1\r;2HX
+  screen |aX|
+  see kitty:parser_tests.json "csi_framing"
+
+case a delete inside a sequence is ignored
+  in a\x7f\e[\x7f3\x7fCX
+  screen |a   X|
+  see kitty:parser_tests.json "c0_controls"
+
+case a private mark after a number spoils the sequence
+  in ab\e[1?KX
+  screen |abX|
+  see kitty:parser_tests.json "csi_framing"
+
+case unknown sequences print nothing
+  in \e[1;2;3y\e[?5z\e%G\e#7\e#9X
+  screen |X|
+  see alacritty:CHANGELOG.md Alacritty not discarding invalid escape sequences
+
+case DEC Supplemental is named by two bytes
+  in \e(%5X
+  screen |Ø|
+  see xterm:ctlseqs.ms "DEC Supplemental"
+
+case colons outside SGR spoil the sequence
+  in ab\e[1:2HX
+  screen |abX|
+  see ghostty:Parser.zig "colon for non-m final"
+
+case parameters past the limit drop the sequence
+  in \e[\*300{1;}31mX\e[32mY
+  cell 1;1 plain
+  cell 1;2 fg=2
+  see kitty:parser_tests.json "csi_separator_after_max_params"
+
+case a broken private sequence does not spoil the next colour
+  in \e[?:m\e[31mX
+  cell 1;1 fg=1
+  see kitty:parser_tests.json "malformed_csi_subparam_does_not_corrupt_sgr"
+
+case a number too large is a large number
+  in \e[99999999999999999999CX
+  cursor 1;10
+  see ghostty:stream.zig "csi param too long"
+
+case controls in a device string do not act
+  in a\eP1\r$qm\e\\X
+  screen |aX|
+  reply \eP1$r0m\e\\
+  see alacritty:CHANGELOG.md Crash when parsing DCS escape
+
+case a device string with too many parameters is dropped
+  in \eP\*300{1;}$qm\e\\X
+  screen |X|
+  reply
+  see ghostty:Parser.zig "dcs: too many params"
+
+case strings nobody reads print nothing
+  in \eXsos\e\\\e^pm\a\e\\X
+  screen |X|
+  see kitty:parser_tests.json "string_code_framing"
+
+case a line break in a title is dropped
+  in \e]2;a\nb\aX
+  title ab
+  screen |X|
+  see kitty/GHSA-3677-jx9p-6r6w
+
+case a title with characters that hold a C1 byte
+  in \e]2;✳é中\aX
+  title ✳é中
+  screen |X|
+  see alacritty:CHANGELOG.md Fix escapes prematurely terminated by terminators in unicode glyphs
+
+case an escape followed by text gives the text
+  in \e中\e(éX
+  screen |中éX|
+  see kitty:parser_tests.json "esc_codes"
+
+case a new string ends the one before
+  in \e]2;one\e]2;two\aX
+  title two
+  screen |X|
+  see ghostty:stream.zig "nextSliceUntil string end that is also a string start"
+
+case HPB and VPB move left and up
+  in \e[4;9H\e[3jX\e[2kY\e[99jZ\e[99k\e[0jA
+  size 5x10
+  screen |A|Z     Y||     X|
+  see ghostty:stream.zig "CUB - Cursor Left"
+
+case HPR and VPR move right and down
+  in \e[3aX\e[2eY\e[99aZ\e[99e\e[0aA
+  size 5x10
+  screen |   X||    Y    Z||         A|
+  see xterm:charproc.c "CASE_HPR"
+
+case the old code for scrolling down scrolls down
+  in a\e[2^
+  screen |||a|
+  history |
+  see xterm:charproc.c "CASE_SD"
+
+case scrolling sideways moves the whole region
+  size 4x5
+  in ABCDE\r\nFGHIJ\r\nKLMNO\e[2;3H\e[2 @
+  screen |CDE|HIJ|MNO|
+  cursor 2;3
+  in \e[ A
+  screen | CDE| HIJ| MNO|
+  see xterm:charproc.c "CASE_SL"
+
+case scrolling sideways stays within the margins
+  size 4x5
+  in ABCDE\r\nFGHIJ\r\nKLMNO\e[?69h\e[2;4s\e[2;3r\e[2;2H\e[ @
+  screen |ABCDE|FHI J|KMN O|
+  in \e[1;1H\e[ A
+  screen |ABCDE|FHI J|KMN O|
+  see xterm:util.c "xtermScrollLR"
+
+case memory above the cursor is locked
+  size 4x5
+  in a\r\nb\r\nc\r\nd\e[2;1H\el\e[4;1H\ne
+  screen |a|c|d|e|
+  cursor 4;2
+  in \em\nf
+  screen |c|d|e| f|
+  see xterm:charproc.c "CASE_HP_MEM_LOCK"
+
+case a memory lock in the last row is refused
+  size 3x5
+  in a\r\nb\r\nc\el\nd
+  screen |b|c| d|
+  see xterm:charproc.c "CASE_HP_MEM_LOCK"
+
+case a string cut off by a sequence is dropped and the sequence runs
+  in \e]0;x\e[31mY\eP$qm\e[1mZ
+  screen |YZ|
+  cell 1;1 fg=1
+  cell 1;2 bold fg=1
+  title
+  reply
+  events []
+  see xterm:VTPrsTbl.c "sos_table"
+
+case a clipboard name that is not one is refused
+  in \e]52;c;!!!\a\e]52;x\e]52;$(id);aGk=\aX
+  events []
+  screen |X|
+  see kitty:screen_tests.json "osc_52"
+
+case an empty clipboard write clears it
+  in \e]52;;\a
+  events [ClipboardWrite { selection: "c", data: [] }]
+  see ghostty:clipboard_operation.zig "OSC 52: clear clipboard"
+
+# == UTF-8 ==
+
+case a character cut off by text
+  in \xe2\x82A
+  screen |�A|
+  see ghostty:UTF8Decoder.zig "Partially invalid utf-8"
+
+case a character cut off by a sequence
+  in \xf0\x9f\e[2CX
+  screen |�  X|
+  see kitty:parser_tests.json "simple_parsing"
+
+case overlong forms are not characters
+  in \xc0\xaf\xe0\x80\xafX
+  screen |�����X|
+  see kitty:utf8_decode_tests.json
+
+case surrogates are not characters
+  in \xed\xa0\x80X
+  screen |���X|
+  see kitty:utf8_decode_tests.json
+
+case values above the last character
+  in \xf4\x90\x80\x80\xf5X
+  screen |�����X|
+  see kitty:utf8_decode_tests.json
+
+case a stray continuation byte
+  in a\x80b
+  screen |a�b|
+  see ghostty:stream.zig "simd: print invalid utf-8"
+
+case single C1 bytes do not start sequences
+  in \x9b31mX
+  screen |�31mX|
+  see ghostty:stream.zig "ground state UTF-8-decoded C1 controls are ignored"
+
+case C1 controls written as UTF-8 do nothing
+  in a\u{9b}31m\u{84}\u{85}b
+  screen |a31mb|
+  see ghostty:stream.zig "ground state UTF-8-decoded C1 controls are ignored"
+
+case NUL and other unused controls print nothing
+  in a\x00\x01\x05\x1cb
+  screen |ab|
+  reply
+  see kitty:screen_tests.json "draw_combining_and_nul"

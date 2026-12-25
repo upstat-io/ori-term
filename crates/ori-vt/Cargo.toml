@@ -1,0 +1,21 @@
+[package]
+name = "ori-vt"
+description = "Terminal state machine: parser, grid, scrollback, modes. No I/O and no GPU."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+miniz_oxide = "0.9.1"
+png.workspace = true
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

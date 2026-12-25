@@ -1,3 +1,0 @@
-: Esc [ 2 ; 1 ; 31 m
-|DimBold|
-: Esc [ 0 m

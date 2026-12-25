@@ -1,0 +1,44 @@
+.TH ORI-TERM 1 "" "Ori Term" "User Commands"
+.SH NAME
+ori-term \- terminal emulator that draws on the GPU
+.SH SYNOPSIS
+.B ori-term
+[\fB\-\-directory\fR \fIfolder\fR] [\fB\-\-settings\fR \fIfile\fR] [\fB\-\-workspace\fR \fIname\fR]
+[\fB\-\-dropdown\fR [\fB\-\-hidden\fR]] [\fB\-\-control\fR] [\fB\-e\fR \fIcommand\fR [\fIargument\fR ...]]
+.br
+.B ori-term do
+\fIcommand\fR [\fIname\fR=\fItext\fR] [\fIname\fR:=\fIjson\fR]
+.br
+.B ori-term mcp
+[\fB\-\-allow\fR \fBreading\fR|\fBarranging\fR|\fBeverything\fR]
+.SH DESCRIPTION
+Opens a window with a shell. Started from a menu, it opens what was open when it ended.
+.SH OPTIONS
+.TP
+\fB\-e\fR \fIcommand\fR
+Run this instead of the shell. All words after it belong to it.
+.TP
+\fB\-\-directory\fR \fIfolder\fR
+Start in this folder.
+.TP
+\fB\-\-settings\fR \fIfile\fR
+Take the settings from this file.
+.TP
+\fB\-\-workspace\fR \fIname\fR
+Open windows that were saved under a name.
+.TP
+\fB\-\-dropdown\fR
+Show or hide the window at the top of the screen. With \fB\-\-hidden\fR, only get it ready.
+.TP
+\fB\-\-control\fR
+Let other programs drive this terminal by \fBori-term do\fR.
+.TP
+\fB\-\-version\fR, \fB\-\-help\fR
+Print the version, or how it is used.
+.SH FILES
+.TP
+.I ~/.config/ori-term/settings.toml
+The settings. None is needed.
+.TP
+.I ~/.local/state/ori-term
+What was open, for the next start.

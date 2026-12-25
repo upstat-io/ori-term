@@ -1,0 +1,19 @@
+title = "Saved commands"
+description = "Saves commands with blanks to fill in when used. Inserts them at the prompt without running them. Inspired by navi (https://github.com/denisidoro/navi) and the workflows of Warp (https://github.com/warpdotdev/workflows)."
+version = "1.0.0"
+api = 1
+rights = ["input"]
+
+[[commands]]
+id = "snippets.open"
+title = "Insert saved command at the prompt"
+category = "Edit"
+
+[[settings]]
+id = "snippets.list"
+title = "Saved commands"
+help = "Use `{{...}}` for blanks: `push = \"git push {{branch}}\"`"
+docs = "Name and command. Double curly braces mark a field to fill in: a name alone, `name=value` for a default, or `name=a|b` for a choice."
+page = "Shell/Snippets"
+kind = { type = "map", of = { type = "text" } }
+default = {}

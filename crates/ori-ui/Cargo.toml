@@ -1,0 +1,14 @@
+[package]
+name = "ori-ui"
+description = "Interface as data: a tree of views goes in, quads and areas to click come out."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ori-font = { path = "../ori-font" }
+ori-render = { path = "../ori-render" }
+unicode-segmentation.workspace = true
+
+[lints]
+workspace = true
