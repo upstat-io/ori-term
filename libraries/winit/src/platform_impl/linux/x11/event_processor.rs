@@ -864,6 +864,16 @@ impl EventProcessor {
         let atoms = wt.x_connection().atoms();
         let atom = xev.atom as xproto::Atom;
 
+        // Without libxkbcommon-x11 the root window tells of its properties too, of which only the
+        // names of the keyboard's layout matter.
+        let window = xev.window as xproto::Window;
+        if let Some(names) = self.xkb_context.names.as_ref().filter(|names| names.root == window) {
+            if atom == names.atom {
+                self.reload_keymap(&mut callback);
+            }
+            return;
+        }
+
         if atom == xproto::Atom::from(xproto::AtomEnum::RESOURCE_MANAGER)
             || atom == atoms[_XSETTINGS_SETTINGS]
         {
@@ -1586,20 +1596,7 @@ impl EventProcessor {
                     }
                 }
             },
-            xlib::XkbMapNotify => {
-                let xcb = wt.xconn.xcb_connection().get_raw_xcb_connection();
-                self.xkb_context.set_keymap_from_x11(xcb);
-                self.xmodmap.reload_from_x_connection(&wt.xconn);
-                let window_id = match self.active_window.map(super::mkwid) {
-                    Some(window_id) => window_id,
-                    None => return,
-                };
-
-                if let Some(state) = self.xkb_context.state_mut() {
-                    let mods = state.modifiers().into();
-                    self.send_modifiers(window_id, mods, true, &mut callback);
-                }
-            },
+            xlib::XkbMapNotify => self.reload_keymap(&mut callback),
             xlib::XkbStateNotify => {
                 let xev = unsafe { &*(xev as *const _ as *const xlib::XkbStateNotifyEvent) };
 
@@ -1626,6 +1623,25 @@ impl EventProcessor {
                 }
             },
             _ => {},
+        }
+    }
+
+    fn reload_keymap<T: 'static, F>(&mut self, callback: &mut F)
+    where
+        F: FnMut(&RootAEL, Event<T>),
+    {
+        let wt = Self::window_target(&self.target);
+        let xcb = wt.xconn.xcb_connection().get_raw_xcb_connection();
+        self.xkb_context.set_keymap_from_x11(xcb);
+        self.xmodmap.reload_from_x_connection(&wt.xconn);
+        let window_id = match self.active_window.map(super::mkwid) {
+            Some(window_id) => window_id,
+            None => return,
+        };
+
+        if let Some(state) = self.xkb_context.state_mut() {
+            let mods = state.modifiers().into();
+            self.send_modifiers(window_id, mods, true, callback);
         }
     }
 

@@ -2,6 +2,15 @@
 
 What changed in each version of ori-term, newest first.
 
+## 0.10.2 (2026-12-26)
+
+This small release fixes ori-term startup on Linux under X11.
+
+- Linux under X11 only: ori-term now starts on desktops without the `libxkbcommon-x11` package, such as plain Fedora 44 with Xfce or MATE. On those desktops, 0.10.0 and 0.10.1 exited at startup before a window opened, with the message `Library libxkbcommon-x11.so could not be loaded`.
+- Without `libxkbcommon-x11`, ori-term reads the keyboard layout from the desktop and follows layout changes while running. Tested in virtual machines on Fedora 44 with Xfce and MATE: Shift, Caps Lock, AltGr, dead keys, Compose, Ctrl shortcuts, several layouts at once, and the quick terminal shortcut.
+- Keyboard changes made with `xmodmap` or `xkbcomp` have no effect in ori-term without `libxkbcommon-x11`. ori-term prints a note about that limit to the terminal it was started from. With `libxkbcommon-x11` installed, behavior matches 0.10.1, so anyone who installed the package by hand can keep it.
+- Nothing changed in ori-term under Wayland, on Windows, or on macOS.
+
 ## 0.10.1 (2026-12-26)
 
 This small release after 0.10.0 fixes bugs when restoring windows and shells.
@@ -31,7 +40,7 @@ ori-term 0.10.0 adds save and undo for settings, tab colors and mirroring, pane 
 - Tabs can display a color stripe chosen from a list, from the tab menu, or by a per-profile setting so tabs of one profile stand out at a glance.
 - macOS: window buttons work in full screen, blurred and reduced-opacity backgrounds render in every window, and resizing no longer leaves a duplicate status bar at the edge.
 - ori-term windows on macOS can be tiled from the green button and a new Window menu.
-- ori-term uses less memory on macOS than in 0.9.1. Measured on a Mac with an M4 processor and macOS 27.0.1: 39 MB for an 800x500 pixel window, 64 MB for 2400x1400, and 69 MB with 31 tabs.
+- Lower memory use on macOS than in 0.9.1. A build from 0.10.0 development, not the final release, used 39 MB with an 800x500-pixel window, 64 MB at 2400x1400, and 69 MB with 31 tabs. Measured on a Mac with an M4 processor and macOS 27.0.1.
 - On macOS 27, ori-term no longer exits on its own when the system changes a list, such as the clipboard, while ori-term reads it.
 - The Windows installer adds a newer Microsoft console for Sixel and kitty-protocol images, `tmux -CC`, and multi-size text. The `Windows console` setting picks it or the system console, also used if the newer one cannot start.
 - With that newer console on Windows, 100 MB of plain text finishes in 1.2 seconds instead of 8.1 (measured in a virtual machine), and resizing the window while a program prints no longer drops lines.

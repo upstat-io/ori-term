@@ -13,7 +13,7 @@ use xkbcommon_dl::{
     xkbcommon_handle, XkbCommon, XkbCommonCompose,
 };
 #[cfg(x11_platform)]
-use {x11_dl::xlib_xcb::xcb_connection_t, xkbcommon_dl::x11::xkbcommon_x11_handle};
+use {x11_dl::xlib_xcb::xcb_connection_t, xkbcommon_dl::x11::xkbcommon_x11_option};
 
 use crate::event::{ElementState, KeyEvent};
 use crate::keyboard::{Key, KeyLocation};
@@ -21,6 +21,8 @@ use crate::platform_impl::KeyEventExtra;
 
 mod compose;
 mod keymap;
+#[cfg(x11_platform)]
+mod names;
 mod state;
 
 use compose::{ComposeStatus, XkbComposeState, XkbComposeTable};
@@ -37,7 +39,8 @@ static RESET_DEAD_KEYS: AtomicBool = AtomicBool::new(false);
 static XKBH: Lazy<&'static XkbCommon> = Lazy::new(xkbcommon_handle);
 static XKBCH: Lazy<&'static XkbCommonCompose> = Lazy::new(xkbcommon_compose_handle);
 #[cfg(feature = "x11")]
-static XKBXH: Lazy<&'static xkb::x11::XkbCommonX11> = Lazy::new(xkbcommon_x11_handle);
+/// Several desktops come without it; see `names`.
+static XKBXH: Lazy<Option<&'static xkb::x11::XkbCommonX11>> = Lazy::new(xkbcommon_x11_option);
 
 #[inline(always)]
 pub fn reset_dead_keys() {
@@ -62,6 +65,9 @@ pub struct Context {
     _compose_table: Option<XkbComposeTable>,
     context: XkbContext,
     scratch_buffer: Vec<u8>,
+    /// Only if libxkbcommon-x11 is missing.
+    #[cfg(x11_platform)]
+    pub names: Option<names::Names>,
 }
 
 impl Context {
@@ -92,13 +98,25 @@ impl Context {
             _compose_table: compose_table,
             context,
             scratch_buffer: Vec::with_capacity(8),
+            #[cfg(x11_platform)]
+            names: None,
         })
     }
 
     #[cfg(feature = "x11")]
     pub fn from_x11_xkb(xcb: *mut xcb_connection_t) -> Result<Self, Error> {
+        let Some(xkbxh) = *XKBXH else {
+            names::say("Optional package `libxkbcommon-x11` is not installed. Typing works in any language, but `xmodmap` and `xkbcomp` changes do not apply here. Install the package and restart the app if you need them.");
+            let mut this = Self::new()?;
+            let (names, id) = names::Names::watch(xcb).ok_or(Error::XKBNotFound)?;
+            this.names = Some(names);
+            this.core_keyboard_id = id;
+            this.set_keymap_from_x11(xcb);
+            return Ok(this);
+        };
+
         let result = unsafe {
-            (XKBXH.xkb_x11_setup_xkb_extension)(
+            (xkbxh.xkb_x11_setup_xkb_extension)(
                 xcb,
                 1,
                 2,
@@ -115,7 +133,7 @@ impl Context {
         }
 
         let mut this = Self::new()?;
-        this.core_keyboard_id = unsafe { (XKBXH.xkb_x11_get_core_keyboard_device_id)(xcb) };
+        this.core_keyboard_id = unsafe { (xkbxh.xkb_x11_get_core_keyboard_device_id)(xcb) };
         this.set_keymap_from_x11(xcb);
         Ok(this)
     }
@@ -141,7 +159,11 @@ impl Context {
 
     #[cfg(x11_platform)]
     pub fn set_keymap_from_x11(&mut self, xcb: *mut xcb_connection_t) {
-        let keymap = XkbKeymap::from_x11_keymap(&self.context, xcb, self.core_keyboard_id);
+        let id = self.core_keyboard_id;
+        let keymap = match &mut self.names {
+            Some(names) => names.keymap(&self.context, xcb, self.keymap.take(), id),
+            None => XkbKeymap::from_x11_keymap(&self.context, xcb, id),
+        };
         let state = keymap.as_ref().and_then(|keymap| XkbState::new_x11(xcb, keymap));
         if keymap.is_none() || state.is_none() {
             warn!("failed to update xkb keymap");

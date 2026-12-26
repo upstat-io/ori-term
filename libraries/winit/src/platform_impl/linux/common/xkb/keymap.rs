@@ -17,7 +17,7 @@ use xkbcommon_dl::{
 
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKey, NativeKeyCode, PhysicalKey};
 #[cfg(x11_platform)]
-use crate::platform_impl::common::xkb::XKBXH;
+use crate::platform_impl::common::xkb::{names::Fields, XKBXH};
 use crate::platform_impl::common::xkb::{XkbContext, XKBH};
 
 /// Map the raw X11-style keycode to the `KeyCode` enum.
@@ -939,8 +939,9 @@ impl XkbKeymap {
         xcb: *mut xcb_connection_t,
         core_keyboard_id: i32,
     ) -> Option<Self> {
+        let xkbxh = (*XKBXH)?;
         let keymap = unsafe {
-            (XKBXH.xkb_x11_keymap_new_from_device)(
+            (xkbxh.xkb_x11_keymap_new_from_device)(
                 context.as_ptr(),
                 xcb,
                 core_keyboard_id,
@@ -949,6 +950,31 @@ impl XkbKeymap {
         };
         let keymap = NonNull::new(keymap)?;
         Some(Self::new_inner(keymap, core_keyboard_id))
+    }
+
+    /// Without names, libxkbcommon takes its defaults.
+    #[cfg(x11_platform)]
+    pub fn from_names(
+        context: &XkbContext,
+        names: Option<&Fields>,
+        core_keyboard_id: i32,
+    ) -> Option<Self> {
+        let name = |i: usize| names.map_or(ptr::null(), |names| names[i].as_ptr());
+        let names = xkb::xkb_rule_names {
+            rules: name(0),
+            model: name(1),
+            layout: name(2),
+            variant: name(3),
+            options: name(4),
+        };
+        let keymap = unsafe {
+            (XKBH.xkb_keymap_new_from_names)(
+                context.as_ptr(),
+                &names,
+                xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
+            )
+        };
+        Some(Self::new_inner(NonNull::new(keymap)?, core_keyboard_id))
     }
 
     fn new_inner(keymap: NonNull<xkb_keymap>, _core_keyboard_id: i32) -> Self {

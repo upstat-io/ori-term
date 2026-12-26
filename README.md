@@ -31,9 +31,9 @@ The website documentation lists all settings, actions, shortcuts, and events.
 
 | | |
 | --- | --- |
-| Linux | Wayland: real screens under KDE, daily use on NVIDIA; Intel graphics on a second computer, not in daily use. Built for X11; file drops, clipboard, number pad, and the quick terminal shortcut tested without a screen, not on an X11 desktop. |
+| Linux | Wayland: KDE on real screens, daily use with NVIDIA; Intel graphics tested, not in daily use. X11: keyboard and quick terminal shortcut tried on Xfce and MATE in virtual machines; dragging files, clipboard, and number pad without a screen. |
 | Windows | Windows 11 in virtual machines, without a real GPU. |
-| macOS | macOS 27.0.1 on a Mac with an Apple M4 processor; macOS 14 in virtual machines with an Intel processor, without a GPU. |
+| macOS | Finished packages were tested on macOS 14 in virtual machines with an Intel processor, without a GPU. Development builds of 0.10.0 ran on a Mac with Apple's M4 processor and macOS 27.0.1. |
 
 On Windows, terminals get program output through a console. The system console drops what it does not know, so the installer includes a newer Microsoft console, used unless `shell.console` is set otherwise. Sixel images, `tmux -CC`, text in several sizes, and kitty's protocols for images, file transfers, dropping files onto a program, and the clipboard work with the newer console, not the system one. Either console works for images and file transfers using iTerm2's protocol.
 
