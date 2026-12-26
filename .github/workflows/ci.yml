@@ -18,13 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y fontconfig
+        # For the tests that draw: a graphics driver that needs no card, and a font with emoji in colour.
+        run: sudo apt-get update && sudo apt-get install -y fontconfig mesa-vulkan-drivers fonts-noto-color-emoji
       # The version whose lints the code is checked with. A newer one may know more, and warnings are errors here.
       - run: rustup toolchain install 1.93.1 --profile minimal --component clippy
       - run: rustup default 1.93.1
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - timeout-minutes: 30
-        run: cargo test --workspace --locked
+        # All of them, so that one run tells everything that is wrong on a system.
+        run: cargo test --workspace --locked --no-fail-fast
 
   # What the rule of main waits for, so that it needs no change when a system is added.
   success:

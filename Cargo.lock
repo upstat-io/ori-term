@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "ori-api"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "ori-pty",
  "serde",
@@ -2039,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "ori-app"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2090,11 +2090,11 @@ dependencies = [
 
 [[package]]
 name = "ori-com"
-version = "0.10.0"
+version = "0.10.1"
 
 [[package]]
 name = "ori-config"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "dispatch2",
  "notify",
@@ -2107,7 +2107,7 @@ dependencies = [
 
 [[package]]
 name = "ori-core"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "ori-daemon"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "anyhow",
  "ori-pty",
@@ -2127,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "ori-font"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "fontique",
  "harfrust",
@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "ori-lua"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "libc",
  "omnilua",
@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "ori-mcp"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "ori-core",
  "serde",
@@ -2163,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "ori-mux"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2171,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "ori-pty"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "anyhow",
  "filedescriptor",
@@ -2185,7 +2185,7 @@ dependencies = [
 
 [[package]]
 name = "ori-render"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "bytemuck",
  "etagere",
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "ori-setup"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "libc",
  "lzma-rust2",
@@ -2214,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "ori-theme"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "base64",
  "omnilua",
@@ -2226,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "ori-tmux"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "anyhow",
  "ori-pty",
@@ -2236,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "ori-ui"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "ori-font",
  "ori-render",
@@ -2245,7 +2245,7 @@ dependencies = [
 
 [[package]]
 name = "ori-vt"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "base64",
  "miniz_oxide 0.9.1",

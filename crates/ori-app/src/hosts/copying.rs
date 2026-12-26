@@ -103,14 +103,16 @@ pub fn looked(said: &str) -> Option<Found> {
 }
 
 /// Takes so many bytes from the line. They get their name only once all are there and the program
-/// has run, so what is broken or cannot run there leaves nothing. Then it is started.
+/// has run, so what is broken or cannot run there leaves nothing. Then it is started. Not all
+/// systems name the place when they refuse it, so that goes before their own words.
 pub fn put(to: &str, bytes: u64) -> Result<String> {
     let to = folder(to)?;
     Ok(in_sh(&format!(
-        "d=\"{to}\"; n=\"$d/.ori-term.$$\"; v=; \
-         if (umask 077; mkdir -p \"$d\" && head -c {bytes} > \"$n\") && [ \"$(wc -c < \"$n\")\" -eq {bytes} ] && chmod 755 \"$n\" && v=$(\"$n\" --version 2>&1) \
-         && [ ! -d \"$d/ori-term\" ] && mv -f \"$n\" \"$d/ori-term\"; \
-         then echo \"{MARK}done $v\"; {PATHS}; exec \"$d/ori-term\" {WORD}; else rm -f \"$n\"; echo \"{MARK}failed $v\"; exit 1; fi"
+        "d=\"{to}\"; n=\"$d/.ori-term.$$\"; v=; e=; \
+         if e=$( (umask 077; mkdir -p \"$d\" && head -c {bytes} > \"$n\") 2>&1) && [ \"$(wc -c < \"$n\")\" -eq {bytes} ] && e=$(chmod 755 \"$n\" 2>&1) && v=$(\"$n\" --version 2>&1) \
+         && [ ! -d \"$d/ori-term\" ] && e=$(mv -f \"$n\" \"$d/ori-term\" 2>&1); \
+         then echo \"{MARK}done $v\"; {PATHS}; exec \"$d/ori-term\" {WORD}; else rm -f \"$n\"; \
+         if [ -n \"$e\" ]; then v=\"$d: $(echo \"$e\" | tail -n 1)\"; fi; echo \"{MARK}failed $v\"; exit 1; fi"
     )))
 }
 
@@ -333,9 +335,16 @@ mod tests {
         assert_eq!(sent(":", "~/bin"), "needs a newer system");
         assert_eq!(sent("echo 'Permission denied (publickey).' >&2; exit 255", "~/bin"), "Permission denied (publickey).");
         assert_eq!(sent("exit 255", "~/bin"), "the connection was closed");
+        // Each system has its own words for it, and some leave the place out. We name it.
         std::fs::write(home.0.join("file"), "").unwrap();
-        // Each system has its own words for it.
-        assert!(sent(":", "~/file/bin").contains("file"));
+        let place = format!("{}: ", home.0.join("file/bin").display());
+        let why = sent(":", "~/file/bin");
+        assert!(why.strip_prefix(&place).is_some_and(|words| !words.is_empty()), "{why}");
+        let odd = home.0.join("odd");
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("mkdir"), "#!/bin/sh\necho first >&2; echo mkdir: Not a directory >&2; exit 1\n").unwrap();
+        std::fs::set_permissions(odd.join("mkdir"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(sent("export PATH=\"$HOME/odd:$PATH\"", "~/file/bin"), format!("{place}mkdir: Not a directory"));
     }
 
     #[test]

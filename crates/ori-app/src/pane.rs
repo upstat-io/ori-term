@@ -167,6 +167,18 @@ impl Shared {
             }
         }
     }
+
+    /// Has a thread of its own wrap what a change of size left waiting. It then ends. Whoever
+    /// changes the size calls this before letting go of the terminal, or the lines stay out of reach.
+    fn rewrap_behind(self: &Arc<Self>, terminal: &mut Terminal) {
+        if terminal.rewrap_more(0) && !self.rewrapping.swap(true, Ordering::AcqRel) {
+            let shared = self.clone();
+            if std::thread::Builder::new().name("rewrap".into()).spawn(move || shared.rewrap()).is_err() {
+                while terminal.rewrap_more(usize::MAX) {}
+                self.rewrapping.store(false, Ordering::Release);
+            }
+        }
+    }
 }
 
 /// The most reports that are kept for one who does not look.
@@ -548,6 +560,7 @@ impl Pane {
                     let joined = beside && reader.shared.set_common(Some(terminal.grid().size()));
                     if !beside {
                         terminal.resize(now, cell);
+                        reader.shared.rewrap_behind(&mut terminal);
                     }
                     let holds = terminal.has_events() || joined;
                     drop(terminal);
@@ -651,6 +664,7 @@ impl Pane {
             let mut terminal = shared.terminal.lock();
             if terminal.grid().size() != size {
                 terminal.resize(size, shared.cell());
+                shared.rewrap_behind(&mut terminal);
             }
             true
         });
@@ -788,13 +802,7 @@ impl Pane {
             self.folds = marks::folds(&terminal);
             self.refold = true;
         }
-        if terminal.rewrap_more(0) && !self.shared.rewrapping.swap(true, Ordering::AcqRel) {
-            let shared = self.shared.clone();
-            if std::thread::Builder::new().name("rewrap".into()).spawn(move || shared.rewrap()).is_err() {
-                while terminal.rewrap_more(usize::MAX) {}
-                self.shared.rewrapping.store(false, Ordering::Release);
-            }
-        }
+        self.shared.rewrap_behind(&mut terminal);
         drop(terminal);
         self.source.resize(size)
     }
@@ -1225,6 +1233,10 @@ mod tests {
         fn directory(&self) -> Option<std::path::PathBuf> {
             None
         }
+        fn leave(self: Box<Self>, state: &mut dyn FnMut() -> Vec<u8>) -> bool {
+            self.1.lock().unwrap().push(String::from_utf8(state()).unwrap());
+            true
+        }
     }
 
     impl Host for Told {
@@ -1560,6 +1572,61 @@ mod tests {
         sink.output(b"\x1b[999C>");
         let rows = pane.with(|t| (0..4).map(|r| t.grid().row(r).text(0..t.grid().size().columns).trim_end().to_string()).collect::<Vec<_>>());
         assert_eq!(rows, ["fourteen sig", "ns", "           >", ""]);
+    }
+
+    #[test]
+    fn a_pane_taken_up_at_another_width_shows_every_line_it_had() {
+        for columns in [12, 30, 60] {
+            let (pane, ..) = taken_up(&rows(), 30, columns, false);
+            assert_eq!(rows_shown(&pane), 300, "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn a_pane_taken_up_and_left_before_all_is_wrapped_keeps_every_line() {
+        let (pane, told, _sink) = taken_up(&rows(), 30, 12, true);
+        assert!(pane.tell(|t| t.rewrap_more(0)), "nothing waits, so this shows nothing");
+        assert!(pane.leave());
+        let state = told.lock().unwrap().pop().unwrap();
+        let (pane, ..) = taken_up(&state, 12, 12, false);
+        assert_eq!(rows_shown(&pane), 300);
+    }
+
+    #[test]
+    fn a_pane_taken_up_by_tmux_shows_every_line_at_the_width_from_there() {
+        let (mut pane, ..) = taken_up(&rows(), 30, 30, false);
+        let line = Arc::new(crate::tmux::Line::default());
+        let link = line.begin(Talk::new((20, 5), 10), Writer::to(std::io::sink()).unwrap(), || ());
+        pane.follow(&line, 0);
+        link.feed(b"%layout-change @0 a35d,40x11,0,0,0 a35d,40x11,0,0,0 *\r\n");
+        assert_eq!(pane.with(|t| t.grid().size().columns), 40);
+        assert_eq!(rows_shown(&pane), 300);
+    }
+
+    fn rows() -> String {
+        (0..300).map(|n| format!("row-{n:05}\r\n")).collect()
+    }
+
+    /// One that had `there` columns and is taken up with others, and what its source is told.
+    /// `waits` has what is to be wrapped later wait for good.
+    fn taken_up(state: &str, there: u16, columns: u16, waits: bool) -> (Pane, Arc<std::sync::Mutex<Vec<String>>>, Box<dyn Sink>) {
+        let host = Joining(std::sync::Mutex::default(), Arc::default());
+        let begin = Begin { spec: &Spec::default(), left: Some(1), before: &[], talks: false };
+        let rules = Rules { scrollback: 1000, ..LINES };
+        let pane = Pane::spawn(&host, &begin, ori_pty::Size { columns, ..SIZE }, rules, &Theme::built_in(), |_| ()).unwrap();
+        pane.shared.rewrapping.store(waits, Ordering::Release);
+        let hear = host.0.lock().unwrap().take().unwrap();
+        let size = ori_pty::Size { columns: there, ..SIZE };
+        let sink = hear(ori_pty::State { bytes: state.as_bytes(), size, blank: false, redraws: false }, Writer::to(std::io::sink()).unwrap());
+        (pane, host.1, sink)
+    }
+
+    /// How many of those rows can be scrolled to once all is wrapped.
+    fn rows_shown(pane: &Pane) -> usize {
+        while pane.shared.rewrapping.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        pane.with(|t| t.grid().numbers().filter(|&n| t.grid().line(n).is_some_and(|l| l.text(0..9).starts_with("row-"))).count())
     }
 
     #[test]

@@ -2,24 +2,32 @@
 
 What changed in each version of ori-term, newest first.
 
+## 0.10.1 (2026-12-26)
+
+This small release after 0.10.0 fixes bugs when restoring windows and shells.
+
+- Shells in a background session returning at another pane width show all scrollback lines. Older lines used to stay out of reach until window width or font size changed again. The fix also covers shells started in 0.9.1 or 0.10.0 and tmux session tabs.
+- After an ori-term crash, saved output returns above a shell in a background session as well. Until now, it was lost there. This change applies only when `app.restore` is set to `text`, which saves pane output.
+- When a remote host rejects the folder that ori-term is to be copied into, the message always shows the folder before the reason. ori-term previously relied on remote hosts to name the folder, and some returned only the reason.
+
 ## 0.10.0 (2026-12-26)
 
 ori-term 0.10.0 adds save and undo for settings, tab colors and mirroring, pane restart, and per-character fonts. Its Windows installer brings a newer Microsoft console; ori-term uses less memory on macOS and less CPU to read output.
 
-- 0.9.1 does not update itself or report a newer version. Get 0.10.0 by hand from https://oriterm.com/install/ and run the installer over 0.9.1 on Linux and Windows; on macOS (no installer), replace the app in Applications. Settings stay.
+- 0.9.1 does not self-update or report newer versions. Get 0.10.0 manually from https://oriterm.com/install/: run the Linux or Windows installer over 0.9.1, or replace Ori Term in Applications from the macOS disk image. Settings are kept.
 - macOS: quit ori-term first (Finder refuses while in use), drag the new app onto Applications, and choose Replace. If the close setting keeps programs running, active ones go on, idle shells close, and the window returns at next start.
 - macOS asks about every version installed by hand, as at first start; the Install page has the steps.
 - Changes on the settings screen apply together only when Save is pressed, unlike 0.9.1 where each applied at once. Cancel discards them. Any exit with unsaved changes asks first: closing the screen, its tab, the window, or the app.
-- Linux, macOS, and Windows: shells still open from 0.9.1 keep running in 0.10.0; new shells get everything new. Shell exit fixes apply only to new shells, not ones open during the update. Tested on Linux and in macOS and Windows VMs.
+- On Linux, macOS, and Windows, shells still open from 0.9.1 keep running in 0.10.0 after installation. Shells opened afterward get everything new. Tested on Linux, and in virtual machines on macOS and Windows.
 - Going back to 0.9.1 does not show shells opened in 0.10.0. Those shells keep running and appear again in 0.10.0.
-- The last settings save can be undone and redone until ori-term quits, using Undo last save on the settings screen or the action Undo or redo last settings save.
+- The last settings save can be undone and redone until you quit ori-term. Use `Undo last save` on the settings screen or run the `Undo or redo last settings save` action.
 - The color scheme editor follows the same rule: its sample shows each color as it is picked, while open tabs and panes get the color scheme once saved.
 - The `Keep exited panes` setting controls which panes stay open after their program ends: failed ones (as before), all, or none. In a pane that stayed open, Enter runs the program again.
-- The action Restart pane runs a pane's program again in the same position and folder, keeping earlier output above. If a program is still running there, it asks first.
+- The `Restart pane` action starts a pane's program again in the same place and folder. Previous output stays above. If something is running in the pane, ori-term asks first.
 - Dragging a tab along the tab bar shows an outline of where it will land when released.
 - The window can also be moved by dragging tab bar buttons such as the plus, so a full tab bar still has a place to grab it.
-- The action Mirror tab shows a tab's program a second time, in the same or another window. Both take input, and size follows the one typed in last. A smaller one shows the part with the cursor or search match.
-- Typed keys can be blocked from a pane with the Toggle read-only pane action.
+- Linux and macOS: the `Mirror tab` action shows a tab's programs in a new window too. You can type in both windows; the size follows the one typed in last. Not on Windows yet. Unavailable for tabs with panes on a remote host or in tmux.
+- Stop typed keys from reaching a pane with the `Toggle read-only pane` action.
 - Tabs can display a color stripe chosen from a list, from the tab menu, or by a per-profile setting so tabs of one profile stand out at a glance.
 - macOS: window buttons work in full screen, blurred and reduced-opacity backgrounds render in every window, and resizing no longer leaves a duplicate status bar at the edge.
 - ori-term windows on macOS can be tiled from the green button and a new Window menu.
@@ -53,7 +61,7 @@ ori-term 0.10.0 adds save and undo for settings, tab colors and mirroring, pane 
 - Shells in background sessions keep as many lines as the scrollback setting allows, up to 256 MB each, rather than stopping at the last 10,000.
 - Clearing a pane also clears its stored lines in the background session and on a remote host, so cleared lines do not return later.
 - Windows: clearing a pane also clears the screen when only Command Prompt runs in it with the newer console. In PowerShell, other programs, or the system console, only scrollback clears; the status bar says so and how to clear the rest.
-- Reading output takes less processor work: about a third of 0.9.1 for plain text, and 18 to 28 percent less for non-Latin text (such as Chinese and Cyrillic) and box-drawing characters. Counted in output-reader instructions, not time.
+- The code that reads output uses less CPU than in 0.9.1: about two-thirds less for plain text lines, and 18% to 28% less for non-Latin text (such as Chinese and Cyrillic) and box-drawing characters. Measured in CPU instructions, not time.
 
 ## 0.9.1 (2026-12-25)
 
@@ -66,7 +74,7 @@ This small release after 0.9.0 gives ori-term a new icon.
 
 ori-term 0.9.0 brings per-user installers, a color scheme creator, multi-file settings, and lower CPU time for heavy output and keystrokes.
 
-- Small per-user ori-term installers for Linux, Windows, and macOS need no administrator and put the app in the menu with its icon. Uninstalling keeps settings, plugins, and saved data unless you delete them.
+- Small dedicated Linux and Windows installers (per-user, no admin rights) and a macOS disk image. The app appears in the menu with its icon. On removal, settings, plugins, and saved data stay unless deleted too.
 - The settings screen adds new groups, search, and previews. A color scheme creator edits every color by eye or by number and shows changes on real text at once.
 - Both the interface and text use system fonts by default. Bold and italic text can each have their own font.
 - New settings: a scrollbar with marks for commands and search matches, copy on selection, actions on mouse buttons, a right-click menu, cursor shape and blinking, and a font size for each pane.

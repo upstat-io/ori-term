@@ -395,7 +395,9 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             for how in ["replaced", "deleted"] {
                 let (own, copy) = (std::env::current_exe().unwrap(), folder.join(how));
-                std::fs::hard_link(&own, &copy).or_else(|_| std::fs::copy(&own, &copy).map(drop)).unwrap();
+                // Where no link can be made, another program copies it. A program that another test
+                // starts meanwhile would inherit our open file, and what is open for writing cannot run.
+                assert!(std::fs::hard_link(&own, &copy).is_ok() || Command::new("cp").args([&own, &copy]).status().unwrap().success());
                 let done = Command::new(&copy).args(["--exact", "owner::tests::dying::one_whose_file_goes", "--nocapture"]).env(GOES, how).output().unwrap();
                 assert!(done.status.success(), "{how}: {}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
             }

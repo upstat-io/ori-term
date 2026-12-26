@@ -164,6 +164,38 @@ impl Kept {
         self.session.contents().into_iter().filter(|was| was.host.is_none()).filter_map(|was| was.shell).collect()
     }
 
+    /// The files with text that are there, each with the shell that printed it.
+    fn printed(&self) -> Vec<(u64, PathBuf)> {
+        let own = self.session.contents().into_iter().filter(|was| was.host.is_none());
+        own.filter_map(|was| Some((was.shell?, was.text.clone().filter(|t| t.is_file())?))).collect()
+    }
+
+    /// Finds the texts of its panes in files that were written before it, the oldest first.
+    /// Another's lines in a pane would be worse than none, so whatever is in doubt gets none.
+    fn with_texts(mut self, files: &[&Self]) -> Self {
+        let shells = self.shells();
+        // Each run names its texts anew, so a name counts only in the file of the same run.
+        let same = files.iter().rev().find(|f| f.shells().iter().any(|s| shells.contains(s)));
+        let asleep = |was: &Was| {
+            let name = was.text.as_deref()?.file_name()?;
+            let mut named = same?.session.contents().into_iter().filter(|w| w.text.as_deref().and_then(Path::file_name) == Some(name));
+            let one = named.next().filter(|w| w.shell.is_none() && named.next().is_none())?;
+            // None of this changes while it sleeps.
+            let is_it = (&one.host, &one.directory, &one.title, &one.command) == (&was.host, &was.directory, &was.title, &was.command);
+            one.text.clone().filter(|_| is_it)
+        };
+        let printed = |shell| files.iter().rev().find_map(|f| f.printed().into_iter().find(|(s, _)| *s == shell)).map(|(_, text)| text);
+        self.session = self.session.map(|was| {
+            let text = match was.shell {
+                None => asleep(&was),
+                Some(shell) if was.host.is_none() => printed(shell),
+                Some(_) => None,
+            };
+            Was { text, ..was }
+        });
+        self
+    }
+
     fn join(mut self, other: Self) -> Self {
         self.looks.resize(self.session.windows.len(), Look::default());
         self.session.windows.extend(other.session.windows);
@@ -206,36 +238,53 @@ fn seconds() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Looks through a folder for what was left. While anyone runs nothing is taken, unless
+/// Looks through a folder for what was left. While anyone runs no window is taken from there, unless
 /// the person asked for the rest, without those that were taken before. `fresh` is what the owner of the programs knows of windows
-/// that were cut off, which is newer than what they had written down.
+/// that were cut off, which is newer than what they had written down. Only their texts are in
+/// the files, and come from there even while anyone runs.
 fn find(folder: &Path, rest: Option<&[PathBuf]>, fresh: Vec<Kept>) -> Found {
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).collect();
     files.sort();
     let is_held = |held: &PathBuf| File::open(held).is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)));
-    if rest.is_none() && files.iter().filter(|f| f.extension().is_some_and(|e| e == "lock")).any(is_held) {
-        return Found { kept: fresh.into_iter().reduce(Kept::join), ..Found::default() };
+    let runs = rest.is_none() && files.iter().filter(|f| f.extension().is_some_and(|e| e == "lock")).any(is_held);
+    if runs && fresh.is_empty() {
+        return Found::default();
     }
     files.retain(|f| rest.is_none_or(|taken| !is_held(&lock(f)) && !taken.contains(f)));
     let mut found = Found::default();
     let known: Vec<u64> = fresh.iter().flat_map(Kept::shells).collect();
-    let mut all = Vec::new();
+    let mut read_all = Vec::new();
     for file in files.into_iter().filter(|f| f.extension().is_some_and(|e| e == "json")) {
         let read = std::fs::read(&file).map_err(|e| e.to_string()).and_then(|text| serde_json::from_slice::<Kept>(&text).map_err(|e| e.to_string()));
         match read {
             Ok(mut kept) => {
                 let place = |was: Was| Was { text: was.text.as_deref().and_then(Path::file_name).map(|n| texts::folder(&file).join(n)), ..was };
                 kept.session = kept.session.map(place);
-                if !kept.shells().iter().any(|s| known.contains(s)) {
-                    all.push(kept);
-                }
-                found.files.push(file);
+                read_all.push((file, kept));
             }
+            Err(_) if runs => {}
             // It is left for the person to look at, but not found again.
             Err(why) => {
                 let _ = std::fs::rename(&file, file.with_extension("unread"));
                 found.problem = Some(format!("Could not read saved windows from {}: {why}", file.with_extension("unread").display()));
             }
+        }
+    }
+    // What belongs to one that runs stays with it.
+    let free: Vec<bool> = read_all.iter().map(|(file, _)| !runs || !is_held(&lock(file))).collect();
+    let texts: Vec<&Kept> = read_all.iter().zip(&free).filter(|(_, free)| **free).map(|((_, kept), _)| kept).collect();
+    let fresh: Vec<Kept> = fresh.into_iter().map(|kept| kept.with_texts(&texts)).collect();
+    let mut all = Vec::new();
+    for (at, (file, kept)) in read_all.iter().enumerate() {
+        let is_known = kept.shells().iter().any(|s| known.contains(s));
+        // A shell that nobody told of may be in a window of one that runs, and its text is
+        // safe only once a newer file has it.
+        let is_safe = |(shell, _): &(u64, PathBuf)| known.contains(shell) || read_all[at + 1..].iter().any(|(_, k)| k.printed().iter().any(|(s, _)| s == shell));
+        if !runs || free[at] && is_known && kept.printed().iter().all(is_safe) {
+            found.files.push(file.clone());
+        }
+        if !runs && !is_known {
+            all.push(kept.clone());
         }
     }
     // Of those that ended in good order, only the last: the person closed the others and
@@ -941,6 +990,72 @@ mod tests {
         let found = find(&folder.0, None, vec![of("new", Some(7))]);
         let mut all = titles(&found);
         assert_eq!((all.remove(0), all, found.files.len()), ("new".into(), vec!["another".to_string()], 2));
+    }
+
+    /// Has an app die that showed these shells, each with the name of its text and that, and
+    /// gives what the owner of the programs knows of it. 0 is a pane that has no shell yet.
+    fn cut_off(folder: &Folder, panes: &[(u64, &str, &str)]) -> Kept {
+        let mut all = kept(&vec![""; panes.len()]);
+        let mut each = panes.iter();
+        all.session = all.session.map(|was| {
+            let (shell, name, _) = each.next().unwrap();
+            Was { shell: Some(*shell).filter(|s| *s != 0), text: Some(name.into()), ..was }
+        });
+        let mut keeper = Keeper::new(folder.0.clone());
+        keeper.texts.fresh = panes.iter().map(|(_, name, text)| (name.into(), text.as_bytes().to_vec())).collect();
+        put(&mut keeper, &all);
+        keeper.own.as_ref().unwrap().1.unlock().unwrap();
+        all
+    }
+
+    fn texts_of(kept: &Kept) -> Vec<(u64, Option<String>)> {
+        kept.session.contents().into_iter().map(|was| (was.shell.unwrap(), was.text.as_ref().and_then(|t| std::fs::read_to_string(t).ok()))).collect()
+    }
+
+    #[test]
+    fn a_pane_taken_up_after_a_crash_has_the_text_of_its_own_shell() {
+        for another_runs in [false, true] {
+            let folder = Folder::new(&format!("crash-{another_runs}"));
+            let mut other = Keeper::new(folder.0.clone());
+            let gone = cut_off(&folder, &[(5, "1.text", "five")]);
+            let mut first = cut_off(&folder, &[(7, "1.text", "seven"), (8, "2.text", "eight")]);
+            let second = cut_off(&folder, &[(9, "1.text", "nine")]);
+            if another_runs {
+                put(&mut other, &gone);
+            }
+            // Since it was written they changed places, and one got a new shell.
+            first.session.windows[0].tabs.reverse();
+            let mut new = kept(&["new"]);
+            new.session = new.session.map(|was| Was { shell: Some(10), text: Some("1.text".into()), ..was });
+            let found = find(&folder.0, None, vec![first.join(new), second]);
+            let mut texts = texts_of(found.kept.as_ref().unwrap());
+            let last = texts.split_off(4);
+            let of = |shell, text: &str| (shell, Some(text.to_string()));
+            assert_eq!(texts, [of(8, "eight"), of(7, "seven"), (10, None), of(9, "nine")], "another runs: {another_runs}");
+            // What nobody takes up while another runs stays where it is.
+            assert_eq!((last, found.files.len()), if another_runs { (vec![], 2) } else { (vec![of(5, "five")], 3) });
+        }
+    }
+
+    #[test]
+    fn a_pane_taken_up_after_a_crash_leaves_the_text_of_one_that_sleeps_to_that() {
+        let folder = Folder::new("crash-asleep");
+        let texts = |record: Kept| {
+            let found = find(&folder.0, None, vec![record]).kept.unwrap();
+            found.session.contents().into_iter().map(|was| was.text.as_ref().and_then(|t| std::fs::read_to_string(t).ok())).collect::<Vec<_>>()
+        };
+        let some = |text: &str| Some(text.to_string());
+        // An earlier run had other panes by the same names.
+        cut_off(&folder, &[(7, "1.text", "old"), (0, "3.text", "foreign"), (0, "5.text", "foreign")]);
+        let mut record = cut_off(&folder, &[(7, "2.text", "seven"), (0, "3.text", "asleep"), (0, "4.text", "twice"), (0, "4.text", "twice"), (8, "5.text", "eight")]);
+        assert_eq!(texts(record.clone()), [some("seven"), some("asleep"), None, None, some("eight")]);
+        // One without a shell has no claim on what a shell had printed.
+        record.session.windows[0].tabs.remove(4);
+        record.session = record.session.map(|was| if was.text == Some("4.text".into()) { Was { text: Some("5.text".into()), ..was } } else { was });
+        assert_eq!(texts(record.clone()), [some("seven"), some("asleep"), None, None]);
+        // Without a shell in common nothing says that they are the same panes.
+        record.session = record.session.map(|was| Was { shell: was.shell.map(|_| 11), ..was });
+        assert_eq!(texts(record)[..4], [None, None, None, None]);
     }
 
     #[test]
