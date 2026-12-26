@@ -189,6 +189,12 @@ impl Views {
         self.settle(Some(id))
     }
 
+    /// What all show was changed by one of them, and the others get it anew. Those that are
+    /// behind get it once they have read.
+    pub fn changed(&self, by: u64) -> Due {
+        Due { size: None, tell: self.all.iter().filter(|v| v.id != by && !v.behind).map(|v| (v.id, News::State)).collect() }
+    }
+
     fn view(&mut self, id: u64) -> Option<&mut View> {
         self.all.iter_mut().find(|v| v.id == id)
     }

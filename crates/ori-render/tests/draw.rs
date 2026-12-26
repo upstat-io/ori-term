@@ -8,7 +8,7 @@ use apart::apart;
 use ori_render::capture::Shot;
 use ori_render::folds::Folds;
 use ori_render::gpu::Renderer;
-use ori_render::ori_font::Antialias;
+use ori_render::ori_font::{Antialias, Style};
 use ori_render::quad::{Quad, Rect};
 use ori_render::screen::{Cursor, CursorLook, Mark, Screen, View};
 use ori_render::software;
@@ -49,6 +49,11 @@ impl Stage {
     }
 
     fn shoot(&mut self, look: Option<CursorLook>, marks: &[Mark]) -> Shot {
+        self.shoot_with(look, marks, |_, _, _| {})
+    }
+
+    /// The same with more drawn on top.
+    fn shoot_with(&mut self, look: Option<CursorLook>, marks: &[Mark], more: impl FnOnce(&mut Text, &Cells, &mut Vec<Quad>)) -> Shot {
         let (grid, point) = (self.terminal.grid(), self.terminal.cursor());
         let size = grid.size();
         let cursor = look.map(|look| Cursor { line: grid.number(point.row), column: point.column, look });
@@ -58,6 +63,7 @@ impl Stage {
         let (width, height) = (size.columns as i32 * self.cells.width, size.rows as i32 * self.cells.height);
         let mut quads = Vec::new();
         self.screen.draw((0, 0), Rect { x: 0, y: 0, width, height }, 255, &mut quads);
+        more(&mut self.text, &self.cells, &mut quads);
         self.renderer.capture(&self.gpu, (width as u32, height as u32), &mut self.text, &quads, [0; 4], 0.0).unwrap()
     }
 
@@ -69,6 +75,9 @@ impl Stage {
 
 #[test]
 fn colours_and_lines_reach_the_screen_exactly() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(3, 8, TextOptions::default());
     s.terminal.advance("\x1b[48;2;10;20;30m \x1b[0m█\x1b[38;2;200;100;50m▄\x1b[0m\r\n│\r\n│".as_bytes());
     let shot = s.shoot(None, &[]);
@@ -85,6 +94,9 @@ fn colours_and_lines_reach_the_screen_exactly() {
 
 #[test]
 fn a_reused_line_looks_the_same_as_a_fresh_one() {
+    if alone::is_missing() {
+        return;
+    }
     let text = "one \x1b[1mtwo\x1b[0m -> \x1b[4:3;58;5;1mthree\x1b[0m é 漢字 \x1b[7mfour\x1b[0m\r\n".repeat(9);
     let mut kept = Stage::new(5, 40, TextOptions::default());
     for line in text.split_inclusive('\n') {
@@ -99,6 +111,9 @@ fn a_reused_line_looks_the_same_as_a_fresh_one() {
 
 #[test]
 fn the_cursor_and_marks_recolour_only_their_cells() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(2, 6, TextOptions::default());
     s.terminal.advance("ab漢\x1b[1;4H".as_bytes());
     let plain = s.shoot(None, &[]);
@@ -115,6 +130,9 @@ fn the_cursor_and_marks_recolour_only_their_cells() {
 
 #[test]
 fn other_cursors_look_like_the_first_or_as_the_program_says() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(2, 8, TextOptions::default());
     s.terminal.advance("\x1b[38;2;200;100;50m█世\x1b[0m\x1b[2;8H\x1b[>29;2:1:1:1:3:2:8 q".as_bytes());
     let block = s.shoot(Some(CursorLook::Block), &[]);
@@ -147,6 +165,9 @@ fn other_cursors_look_like_the_first_or_as_the_program_says() {
 
 #[test]
 fn a_view_between_lines_is_the_same_text_further_up() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(4, 12, TextOptions::default());
     for n in 0..9 {
         s.terminal.advance(format!("\x1b[4{}mline {n}\x1b[0m |g_\r\n", n % 7 + 1).as_bytes());
@@ -177,6 +198,9 @@ fn a_view_between_lines_is_the_same_text_further_up() {
 
 #[test]
 fn a_view_with_folds_looks_as_if_their_lines_had_never_been_printed() {
+    if alone::is_missing() {
+        return;
+    }
     const SQUARE: &str = "\x1b_Ga=T,f=24,s=4,v=4,c=2,r=2,C=1,q=2;";
     let picture = |red: u8| format!("{SQUARE}{}\x1b\\", if red == 0 { "AAD/".repeat(16) } else { "/wAA".repeat(16) });
     let (first, last) = (format!("$ a\r\n{}\r\n\r\n$ b\r\n", picture(1)), format!("$ c\r\n{}\r\n\r\nend", picture(1)));
@@ -206,6 +230,9 @@ fn a_view_with_folds_looks_as_if_their_lines_had_never_been_printed() {
 
 #[test]
 fn drawing_without_a_gpu_gives_the_same_picture() {
+    if alone::is_missing() {
+        return;
+    }
     for antialias in [Antialias::Subpixel, Antialias::Grey] {
         let mut s = Stage::new(4, 30, TextOptions { antialias, ..Default::default() });
         s.terminal.advance("\x1b[31mred \x1b[1;34mblue \x1b[48;5;3m漢字\x1b[0m ▟▙░ \x1b[4:3mwave\x1b[0m 🦀👩‍💻\r\n~/projects $ ls".as_bytes());
@@ -220,6 +247,9 @@ fn drawing_without_a_gpu_gives_the_same_picture() {
 
 #[test]
 fn subpixel_text_gives_each_channel_its_own_edge() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(1, 4, TextOptions { antialias: Antialias::Subpixel, ..Default::default() });
     s.terminal.advance(b"/ab");
     let shot = s.shoot(None, &[]);
@@ -229,6 +259,9 @@ fn subpixel_text_gives_each_channel_its_own_edge() {
 
 #[test]
 fn a_picture_is_the_same_whatever_order_the_window_keeps_its_bytes_in() {
+    if alone::is_missing() {
+        return;
+    }
     let text = "\x1b[31mred \x1b[1;34mblue \x1b[48;5;3m漢字\x1b[0m ▟▙ \x1b[4:3mwave";
     let [a, b] = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].map(|format| {
         let mut s = Stage::drawing(2, 30, TextOptions::default(), format);
@@ -257,6 +290,9 @@ fn picture(keys: &str, pixels: &[[u8; 4]]) -> String {
 
 #[test]
 fn a_picture_is_shown_texel_for_pixel_and_layered_as_asked() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(3, 8, TextOptions::default());
     let (width, height) = (s.cells.width, s.cells.height);
     s.terminal.resize(Size { rows: 3, columns: 8 }, (width as u16, height as u16));
@@ -283,6 +319,9 @@ fn a_picture_is_shown_texel_for_pixel_and_layered_as_asked() {
 
 #[test]
 fn pictures_look_the_same_without_a_gpu_and_leave_nothing_behind() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(6, 20, TextOptions::default());
     s.terminal.resize(Size { rows: 6, columns: 20 }, (s.cells.width as u16, s.cells.height as u16));
     let pixels: Vec<[u8; 4]> = (0..60 * 50u32).map(|i| [(i * 7) as u8, (i / 60 * 5) as u8, (i * 31) as u8, i as u8]).collect();
@@ -304,6 +343,9 @@ fn pictures_look_the_same_without_a_gpu_and_leave_nothing_behind() {
 
 #[test]
 fn a_picture_cut_off_at_a_margin_and_one_too_tall_show_the_right_rows() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(6, 6, TextOptions::default());
     let (width, height) = (s.cells.width, s.cells.height);
     s.terminal.resize(Size { rows: 6, columns: 6 }, (width as u16, height as u16));
@@ -324,6 +366,30 @@ fn a_picture_cut_off_at_a_margin_and_one_too_tall_show_the_right_rows() {
     assert_eq!(column(&shot), (tall - 6..tall).map(|r| r as u8 + 50).collect::<Vec<_>>());
 }
 
+#[test]
+fn letters_beside_a_joined_word_stay_in_their_cells_and_the_word_stays_whole() {
+    if alone::is_missing() {
+        return;
+    }
+    let before = "a_long_name_of_a_file_";
+    // Devanagari, the same with marks, with a joiner and with a non-joiner, and Tamil.
+    for word in ["नाम", "हिन्दी", "क्\u{200d}षमा", "क्\u{200c}षमा", "தமிழ்"] {
+        let mut stage = Stage::new(1, 40, TextOptions::default());
+        stage.terminal.advance(format!("{before}{word}").as_bytes());
+        let end = stage.terminal.cursor().column;
+        stage.terminal.advance(b".txt");
+        let shot = stage.shoot(None, &[]);
+        let mut apart = Stage::new(1, 40, TextOptions::default());
+        apart.terminal.advance(format!("{before}\x1b[1;{}H.txt", end + 1).as_bytes());
+        let (text, ground) = ([TEXT[0], TEXT[1], TEXT[2], 255], [GROUND[0], GROUND[1], GROUND[2], 255]);
+        let wanted = apart.shoot_with(None, &[], |t, cells, quads| t.word(cells, (word, Style::default(), false), before.len()..end, (text, ground), quads));
+        assert!(end > before.len());
+        for column in 0..40 {
+            assert!(stage.cell(&shot, 0, column) == apart.cell(&wanted, 0, column), "column {column} beside {word:?}");
+        }
+    }
+}
+
 /// Which cells show anything, as a map of the screen.
 fn inked(stage: &Stage, shot: &Shot) -> Vec<String> {
     let size = stage.terminal.grid().size();
@@ -333,6 +399,9 @@ fn inked(stage: &Stage, shot: &Shot) -> Vec<String> {
 
 #[test]
 fn text_of_another_size_fills_its_block_and_nothing_else() {
+    if alone::is_missing() {
+        return;
+    }
     let mut stage = Stage::new(4, 8, TextOptions::default());
     stage.terminal.advance("\x1b]66;s=3;█\x07\x1b]66;n=1:d=2:w=1;██\x07\x1b]66;s=2:n=1:d=2:v=1:w=1;█\x07".as_bytes());
     let shot = stage.shoot(None, &[]);
@@ -348,6 +417,9 @@ fn text_of_another_size_fills_its_block_and_nothing_else() {
 
 #[test]
 fn large_letters_are_those_of_a_larger_font() {
+    if alone::is_missing() {
+        return;
+    }
     let mut stage = Stage::new(3, 8, TextOptions::default());
     let (width, height) = (stage.cells.width, stage.cells.height);
     let ends = |shot: &Shot, rows: i32, width: i32| {
@@ -363,6 +435,9 @@ fn large_letters_are_those_of_a_larger_font() {
 
 #[test]
 fn cursor_marks_and_lines_take_all_of_a_block() {
+    if alone::is_missing() {
+        return;
+    }
     let mut stage = Stage::new(3, 6, TextOptions::default());
     stage.terminal.advance(b"x\x1b]66;s=2;-\x07\x1b[2;3H");
     let (left, right, bottom) = (stage.cells.width, 3 * stage.cells.width - 1, 2 * stage.cells.height - 1);
@@ -392,6 +467,9 @@ fn cursor_marks_and_lines_take_all_of_a_block() {
 
 #[test]
 fn text_of_other_sizes_looks_the_same_without_a_gpu() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(5, 14, TextOptions { antialias: Antialias::Grey, ..Default::default() });
     s.terminal.advance("\x1b[4:3;9;31m\x1b]66;s=3;Ag\x07\x1b[m\x1b]66;s=2:n=1:d=3:v=2:h=2:w=2;half\x07\x1b]66;s=2;🦀\x07".as_bytes());
     let on_gpu = s.shoot(Some(CursorLook::Hollow), &[]);
@@ -404,6 +482,9 @@ fn text_of_other_sizes_looks_the_same_without_a_gpu() {
 
 #[test]
 fn pieces_of_a_line_join_without_gaps() {
+    if alone::is_missing() {
+        return;
+    }
     for size in [14.0, 17.3, 21.0] {
         let mut stage = Stage::new(3, 30, TextOptions::default());
         stage.cells = stage.text.cells(size, 1.0);
@@ -424,6 +505,9 @@ fn pieces_of_a_line_join_without_gaps() {
 
 #[test]
 fn alignment_puts_smaller_text_at_each_side() {
+    if alone::is_missing() {
+        return;
+    }
     let mut stage = Stage::new(2, 12, TextOptions::default());
     let block = |v: u8, h: u8| format!("\x1b]66;s=2:n=1:d=2:w=1:v={v}:h={h};█\x07");
     stage.terminal.advance((block(0, 0) + &block(1, 1) + &block(0, 1) + &block(1, 0) + &block(2, 2)).as_bytes());
@@ -435,6 +519,9 @@ fn alignment_puts_smaller_text_at_each_side() {
 
 #[test]
 fn the_reversed_screen_swaps_all_but_what_is_reversed_itself() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(1, 3, TextOptions::default());
     s.terminal.advance("█\x1b[7m█\x1b[0m".as_bytes());
     for (mode, there, reversed, empty) in [("", TEXT, GROUND, GROUND), ("\x1b[?5h", GROUND, TEXT, TEXT), ("\x1b[?5l", TEXT, GROUND, GROUND)] {
@@ -589,6 +676,9 @@ enum Under {
 
 #[test]
 fn a_window_looks_as_if_every_layer_were_painted_whole() {
+    if alone::is_missing() {
+        return;
+    }
     const BASE: [u8; 4] = [90, 90, 30, 255];
     const LINE: [u8; 4] = [0, 220, 220, 255];
     for scale in SCALES {
@@ -677,6 +767,9 @@ fn a_window_looks_as_if_every_layer_were_painted_whole() {
 
 #[test]
 fn nothing_shows_through_between_letters_and_folds() {
+    if alone::is_missing() {
+        return;
+    }
     for scale in SCALES {
         let mut s = Stage::new(9, 21, TextOptions::default());
         s.cells = s.text.cells(16.0 * scale, 1.0);

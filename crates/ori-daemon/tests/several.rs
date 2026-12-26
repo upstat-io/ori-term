@@ -1,6 +1,8 @@
 //! One shell in several windows, with the daemon as a real process.
 #![cfg(unix)]
 
+mod ends;
+
 use ori_daemon::{Counts, Daemon};
 use ori_pty::{Host, Sink, Size, Source, Spec, State, Writer};
 use std::path::{Path, PathBuf};
@@ -20,6 +22,8 @@ const TURNS: usize = 25;
 #[test]
 fn another_process() {
     if let Some(socket) = std::env::var_os(SOCKET) {
+        // What runs one test at a time has begun a line with its name, and the word needs its own.
+        println!();
         ori_daemon::run(Path::new(&socket)).unwrap();
     }
 }
@@ -29,9 +33,11 @@ struct Place(PathBuf);
 
 impl Place {
     fn new(name: &str) -> Self {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../.local/test/s{}-{name}", std::process::id()));
-        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
-        Self(folder.parent().unwrap().canonicalize().unwrap().join(folder.file_name().unwrap()))
+        // Not by its real path, which can be longer, and that of a socket has to be short.
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+        let all = checkout.join(".local/test");
+        std::fs::create_dir_all(&all).unwrap();
+        Self(all.join(format!("s{}-{name}", std::process::id())))
     }
 
     fn connect(&self) -> Daemon {
@@ -47,9 +53,14 @@ impl Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        // Its socket is the last thing that the daemon takes away.
-        while !std::thread::panicking() && Daemon::socket(&self.0).exists() {
-            std::thread::yield_now();
+        let socket = Daemon::socket(&self.0);
+        if std::thread::panicking() {
+            ends::end_all(socket);
+        } else {
+            // Its socket is the last thing that the daemon takes away.
+            while socket.exists() {
+                std::thread::yield_now();
+            }
         }
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -63,10 +74,13 @@ struct Seen {
     bytes: Vec<u8>,
     sizes: Vec<Size>,
     answers: Option<bool>,
+    /// Its state went to others, and nobody has said since that they are gone.
+    beside: bool,
     /// How often it was given the state instead of what was printed.
     again: usize,
     exited: Option<u32>,
     lost: bool,
+    stands: bool,
 }
 
 #[derive(Default)]
@@ -75,8 +89,17 @@ struct Pane {
     news: Condvar,
     /// It takes nothing more from the first that it hears.
     hangs: bool,
+    /// Where it stands still until it is woken.
+    stops: Option<At>,
     go: Mutex<bool>,
     goes: Condvar,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    /// Its state is taken already, and with nobody yet.
+    Given,
+    Resized,
 }
 
 impl Pane {
@@ -97,6 +120,13 @@ impl Pane {
 
     fn until_text(&self, wanted: &str) {
         self.until(wanted, |s| text(s).contains(wanted).then_some(()));
+    }
+
+    fn stop(&self, at: At) {
+        if self.stops == Some(at) {
+            self.change(|s| s.stands = true);
+            drop(self.goes.wait_while(self.go.lock().unwrap(), |go| !*go).unwrap());
+        }
     }
 
     fn wake(&self) {
@@ -148,16 +178,23 @@ impl Sink for Hears {
         self.0.change(|s| s.lost = true);
     }
     fn state(&mut self) -> Option<Vec<u8>> {
-        Some(self.0.seen.lock().unwrap().screen.as_mut().unwrap().again(10_000))
+        let state = state(&self.0);
+        self.0.change(|s| s.beside = true);
+        self.0.stop(At::Given);
+        Some(state)
     }
     fn again(&mut self, state: State) {
         self.0.change(|s| (s.screen, s.again) = (Some(screen(&state)), s.again + 1));
+    }
+    fn alone(&mut self) {
+        self.0.change(|s| s.beside = false);
     }
     fn resized(&mut self, size: Size) {
         self.0.change(|s| {
             s.screen.as_mut().unwrap().resize(cells(size), cell(size));
             s.sizes.push(size);
         });
+        self.0.stop(At::Resized);
     }
     fn answers(&mut self, on: bool) {
         self.0.change(|s| s.answers = Some(on));
@@ -166,8 +203,16 @@ impl Sink for Hears {
 
 type Shell = (Box<dyn Source>, Arc<Pane>);
 
+fn state(pane: &Pane) -> Vec<u8> {
+    pane.seen.lock().unwrap().screen.as_mut().unwrap().again(10_000)
+}
+
 fn start(daemon: &Daemon, script: &str) -> Shell {
-    let pane = Arc::new(Pane::default());
+    start_as(daemon, script, Pane::default())
+}
+
+fn start_as(daemon: &Daemon, script: &str, pane: Pane) -> Shell {
+    let pane = Arc::new(pane);
     pane.change(|s| s.screen = Some(ori_vt::Terminal::new(cells(SIZE), 10_000)));
     let spec = Spec { command: ["/bin/sh", "-c", script].map(String::from).into(), ..Spec::default() };
     let hears = Hears(pane.clone());
@@ -191,6 +236,32 @@ fn join(daemon: &Daemon, shell: &dyn Source) -> Shell {
     join_as(daemon, shell, SIZE, false, Pane::default())
 }
 
+#[test]
+fn a_test_that_fails_leaves_nothing_running() {
+    let mut pids = Vec::new();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let place = Place::new("fails");
+        let (one, two) = (place.connect(), place.connect());
+        // One whose window has died, and one that a window still has.
+        for daemon in [&one, &two] {
+            let (shell, pane) = start(daemon, "echo here; exec cat");
+            pane.until_text("here");
+            pids.push(shell.pid().unwrap().to_string());
+            std::mem::forget(shell);
+        }
+        one.cut();
+        panic!("this one fails on purpose");
+    }));
+    assert_eq!(failed.unwrap_err().downcast_ref(), Some(&"this one fails on purpose"));
+    let begun = std::time::Instant::now();
+    for pid in pids {
+        while Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().unwrap().success() {
+            assert!(begun.elapsed() < LIMIT, "{pid} still runs");
+            std::thread::yield_now();
+        }
+    }
+}
+
 /// No more is on its way than a window may be behind, so that the first gets all of it as it was
 /// printed, not the state in its place.
 const BLOCK: u32 = 20_000;
@@ -199,10 +270,12 @@ const BLOCK: u32 = 20_000;
 fn a_flood_loses_no_byte_and_doubles_none_while_windows_come_and_go() {
     let place = Place::new("flood");
     let (one, two) = (place.connect(), place.connect());
-    let (shell, pane) = start(&one, &format!("stty -echo; echo go; while read x && [ $x = on ]; do seq 1 {BLOCK}; done"));
+    // With ends of lines as they are printed: a Mac that puts in the other letter puts in some twice
+    // when much is printed.
+    let (shell, pane) = start(&one, &format!("stty -echo -onlcr; echo go; while read x && [ $x = on ]; do seq 1 {BLOCK}; done"));
     pane.until_text("go");
     pane.change(|s| s.bytes.clear());
-    let block = (1..=BLOCK).map(|n| format!("{n}\r\n")).collect::<String>().into_bytes();
+    let block = (1..=BLOCK).map(|n| format!("{n}\n")).collect::<String>().into_bytes();
     let done = Arc::new(Mutex::new(false));
     let (input, sees, stops, length) = (shell.writer(), pane.clone(), done.clone(), block.len());
     let asks = std::thread::spawn(move || {
@@ -298,7 +371,6 @@ fn both_hold_the_same_after_a_flood_that_the_second_met_within_a_letter() {
     for p in [&pane, &other] {
         p.until("the end", |s| text(s).ends_with("n90000 €\nred\n").then_some(()));
     }
-    let state = |p: &Pane| p.seen.lock().unwrap().screen.as_mut().unwrap().again(10_000);
     assert_eq!(state(&pane), state(&other));
     drop((shell, beside, one, two));
 }
@@ -343,26 +415,122 @@ fn what_is_typed_in_a_window_that_only_watches_does_not_arrive() {
         assert!(!text(&p.seen.lock().unwrap()).contains("not this"));
         assert_eq!(p.seen.lock().unwrap().sizes, []);
     }
-    // One that watches ends nothing, and is not left with the terminal.
     beside.watch(true);
     beside.writer().write("nor this\n");
+    beside.watch(false);
+    beside.writer().write("and this\n");
+    for p in [&pane, &other] {
+        p.until_text("and this\nand this");
+        assert!(!text(&p.seen.lock().unwrap()).contains("nor this"));
+    }
+    // One that watches ends nothing for others, and is not left with the terminal.
+    beside.watch(true);
     // The other window speaks on another line, and may be heard first.
     other.until("that it only watches", |s| s.answers.filter(|a| !a));
     drop(shell);
     // It does what else nobody would once it is the only one.
     other.until("that it is alone", |s| s.answers.filter(|a| *a));
     assert_eq!(two.list().unwrap().0.len(), 1);
-    drop(beside);
-    let left = loop {
-        if let Some(left) = two.left().first() {
-            break *left;
-        }
+    drop((beside, one, two));
+}
+
+/// Waits until the daemon says that of its shells.
+fn until_shells(daemon: &Daemon, what: &str, is: impl Fn(&[u64], usize) -> bool) {
+    let begun = std::time::Instant::now();
+    while !is(&daemon.left(), daemon.list().unwrap().0.len()) {
+        assert!(begun.elapsed() < LIMIT, "{what}");
         std::thread::yield_now();
-    };
+    }
+}
+
+/// A shell in two windows, the second of which was closed and is only kept for a while.
+fn with_one_set_aside(one: &Daemon, two: &Daemon) -> [Shell; 2] {
+    let first = start(one, "exec cat");
+    let second = join(two, &*first.0);
+    second.0.writer().write("shown\n");
+    // The first hears it from the daemon, and so has a line to it that can be cut.
+    [&first, &second].iter().for_each(|(_, pane)| pane.until_text("shown\nshown"));
+    second.0.watch(true);
+    // Whatever it hears of that later comes from what the first does.
+    second.1.until("that it only watches", |s| s.answers.filter(|a| !a));
+    [first, second]
+}
+
+#[test]
+fn a_shell_ends_once_each_window_has_closed_it_whether_it_was_set_aside_or_not() {
+    let place = Place::new("both-end");
+    let (one, two) = (place.connect(), place.connect());
+    for first_too in [false, true] {
+        for turned in [false, true] {
+            let mut windows = with_one_set_aside(&one, &two);
+            windows[0].0.watch(first_too);
+            if turned {
+                windows.reverse();
+            }
+            drop(windows);
+            until_shells(&one, "a shell that every window closed runs on", |_, all| all == 0);
+        }
+    }
+    drop((one, two));
+}
+
+#[test]
+fn a_shell_goes_on_if_the_window_typed_in_left_it_and_one_that_was_set_aside_is_closed() {
+    let place = Place::new("one-leaves");
+    let (one, two) = (place.connect(), place.connect());
+    for turned in [false, true] {
+        let [(shell, pane), (aside, _)] = with_one_set_aside(&one, &two);
+        let number = shell.number().unwrap();
+        if turned {
+            drop(aside);
+            assert!(shell.leave(&mut || state(&pane)));
+        } else {
+            assert!(shell.leave(&mut || state(&pane)));
+            drop(aside);
+        }
+        until_shells(&one, "a shell that was left has ended", |left, _| left == [number]);
+        let last = Arc::new(Pane::default());
+        let taken = one.take(number, hear(&last)).unwrap();
+        assert!(text(&last.seen.lock().unwrap()).contains("shown\nshown"));
+        drop(taken);
+        until_shells(&one, "a shell that was taken up and closed runs on", |_, all| all == 0);
+    }
+    drop((one, two));
+}
+
+#[test]
+fn a_shell_goes_on_if_the_window_typed_in_dies_and_one_that_was_set_aside_is_closed() {
+    let place = Place::new("one-dies");
+    let (one, two) = (place.connect(), place.connect());
+    let [(shell, _), (aside, other)] = with_one_set_aside(&one, &two);
+    let number = shell.number().unwrap();
+    one.cut();
+    other.until("that it is alone", |s| s.answers.filter(|a| *a));
+    drop(aside);
+    until_shells(&two, "a shell whose window died has ended", |left, _| left == [number]);
     let last = Arc::new(Pane::default());
-    let taken = two.take(left, hear(&last)).unwrap();
-    assert!(!text(&last.seen.lock().unwrap()).contains("nor this"));
+    let taken = two.take(number, hear(&last)).unwrap();
+    assert!(text(&last.seen.lock().unwrap()).contains("shown\nshown"));
+    std::mem::forget(shell);
     drop((taken, one, two));
+}
+
+#[test]
+fn a_window_that_was_set_aside_and_is_back_ends_its_shell_like_any_other() {
+    let place = Place::new("is-back");
+    let (one, two) = (place.connect(), place.connect());
+    for closed_again in [false, true] {
+        let [(shell, pane), (aside, other)] = with_one_set_aside(&one, &two);
+        assert!(shell.leave(&mut || state(&pane)));
+        other.until("that it is alone", |s| s.answers.filter(|a| *a));
+        aside.watch(false);
+        if closed_again {
+            aside.watch(true);
+        }
+        drop(aside);
+        until_shells(&one, "a shell that was closed at last runs on", |_, all| all == 0);
+    }
+    drop((one, two));
 }
 
 #[test]
@@ -460,7 +628,6 @@ fn one_that_nobody_has_is_shown_by_two_and_goes_on_when_both_leave_it() {
     let (shell, pane) = start(&one, "echo first; exec cat");
     pane.until_text("first");
     let number = shell.number().unwrap();
-    let state = |p: &Arc<Pane>| p.seen.lock().unwrap().screen.as_mut().unwrap().again(10_000);
     assert!(shell.leave(&mut || state(&pane)));
     let panes = [Arc::new(Pane::default()), Arc::new(Pane::default())];
     let [a, b] = [0, 1].map(|n| [&one, &two][n].join(number, SIZE, false, hear(&panes[n])).unwrap());
@@ -534,4 +701,170 @@ fn one_window_reads_on_without_the_daemon_and_the_others_hear_that_it_is_lost() 
     assert_eq!((beside.number(), shell.number()), (None, None));
     std::fs::remove_file(Daemon::socket(&place.0)).unwrap();
     drop((shell, beside, one, two));
+}
+
+/// As the person clears a pane.
+fn clear((shell, pane): &Shell) {
+    pane.change(|s| s.screen.as_mut().unwrap().clear(true));
+    assert!(shell.clear(true));
+}
+
+const OLD: &str = "echo old; exec cat";
+
+/// What is there for the next once every window is gone.
+fn found(place: &Place) -> String {
+    let daemon = place.connect();
+    let left = loop {
+        if let Some(left) = daemon.left().first() {
+            break *left;
+        }
+        std::thread::yield_now();
+    };
+    let pane = Arc::new(Pane::default());
+    let _taken = daemon.take(left, hear(&pane)).unwrap();
+    let seen = pane.seen.lock().unwrap();
+    text(&seen)
+}
+
+#[test]
+fn what_the_only_window_cleared_is_gone_however_it_goes() {
+    for dies in [false, true] {
+        let place = Place::new(if dies { "onedies" } else { "oneleaves" });
+        let one = place.connect();
+        let of = start(&one, OLD);
+        of.1.until_text("old");
+        clear(&of);
+        of.0.writer().write("new\n");
+        of.1.until_text("new\nnew");
+        if dies {
+            one.cut();
+            std::mem::forget(of);
+        } else {
+            assert!(of.0.leave(&mut || state(&of.1)));
+        }
+        let found = found(&place);
+        assert!(!found.contains("old") && found.contains("new\nnew") != dies, "{found:?}");
+    }
+}
+
+#[test]
+fn what_one_of_several_cleared_is_gone_once_all_have_died() {
+    let place = Place::new("cleared");
+    let (one, two) = (place.connect(), place.connect());
+    let of = start(&one, OLD);
+    of.1.until_text("old");
+    let (beside, other) = join_as(&two, &*of.0, SIZE, true, Pane::default());
+    assert!(!beside.clear(true), "one that only watches clears nothing for others");
+    clear(&of);
+    of.0.writer().write("new\n");
+    of.1.until_text("new\nnew");
+    other.until_text("new\nnew");
+    assert!(!text(&other.seen.lock().unwrap()).contains("old"));
+    one.cut();
+    other.until("that it is alone", |s| s.answers.filter(|a| *a));
+    two.cut();
+    std::mem::forget((of, beside));
+    let found = found(&place);
+    assert!(!found.contains("old") && found.contains("new\nnew"), "{found:?}");
+}
+
+#[test]
+fn what_one_of_several_cleared_does_not_come_back_from_the_other() {
+    let place = Place::new("other");
+    let (one, two) = (place.connect(), place.connect());
+    let of = start(&one, OLD);
+    of.1.until_text("old");
+    let (beside, other) = join(&two, &*of.0);
+    clear(&of);
+    of.0.writer().write("new\n");
+    other.until_text("new\nnew");
+    assert!(of.0.leave(&mut Vec::new));
+    assert!(beside.leave(&mut || state(&other)));
+    let found = found(&place);
+    assert!(!found.contains("old") && found.contains("new\nnew"), "{found:?}");
+}
+
+#[test]
+fn what_is_cleared_while_it_comes_to_be_shared_is_gone_as_well() {
+    let place = Place::new("giving");
+    let (one, two) = (place.connect(), place.connect());
+    let of = start_as(&one, OLD, Pane { stops: Some(At::Given), ..Pane::default() });
+    of.1.until_text("old");
+    let number = of.0.number().unwrap();
+    std::thread::scope(|scope| {
+        let joins = scope.spawn(|| {
+            let pane = Arc::new(Pane::default());
+            (two.join(number, SIZE, false, hear(&pane)).unwrap(), pane)
+        });
+        of.1.until("that its state was taken", |s| s.stands.then_some(()));
+        clear(&of);
+        of.1.wake();
+        let (beside, other) = joins.join().unwrap();
+        // The other may be there before the daemon hears of it, and what it prints until then goes too.
+        other.until("that it was cleared", |s| (!text(s).contains("old")).then_some(()));
+        beside.writer().write("new\n");
+        other.until_text("new\nnew");
+        assert!(beside.leave(&mut Vec::new));
+    });
+    one.cut();
+    std::mem::forget(of);
+    let found = found(&place);
+    assert!(!found.contains("old"), "{found:?}");
+}
+
+#[test]
+fn what_is_cleared_while_it_goes_back_to_one_is_gone_if_that_one_dies() {
+    let place = Place::new("handing");
+    let (one, two) = (place.connect(), place.connect());
+    let of = start_as(&one, OLD, Pane { stops: Some(At::Resized), ..Pane::default() });
+    of.1.until_text("old");
+    let (beside, other) = join_as(&two, &*of.0, SMALL, false, Pane::default());
+    // The small size is the first that stops it, and then it has the terminal to come.
+    beside.writer().write("new\n");
+    other.until_text("new\nnew");
+    of.1.until("the small size", |s| s.stands.then_some(()));
+    // This waits until the daemon has done it.
+    assert!(beside.leave(&mut Vec::new));
+    clear(&of);
+    one.cut();
+    of.1.wake();
+    std::mem::forget(of);
+    let found = found(&place);
+    assert!(!found.contains("old"), "{found:?}");
+}
+
+#[test]
+fn one_window_shows_the_same_shell_twice() {
+    let place = Place::new("twice");
+    let one = place.connect();
+    let (first, pane) = start(&one, "echo old; exec cat");
+    pane.until_text("old");
+    for turn in 0..3 {
+        let (second, other) = join(&one, &*first);
+        other.until_text("old");
+        second.writer().write(format!("b{turn}\n"));
+        first.writer().write(format!("a{turn}\n"));
+        for p in [&pane, &other] {
+            p.until("both, once each", |s| [format!("a{turn}"), format!("b{turn}")].iter().all(|w| text(s).matches(w.as_str()).count() == 2).then_some(()));
+        }
+        // Exactly one answers.
+        let answers = [&pane, &other].map(|p| p.seen.lock().unwrap().answers);
+        assert_eq!(answers.iter().filter(|a| **a != Some(false)).count(), 1, "{answers:?}");
+        drop(second);
+        pane.until("that it answers again and is alone", |s| (s.answers != Some(false) && !s.beside).then_some(()));
+        first.writer().write(format!("c{turn}\n"));
+        pane.until("the last", |s| (text(s).matches(&format!("c{turn}")).count() == 2).then_some(()));
+    }
+    // The first goes, and the second has it alone.
+    let (second, other) = join(&one, &*first);
+    drop(first);
+    second.writer().write("alone\n");
+    other.until_text("alone\nalone");
+    // The app dies with both open.
+    let (third, last) = join(&one, &*second);
+    last.until_text("alone\nalone");
+    one.cut();
+    std::mem::forget((second, third));
+    let found = found(&place);
+    assert!(found.contains("alone\nalone"), "{found:?}");
 }

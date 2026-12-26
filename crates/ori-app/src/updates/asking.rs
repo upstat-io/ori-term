@@ -1,6 +1,6 @@
 //! What the person sees and does of the updates.
 
-use super::{keys, Came, HEARD, OWN, Own, SETTING, Told, Updates, Wish, heard, lines, state};
+use super::{keys, Came, OWN, Own, SEEN, SETTING, Told, Updates, Wish, folder, heard, lines};
 use crate::app::{App, Signal};
 use crate::chrome::Sign;
 use crate::commands::{act, Declared, Outcome};
@@ -35,7 +35,7 @@ fn item(title: impl Into<String>, choice: Choice) -> Item {
 impl App {
     /// Once the first picture is there.
     pub fn begin_updates(&mut self) {
-        let Some(own) = std::env::current_exe().ok().and_then(|app| Own::of(&app, &state(), keys::CAN)) else { return };
+        let Some(own) = std::env::current_exe().ok().and_then(|app| Own::of(&app, folder::on_a_mac(), keys::CAN)) else { return };
         if let Some(wish) = self.updates.begin(own, self.settings.now.updates, SystemTime::now()) {
             self.wish_updates(wish);
         }
@@ -109,7 +109,7 @@ impl App {
         let offer = self.updates.told.take_if(|t| *t != Told::Offer).or_else(|| self.updates.told.clone());
         let Some(news) = offer else {
             let mut check = item("Check for and install updates", Choice::Command("app.update".into(), Values::new()));
-            check.detail = heard(own.time(HEARD), SystemTime::now());
+            check.detail = heard(own.time(SEEN), SystemTime::now());
             let back = item("Restore previous version", Choice::Command("app.go_back".into(), Values::new()));
             self.open_overlay(at, Open::list(Picker::question(format!("Version {OWN}"), vec![check, back])), None);
             return Ok(());

@@ -8,8 +8,8 @@ use crate::graphics::Which;
 use crate::grid::Point;
 use crate::loaded::{BLOCK, Loaded, SoftSet};
 use crate::mode::{Mode, Modes};
-use crate::parser::{Handler, ascii_len, first_character, is_c1};
-use crate::width::{alone, columns, columns_as, is_ambiguous};
+use crate::parser::{Handler, ascii_len, first_character, is_c1, letters_len};
+use crate::width::{alone, columns, columns_as, is_ambiguous, is_joined_picture, is_no_character};
 use std::ops::Range;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
@@ -19,6 +19,12 @@ impl Terminal {
     /// Clears the scrollback, and with `screen_too` all that stands above the prompt as well.
     pub fn clear(&mut self, screen_too: bool) {
         self.state.clear(screen_too);
+    }
+
+    /// The same as with `screen_too`, but of the prompt only the row with the cursor stays, and
+    /// nothing below it. For where somebody else has a copy of the screen that can keep no more.
+    pub fn clear_to_row(&mut self) {
+        self.state.clear_to_row();
     }
 }
 
@@ -329,7 +335,7 @@ impl Machine {
             if c >= *BLOCK.start() && self.loaded.is_some() {
                 return self.put_far(c);
             }
-            if self.join(c, width) {
+            if is_no_character(c) || self.join(c, width) {
                 return;
             }
         }
@@ -407,12 +413,18 @@ impl Machine {
         let text = line.cluster_with(target, c);
         let emoji = text[..text.len() - c.len_utf8()].ends_with('\u{200d}') && !c.is_alphabetic();
         // A cell pair holds no more than two columns, however Unicode joins them.
-        if width > 0 && (text.graphemes(true).count() != 1 || !emoji && text.width() > 2) {
+        if width > 0 && !(emoji && is_joined_picture(&text)) && (text.graphemes(true).count() != 1 || !emoji && text.width() > 2) {
             return false;
         }
-        // Presentation selectors and joined emoji can change a cell's width.
+        // Presentation selectors and joined emoji can change a cell's width. No other sign
+        // without columns does. The table for whole texts counts a few signs otherwise than
+        // `columns`, so a selector has to make a difference in that table.
         let wide = cell.flags.has(Flags::WIDE);
-        let becomes = if clusters && !keeps_width && (!wide || c == '\u{fe0e}') { text.width() } else { 0 };
+        let changes = match c {
+            '\u{fe0e}' | '\u{fe0f}' => wide == (c == '\u{fe0e}') && text[..text.len() - c.len_utf8()].width() != text.width(),
+            _ => width > 0 && !wide,
+        };
+        let becomes = if clusters && !keeps_width && changes { text.width() } else { 0 };
         let line = screen.grid.row_mut(row);
         line.set_cluster(target, text);
         if !wide && becomes >= 2 {
@@ -568,6 +580,64 @@ impl Machine {
             return self.line_feed_with_care();
         }
         self.step_down(false);
+    }
+
+    /// Where a flood of plain lines comes, nearly all of them have left the region that scrolls
+    /// before anybody can look. Those go to the scrollback at once, or nowhere if it takes none
+    /// from there, and what is left is one region of lines, for which the cursor waits at the top. Returns how many bytes that were, or none if it is not
+    /// so: then nothing has changed. All is as if each had been printed.
+    // Apart, as it is seldom called from where every byte passes.
+    #[inline(never)]
+    pub(super) fn pass_lines(&mut self, text: &[u8]) -> usize {
+        const RARE: Modes = Modes::of(&[Mode::LineFeedNewLine, Mode::PlainErase]).and(CAREFUL).and(Modes::TURNED).and(Modes::LARGE);
+        let columns = self.size().columns;
+        let rows = self.rows.clone();
+        // A guess by the first line, so that no time is lost on what is too little.
+        let first = letters_len(text);
+        let stay = rows.len() - 1;
+        if stay == 0 || first > columns || (first + 2) * stay >= text.len() {
+            return 0;
+        }
+        let screen = self.screen();
+        let Cursor { point, sent, pen, pending_wrap, letters } = &screen.cursor;
+        let at_end = *point == Point { row: rows.end - 1, column: 0 } && !pending_wrap && sent.is_none();
+        let usual = !self.modes.any(RARE) && self.columns == (0..columns) && !letters.special() && pen.is_plain();
+        if !(at_end && usual && screen.is_bare() && screen.grid.is_ready_for_lines(rows.end - 1)) {
+            return 0;
+        }
+        let keeps = rows.start == 0 && screen.grid.keeps();
+        // The last lines found, in turn. Which of them stay is only known at the end.
+        let mut last = vec![(0, 0); stay];
+        let (mut at, mut found, mut printed) = (0, 0, None);
+        loop {
+            let length = letters_len(&text[at..]);
+            if length > columns || text.get(at + length..at + length + 2) != Some(b"\r\n") {
+                break;
+            }
+            let place = &mut last[found % stay];
+            if found >= stay {
+                if found == stay {
+                    self.scroll_rows_up(stay, false);
+                }
+                let line = &text[place.0..place.0 + place.1];
+                if keeps {
+                    self.screen_mut().grid.keep_line(line);
+                }
+                printed = line.last().copied().or(printed);
+            }
+            *place = (at, length);
+            found += 1;
+            at += length + 2;
+        }
+        if found <= stay {
+            return 0;
+        }
+        self.cursor().point.row = rows.start;
+        if let Some(letter) = printed {
+            self.last_printed = Some(letter as char);
+            self.repeatable = self.last_printed;
+        }
+        last[found % stay].0
     }
 
     #[cold]
@@ -1002,19 +1072,41 @@ impl Machine {
             // A prompt whose beginning has left the screen fills all of it.
             let from = if self.is_at_prompt() { (0..=row).rev().find(|&r| grid.row(r).mark == Mark::Prompt).unwrap_or(0) } else { row };
             let first = (0..=from).rev().find(|&r| r == 0 || !grid.row(r - 1).wrapped).unwrap_or(0);
-            if first > 0 {
-                let size = self.size();
-                self.extras.clear();
-                self.plainly(|machine| machine.screen_mut().scroll_up(0..size.rows, 0..size.columns, first));
-                let screen = self.screen_mut();
-                let saved = screen.saved.iter_mut().map(|(cursor, _)| cursor);
-                for cursor in saved.chain([&mut screen.cursor]) {
-                    cursor.point.row = cursor.point.row.saturating_sub(first);
-                    cursor.sent = None;
-                }
-                self.mind_large();
-            }
+            self.lift(first);
         }
+        self.drop_scrollback();
+    }
+
+    pub(super) fn clear_to_row(&mut self) {
+        let row = self.screen.cursor.point.row;
+        // With nothing above it the copy is left as it is.
+        if !self.shows_another() && row > 0 {
+            self.lift(row);
+            let rows = self.size().rows;
+            self.plainly(|machine| machine.erase_rows(1..rows));
+            self.screen_mut().grid.end_line_above(1);
+        }
+        self.drop_scrollback();
+    }
+
+    /// Moves a row to the top, and all below it along with the cursor.
+    fn lift(&mut self, first: usize) {
+        if first == 0 {
+            return;
+        }
+        let size = self.size();
+        self.extras.clear();
+        self.plainly(|machine| machine.screen_mut().scroll_up(0..size.rows, 0..size.columns, first));
+        let screen = self.screen_mut();
+        let saved = screen.saved.iter_mut().map(|(cursor, _)| cursor);
+        for cursor in saved.chain([&mut screen.cursor]) {
+            cursor.point.row = cursor.point.row.saturating_sub(first);
+            cursor.sent = None;
+        }
+        self.mind_large();
+    }
+
+    fn drop_scrollback(&mut self) {
         let screen = self.first_mut();
         screen.grid.clear_scrollback();
         screen.forget_before(screen.grid.numbers().start);
@@ -1181,5 +1273,61 @@ fn may_join(previous: char, c: char) -> bool {
         c if is_flag(c) => is_flag(previous),
         '\u{2000}'..'\u{a000}' | '\u{1f000}'..'\u{1fb00}' | '\u{20000}'..'\u{40000}' => previous == JOINER,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::Size;
+    use unicode_width::UnicodeWidthChar;
+
+    /// How far the cursor goes with a text from the start of a row.
+    fn after(t: &mut Terminal, text: &str) -> usize {
+        t.advance(b"\x1b[2J\x1b[H");
+        t.advance(text.as_bytes());
+        t.cursor().column
+    }
+
+    fn terminal() -> Terminal {
+        Terminal::new(Size { rows: 2, columns: 20 }, 0)
+    }
+
+    #[test]
+    fn a_sign_without_columns_moves_nothing() {
+        let t = &mut terminal();
+        let mut wrong = Vec::new();
+        for c in ('\u{a0}'..=char::MAX).filter(|c| columns(*c) == 0) {
+            if ["a", "\u{4e2d}"].map(|letter| after(t, &format!("{letter}{c}"))) != [1, 2] {
+                wrong.push(c);
+            }
+        }
+        // Those that the table for whole texts counts otherwise, each with signs behind it.
+        for c in ('\u{a0}'..=char::MAX).filter(|c| columns(*c) > 0 && UnicodeWidthChar::width(*c) != Some(columns(*c))) {
+            if ["\u{301}", "\u{fe0e}", "\u{fe0f}"].iter().any(|sign| after(t, &format!("{c}{sign}")) != columns(c)) {
+                wrong.push(c);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:x?}");
+    }
+
+    #[test]
+    fn clusters_keep_their_columns() {
+        let t = &mut terminal();
+        for (text, wide) in [
+            // Flags, a half of one, and three signs.
+            ("\u{1f1eb}\u{1f1f7}", 2), ("\u{1f1eb}", 1), ("\u{1f1eb}\u{1f1f7}\u{1f1eb}", 3),
+            // Selectors widen and narrow, or do nothing.
+            ("\u{2764}\u{fe0f}", 2), ("\u{2764}\u{fe0e}", 1), ("\u{231a}\u{fe0e}", 1), ("\u{231a}\u{fe0f}", 2), ("a\u{fe0f}", 1), ("1\u{fe0f}\u{20e3}", 2), ("\u{6f22}\u{fe00}", 2),
+            // Joined emoji and skin tones.
+            ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2), ("\u{1f44d}\u{1f3fd}", 2), ("\u{1f9d4}\u{1f3ff}\u{200d}\u{2642}\u{fe0f}", 2), ("\u{1f3f4}\u{200d}\u{2620}\u{fe0f}", 2),
+            // Hangul from its parts, whole and with one more.
+            ("\u{1100}\u{1161}", 2), ("\u{1100}\u{1161}\u{11a8}", 2), ("\u{ac00}\u{11a8}", 2), ("\u{1100}", 2),
+            // Conjuncts, vowel signs that the C library counts and others that it does not.
+            ("\u{915}\u{94d}\u{937}", 2), ("\u{915}\u{94d}\u{200d}\u{937}", 2), ("\u{b95}\u{bbe}", 1), ("\u{995}\u{9be}", 1), ("\u{915}\u{93f}", 2), ("\u{915}\u{947}", 1),
+            ("\u{ac00}\u{302e}", 2), ("e\u{301}\u{316}", 1), ("\u{e01}\u{e33}", 2),
+        ] {
+            assert_eq!(after(t, text), wide, "{}", text.escape_unicode());
+        }
     }
 }

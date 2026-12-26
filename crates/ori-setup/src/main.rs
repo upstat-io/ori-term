@@ -6,6 +6,9 @@
 //! Without `--quiet` it asks first: in the terminal on Linux, in a window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+// Each of the two that share it reads what the other writes.
+#[allow(dead_code)]
+mod folder;
 mod keys;
 #[cfg(target_os = "linux")]
 mod linux;

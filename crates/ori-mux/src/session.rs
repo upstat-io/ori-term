@@ -12,6 +12,7 @@ use crate::saved::Invalid;
 use crate::tree::{Axis, ContentId, MAX_DEPTH, MAX_PANES, Node, Pane, PaneId, Side, SplitId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Never given to another in the same session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,6 +57,8 @@ pub struct Tab {
     pub(crate) zoomed: bool,
     /// What it is called, whatever its programs say.
     pub(crate) name: Option<Name>,
+    /// The colour that the person gave it, in their words.
+    pub(crate) color: Option<String>,
     /// The cells of each pane, if somebody else lays them out.
     pub(crate) sizes: Option<Sizes>,
     /// What tabs were called that were joined to it, by their panes, and then also what it
@@ -71,13 +74,22 @@ pub struct Window {
     pub(crate) recent: Vec<TabId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Session {
     /// The last used first.
     pub(crate) windows: Vec<Window>,
     /// Ids of every kind count up from here, so none is ever used again.
     last_id: u64,
+    state: u64,
 }
+
+impl PartialEq for Session {
+    fn eq(&self, other: &Self) -> bool {
+        self.last_id == other.last_id && self.windows == other.windows
+    }
+}
+
+impl Eq for Session {}
 
 /// What can be taken out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -399,6 +411,12 @@ impl Tab {
         self.names.iter().find(|(p, _)| *p == self.focused()).map_or(self.name.as_ref(), |(_, name)| name.as_ref())
     }
 
+    /// What it was coloured by the person, as they said it. It is of the whole tab: one that is
+    /// joined to another leaves its own behind.
+    pub fn color(&self) -> Option<&str> {
+        self.color.as_deref()
+    }
+
     /// Has each part keep its name when another tab is joined to it. One without a name
     /// belongs to this one from then on, as a new pane does.
     fn join_names(&mut self, part: &Self) {
@@ -420,7 +438,7 @@ impl Tab {
     /// A part of it as a tab of its own, with the name that it came with.
     fn parted(&self, id: TabId, root: Node, recent: Vec<PaneId>) -> Self {
         let names = self.names.iter().filter(|(p, _)| root.has_pane(*p)).cloned().collect();
-        let mut part = Self { id, root, floats: Vec::new(), recent, zoomed: false, name: None, names, sizes: None };
+        let mut part = Self { id, root, floats: Vec::new(), recent, zoomed: false, name: None, color: None, names, sizes: None };
         part.settle();
         part
     }
@@ -472,6 +490,19 @@ struct Found {
 }
 
 impl Session {
+    /// The number of what is in it now. Two sessions with the same number hold the same,
+    /// so whoever keeps it sees at once that nothing has changed.
+    pub fn state(&self) -> u64 {
+        self.state
+    }
+
+    /// Whatever changes a session comes by here. All sessions share one count, as two copies
+    /// of one that go different ways must not meet at the same number.
+    fn changes(&mut self) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        self.state = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+    }
+
     /// The last used first.
     pub fn windows(&self) -> &[Window] {
         &self.windows
@@ -547,6 +578,7 @@ impl Session {
 
     pub(crate) fn holding(&mut self, part: Part) -> Option<&mut Tab> {
         let found = self.find(part)?;
+        self.changes();
         Some(&mut self.windows[found.window].tabs[found.tab])
     }
 
@@ -559,9 +591,20 @@ impl Session {
     pub fn open(&mut self, content: ContentId, place: Place) -> Result<(PaneId, Change), Refusal> {
         let mut next = self.clone();
         let pane = Pane { id: PaneId(next.fresh_id()), content };
-        let tab = Tab { id: TabId(next.fresh_id()), root: Node::Pane(pane), floats: Vec::new(), recent: vec![pane.id], zoomed: false, name: None, names: Vec::new(), sizes: None };
+        let tab = Tab { id: TabId(next.fresh_id()), root: Node::Pane(pane), floats: Vec::new(), recent: vec![pane.id], zoomed: false, name: None, color: None, names: Vec::new(), sizes: None };
         next.put(tab, place)?;
         Ok((pane.id, self.commit(next)?))
+    }
+
+    /// Lets a pane show something else in its place.
+    pub fn renew(&mut self, id: PaneId, content: ContentId) -> Result<(), Refusal> {
+        let tab = self.holding(Part::Pane(id)).ok_or(Refusal::NoSuchPart)?;
+        tab.trees_mut().for_each(|tree| tree.panes_mut(&mut |pane| {
+            if pane.id == id {
+                pane.content = content;
+            }
+        }));
+        Ok(())
     }
 
     /// Takes a part out and puts it somewhere else. Focus follows it.
@@ -716,6 +759,7 @@ impl Session {
     }
 
     fn floating(&mut self, id: FloatId) -> Result<&mut Tab, Refusal> {
+        self.changes();
         self.windows.iter_mut().flat_map(|w| &mut w.tabs).find(|t| t.floats.iter().any(|f| f.id == id)).ok_or(Refusal::NoSuchPart)
     }
 
@@ -723,6 +767,12 @@ impl Session {
     /// several that were joined it is the one whose name shows.
     pub fn name_tab(&mut self, id: TabId, name: Option<String>) -> Result<(), Refusal> {
         self.call_tab(id, name.map(Name::Given))
+    }
+
+    /// Gives a tab a colour of the person's, or with none, takes it away.
+    pub fn color_tab(&mut self, id: TabId, color: Option<String>) -> Result<(), Refusal> {
+        self.holding(Part::Tab(id)).ok_or(Refusal::NoSuchPart)?.color = color;
+        Ok(())
     }
 
     /// Gives a tab a name that a program found, or takes that away. One that the person gave
@@ -756,6 +806,7 @@ impl Session {
             return Err(Refusal::TooMany);
         }
         let change = Change::between(self, &next);
+        next.changes();
         *self = next;
         Ok(change)
     }
@@ -882,6 +933,7 @@ impl Session {
 
     pub fn focus_window(&mut self, id: WindowId) -> Result<(), Refusal> {
         self.window(id).ok_or(Refusal::NoSuchPart)?;
+        self.changes();
         to_front(&mut self.windows, |w| w.id == id);
         Ok(())
     }
@@ -988,6 +1040,20 @@ mod tests {
             assert_eq!(tab.current().map(|p| p.id), Some(tab.focused()));
         }
         assert_eq!((session.content(PaneId(0)), session.showing(ContentId(0))), (None, None));
+    }
+
+    #[test]
+    fn a_pane_that_shows_something_else_stays_where_it_is() {
+        let before = session();
+        for (pane, spot) in before.panes() {
+            let mut session = before.clone();
+            session.renew(pane.id, ContentId(200)).unwrap();
+            assert_eq!(session.showing(ContentId(200)), Some((Pane { content: ContentId(200), ..pane }, spot)));
+            assert_eq!((session.showing(pane.content), session.focused()), (None, before.focused()));
+            session.renew(pane.id, pane.content).unwrap();
+            assert!(session.same_arrangement(&before) && session.panes().eq(before.panes()), "nothing else was to change");
+        }
+        assert_eq!(session().renew(PaneId(0), ContentId(200)), Err(Refusal::NoSuchPart));
     }
 
     #[test]

@@ -20,6 +20,10 @@ pub const LANGUAGE: u32 = 1;
 /// second.
 pub const CREDIT: usize = 256 << 10;
 
+/// The same of the state of one that is taken up. More of it than of what is printed, as all of
+/// it is waited for: at a tenth of a second there and back this lets 20 MB through each second.
+pub const AHEAD: usize = 2 << 20;
+
 /// The longest that is sent in one piece, so that a flood lets others in between.
 pub const PIECE: usize = 16 << 10;
 
@@ -38,6 +42,9 @@ pub enum Order {
         /// It can read a folder whose name is no text. Those of before end the line at one.
         #[serde(default)]
         any_folder: bool,
+        /// It knows [`News::More`].
+        #[serde(default)]
+        parts: bool,
     },
     Start {
         #[serde(with = "abroad")]
@@ -47,6 +54,12 @@ pub enum Order {
     /// Takes up one that nobody has, by the number that it has there.
     Take { number: u64 },
     Resize { size: Size },
+    /// The person cleared what is shown, and the copy there is to be as that. Only to a side that
+    /// said in its greeting that it knows this.
+    Clear { screen_too: bool },
+    /// How many lines above the screen the copy there is to hold. Only to a side that said in its
+    /// greeting that it knows this.
+    Hold { lines: usize },
     /// Lets go of one that is to run on.
     Leave,
     End,
@@ -62,10 +75,30 @@ pub enum Order {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum News {
-    Hello { language: u32, version: String },
+    Hello {
+        language: u32,
+        version: String,
+        /// It knows [`Order::Clear`]. Those of before end the line at one.
+        #[serde(default)]
+        clears: bool,
+        /// It knows [`Order::Hold`], which is the same with those of before.
+        #[serde(default)]
+        holds: bool,
+    },
     Started { number: Option<u64> },
     /// The state of its terminal comes with it.
-    Taken { number: u64, size: Size, blank: bool },
+    Taken {
+        number: u64,
+        size: Size,
+        blank: bool,
+        /// That is only its beginning, and [`News::More`] follows.
+        #[serde(default)]
+        more: bool,
+    },
+    /// Some more of that state, which is all there if it is the `last`. Only to a side that said
+    /// in its greeting that it knows this. What is read of it comes back as credit, as with what is
+    /// printed, and other shells are heard in between.
+    More { last: bool },
     /// What runs in it and where, as that has changed.
     Now {
         running: Option<String>,
@@ -301,7 +334,7 @@ mod tests {
 
     #[test]
     fn what_is_sent_arrives_and_nonsense_is_refused() {
-        let taken = News::Taken { number: 7, size: Size { rows: 2, columns: 3, width: 4, height: 5 }, blank: false };
+        let taken = News::Taken { number: 7, size: Size { rows: 2, columns: 3, width: 4, height: 5 }, blank: false, more: false };
         let all = [say(1, &taken, b"\x1b[1m").unwrap(), bytes(2, b"text"), credit(3, 99)].concat();
         let mut from = all.as_slice();
         assert!(matches!(next(&mut from).unwrap(), Some((1, Frame::Say(News::Taken { number: 7, .. }, with))) if with == b"\x1b[1m"));

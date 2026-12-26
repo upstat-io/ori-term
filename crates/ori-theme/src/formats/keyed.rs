@@ -69,6 +69,10 @@ pub fn resources(text: &str) -> Result<Node, String> {
     let best = programs.iter().max_by_key(|(_, found)| colors(found));
     let own = best.map(|(_, found)| found.as_slice()).unwrap_or_default();
     entries.extend(common.iter().chain(own).map(|(name, value)| (name.to_string(), Node::Text(value.to_string()))));
+    // xterm has a switch for the colour of bold text. rxvt has none and always shows it.
+    if best.is_some_and(|(program, _)| program.to_ascii_lowercase().contains("rxvt")) {
+        entries.push(("colorBDMode".into(), Node::Text("true".into())));
+    }
     Ok(Node::Map(entries))
 }
 

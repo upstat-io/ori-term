@@ -2,7 +2,7 @@
 
 use crate::atlas::Atlas;
 use crate::image::Picture;
-use crate::quad::{Fill, Quad, Rgba};
+use crate::quad::{Fill, Quad, Rect, Rgba};
 use crate::text::Text;
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -29,12 +29,25 @@ pub enum Error {
 /// picture would leave a large one behind for good.
 const BLOCK: u64 = 4 << 20;
 
+/// Fills textures without the GPU's help, on systems where that is cheaper and the processor
+/// gets at the same memory.
+pub trait Direct: Send + Sync {
+    /// A texture as described, of which all is written before it is used. `None` if this is not
+    /// the way to have such a one.
+    fn texture(&self, device: &wgpu::Device, about: &wgpu::TextureDescriptor) -> Option<wgpu::Texture>;
+    /// Writes a part of one of those, whose rows begin `stride` bytes apart. What the GPU still
+    /// reads of it must stay as it was.
+    fn write(&self, texture: &wgpu::Texture, part: Rect, pixels: &[u8], stride: u32);
+}
+
 pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     /// Whether each colour channel can have a coverage of its own.
     pub subpixel: bool,
+    /// Set before the first renderer is made, if at all.
+    pub direct: Option<Box<dyn Direct>>,
     failure: Arc<OnceLock<String>>,
     fail: Arc<dyn Fn(String) + Send + Sync>,
 }
@@ -45,7 +58,11 @@ impl Gpu {
     pub fn new(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, failed: impl Fn() + Send + Sync + 'static) -> Result<Self, Error> {
         let options = wgpu::RequestAdapterOptions { compatible_surface: surface, ..Default::default() };
         let adapter = pollster::block_on(instance.request_adapter(&options))?;
-        let wanted = adapter.features() & wgpu::Features::DUAL_SOURCE_BLENDING;
+        let mut wanted = adapter.features() & wgpu::Features::DUAL_SOURCE_BLENDING;
+        let subpixel = !wanted.is_empty();
+        if cfg!(target_os = "macos") {
+            wanted |= adapter.features() & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: wanted,
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
@@ -64,7 +81,27 @@ impl Gpu {
         let (lost, wrong) = (fail.clone(), fail.clone());
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| wrong(error.to_string())));
         device.set_device_lost_callback(move |_, why| lost(format!("the GPU stopped working ({why})")));
-        Ok(Self { adapter, device, queue, subpixel: !wanted.is_empty(), failure, fail })
+        Ok(Self { adapter, device, queue, subpixel, direct: None, failure, fail })
+    }
+
+    /// A buffer with this in it.
+    fn filled(&self, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        let own = if self.direct.is_some() { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::COPY_DST };
+        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: usage | own })
+    }
+
+    /// A texture whose content is given with [`Self::write`], all of it before it is used.
+    fn texture(&self, about: &wgpu::TextureDescriptor) -> wgpu::Texture {
+        self.direct.as_ref().and_then(|d| d.texture(&self.device, about)).unwrap_or_else(|| self.device.create_texture(about))
+    }
+
+    fn write(&self, texture: &wgpu::Texture, part: Rect, pixels: &[u8], stride: u32) {
+        if let Some(direct) = &self.direct {
+            return direct.write(texture, part, pixels, stride);
+        }
+        let target = wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: part.x as u32, y: part.y as u32, z: 0 }, ..texture.as_image_copy() };
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None };
+        self.queue.write_texture(target, pixels, layout, extent((part.width as u32, part.height as u32)));
     }
 
     /// Why the device can be used no longer, if so. What is drawn with it then
@@ -90,8 +127,8 @@ struct Sheet {
 }
 
 impl Sheet {
-    fn new(device: &wgpu::Device, side: u32, format: wgpu::TextureFormat) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+    fn new(gpu: &Gpu, side: u32, format: wgpu::TextureFormat) -> Self {
+        let texture = gpu.texture(&wgpu::TextureDescriptor {
             label: Some("atlas"),
             size: extent((side, side)),
             mip_level_count: 1,
@@ -107,19 +144,15 @@ impl Sheet {
 
     /// Brings the copy up to date. Says whether it is a new texture.
     fn follow(&mut self, gpu: &Gpu, atlas: &mut Atlas) -> bool {
-        let grown = self.texture.width() != atlas.side();
+        // What the GPU may still be reading is not written over with something else.
+        let grown = self.texture.width() != atlas.side() || gpu.direct.is_some() && atlas.is_new();
         if grown {
-            *self = Self::new(&gpu.device, atlas.side(), self.format);
+            *self = Self::new(gpu, atlas.side(), self.format);
             // Another renderer may have had what is in it so far.
             atlas.resend();
         }
         if let Some((band, pixels)) = atlas.take_dirty() {
-            let target = wgpu::TexelCopyTextureInfo {
-                origin: wgpu::Origin3d { x: 0, y: band.y as u32, z: 0 },
-                ..self.texture.as_image_copy()
-            };
-            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pixels.len() as u32 / band.height as u32), rows_per_image: None };
-            gpu.queue.write_texture(target, pixels, layout, extent((band.width as u32, band.height as u32)));
+            gpu.write(&self.texture, band, pixels, pixels.len() as u32 / band.height as u32);
         }
         grown
     }
@@ -144,7 +177,7 @@ pub struct Renderer {
     bindings: wgpu::BindGroup,
     quads: wgpu::Buffer,
     /// Programs' pictures by number, each bound in place of the atlases.
-    pictures: HashMap<u32, wgpu::BindGroup>,
+    pictures: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
 }
 
 /// How a run of quads reaches the target. Most GPUs of laptops share their memory with the
@@ -231,13 +264,9 @@ impl Renderer {
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[uniform, sheet(1), sheet(2)] });
         let [flat, mixed] = [How::Flat, How::Mixed].map(|how| pipeline(device, &layout, format, how));
-        let globals = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("globals"),
-            contents: bytemuck::bytes_of(&[0f32; 4]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let masks = Sheet::new(device, 1, wgpu::TextureFormat::R8Unorm);
-        let colors = Sheet::new(device, 1, wgpu::TextureFormat::Rgba8Unorm);
+        let globals = gpu.filled("globals", bytemuck::bytes_of(&[0f32; 4]), wgpu::BufferUsages::UNIFORM);
+        let masks = Sheet::new(gpu, 1, wgpu::TextureFormat::R8Unorm);
+        let colors = Sheet::new(gpu, 1, wgpu::TextureFormat::Rgba8Unorm);
         let bindings = bind(device, &layout, &globals, &masks.texture, &colors.texture);
         Self { format, flat, mixed, apart: None, layout, globals, given: [0.0; 4], masks, colors, bindings, quads: room(device, 1 << 16), pictures: HashMap::new() }
     }
@@ -257,20 +286,35 @@ impl Renderer {
 
     fn lay(&mut self, gpu: &Gpu, target: &wgpu::Texture, text: &mut Text, quads: &[Quad], clear: Option<Rgba>, linear: f32) {
         let (masks, colors) = text.atlases();
-        let renewed = [self.masks.follow(gpu, masks), self.colors.follow(gpu, colors)];
-        if renewed.contains(&true) {
-            self.bindings = bind(&gpu.device, &self.layout, &self.globals, &self.masks.texture, &self.colors.texture);
-        }
+        let mut renewed = [self.masks.follow(gpu, masks), self.colors.follow(gpu, colors)].contains(&true);
         let globals = [target.width() as f32, target.height() as f32, linear, 0.0];
         if globals != self.given {
-            gpu.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+            if gpu.direct.is_some() {
+                self.globals = gpu.filled("globals", bytemuck::bytes_of(&globals), wgpu::BufferUsages::UNIFORM);
+                for (texture, bindings) in self.pictures.values_mut() {
+                    *bindings = bind(&gpu.device, &self.layout, &self.globals, texture, texture);
+                }
+                renewed = true;
+            } else {
+                gpu.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+            }
             self.given = globals;
         }
-        let bytes: &[u8] = bytemuck::cast_slice(quads);
-        if bytes.len() as u64 > self.quads.size() {
-            self.quads = room(&gpu.device, (bytes.len() as u64).next_power_of_two());
+        if renewed {
+            self.bindings = bind(&gpu.device, &self.layout, &self.globals, &self.masks.texture, &self.colors.texture);
         }
-        gpu.queue.write_buffer(&self.quads, 0, bytes);
+        let bytes: &[u8] = bytemuck::cast_slice(quads);
+        if gpu.direct.is_some() {
+            // The GPU may still read the last ones.
+            if !bytes.is_empty() {
+                self.quads = gpu.filled("quads", bytes, wgpu::BufferUsages::VERTEX);
+            }
+        } else {
+            if bytes.len() as u64 > self.quads.size() {
+                self.quads = room(&gpu.device, (bytes.len() as u64).next_power_of_two());
+            }
+            gpu.queue.write_buffer(&self.quads, 0, bytes);
+        }
         // Each picture has a texture of its own.
         let pictures = text.pictures();
         self.pictures.retain(|id, _| pictures.has(*id));
@@ -283,7 +327,8 @@ impl Renderer {
                     let Some(picture) = pictures.get(*id) else { continue };
                     self.pictures.entry(*id).or_insert_with(|| {
                         let texture = send(gpu, picture);
-                        bind(&gpu.device, &self.layout, &self.globals, &texture, &texture)
+                        let bindings = bind(&gpu.device, &self.layout, &self.globals, &texture, &texture);
+                        (texture, bindings)
                     });
                 }
                 How::Apart if self.apart.is_none() => self.apart = Some(pipeline(&gpu.device, &self.layout, self.format, How::Apart)),
@@ -315,7 +360,7 @@ impl Renderer {
                     How::Flat => (&self.flat, &self.bindings),
                     How::Mixed => (&self.mixed, &self.bindings),
                     How::Apart => (self.apart.as_ref().unwrap_or(&self.mixed), &self.bindings),
-                    How::Picture(id) => (&self.mixed, &self.pictures[&id]),
+                    How::Picture(id) => (&self.mixed, &self.pictures[&id].1),
                 };
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, bindings, &[]);
@@ -367,7 +412,7 @@ fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu:
 /// A picture's pixels on the GPU.
 fn send(gpu: &Gpu, picture: &Picture) -> wgpu::Texture {
     let size = extent((picture.part.width, picture.part.height));
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.texture(&wgpu::TextureDescriptor {
         label: Some("picture"),
         size,
         mip_level_count: 1,
@@ -378,8 +423,8 @@ fn send(gpu: &Gpu, picture: &Picture) -> wgpu::Texture {
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(picture.stride * 4), rows_per_image: None };
-    gpu.queue.write_texture(texture.as_image_copy(), &picture.pixels[picture.at(0, 0)..], layout, size);
+    let all = Rect { x: 0, y: 0, width: size.width as i32, height: size.height as i32 };
+    gpu.write(&texture, all, &picture.pixels[picture.at(0, 0)..], picture.stride * 4);
     texture
 }
 

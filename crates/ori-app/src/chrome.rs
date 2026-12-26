@@ -24,6 +24,10 @@ const SMALLEST_TAB: f64 = 80.0;
 const COUNT: f64 = 40.0;
 /// A narrower one shows its name without the mark before it and without flags.
 const ROOMY: f64 = 120.0;
+/// The cross of a tab, a little smaller than the signs of the buttons beside the tabs, and the
+/// room in which a click counts for it.
+const CROSS: f64 = 10.0;
+const TO_CLOSE: f64 = 24.0;
 const ACTION: f64 = 36.0;
 const CONTROL: f64 = 46.0;
 /// Of a tab that has a colour of its own.
@@ -106,7 +110,7 @@ pub struct TabLook {
     pub failed: bool,
     /// How far a program in it says it is.
     pub progress: Option<Progress>,
-    /// The colour that its program gave it.
+    /// The colour that the person or its program gave it.
     pub color: Option<Rgb>,
     pub zoomed: bool,
     /// Words that others put on its panes.
@@ -253,7 +257,7 @@ fn control(look: &Look, which: Button, maximized: bool) -> View<Area> {
     match which {
         Button::Minimize => icon(look, command, Icon::Minus, CONTROL),
         Button::Maximize => icon(look, command, if maximized { Icon::Restore } else { Icon::Frame }, CONTROL),
-        Button::Close => button(look, command, View::text("×", 16.0, if hovered { c.text_bright } else { c.text_muted }).centered(), CONTROL, c.danger),
+        Button::Close => button(look, command, View::icon(Icon::Cross, 11.0, if hovered { c.text_bright } else { c.text_muted }), CONTROL, c.danger),
     }
 }
 
@@ -383,8 +387,9 @@ fn tab(look: &Look, tab: &TabLook, side: Side, width: f64) -> View<Area> {
     // Its place is kept free, or the rest would move when the pointer comes. In a narrow tab
     // the name needs it, above all that of the active one, which people look for first.
     if hovered || width >= ROOMY {
-        let cross = if tab.active || hovered { View::text("×", 14.0, close).centered() } else { View::empty() };
-        row.push(cross.id(Area::CloseTab(tab.id)).length(Length::Fixed(16.0)));
+        let cross = if tab.active || hovered { View::icon(Icon::Cross, CROSS, close) } else { View::empty() };
+        let room = if width >= ROOMY { TO_CLOSE } else { 16.0 };
+        row.push(cross.id(Area::CloseTab(tab.id)).length(Length::Fixed(room)));
     }
     let (lit, edge) = (line(LINE, c.accent).filter(|_| tab.active), line(LINE, c.border).filter(|_| !tab.active));
     // The lines come out of the padding, so the text stays where it is.

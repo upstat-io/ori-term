@@ -117,6 +117,11 @@ impl Transfers {
         terminal.take_files(takes, number);
         Self(number)
     }
+
+    /// Whether they are taken here. Where several show the same, one takes them for all.
+    pub fn taken(&self, terminal: &mut Terminal, here: bool) {
+        terminal.take_files(if here { takes } else { |_, _| () }, self.0);
+    }
 }
 
 impl Drop for Transfers {

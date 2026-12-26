@@ -67,6 +67,33 @@ impl Line {
     }
 }
 
+/// For what one program does in place of the other, so that nobody gains rights by it or leaves
+/// what shuts them in.
+impl Line {
+    /// Goes to whoever listens there, if that is this person with the rights of this program.
+    #[cfg(unix)]
+    pub fn to_alike(path: &Path) -> Result<Self> {
+        let line = Self::to(path)?;
+        if line.is_alike() { Ok(line) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }
+    }
+
+    /// Goes to whoever listens there, if that is this person with no fewer rights than this
+    /// program. One that has more has to find that out by `is_alike`.
+    #[cfg(windows)]
+    pub fn to_alike(path: &Path) -> Result<Self> {
+        Stream::connect(&path.to_string_lossy()).map(Self)
+    }
+
+    /// Whether whoever came is this person, with the rights of this program and no others. On
+    /// Windows it is known once something of theirs was read.
+    pub fn is_alike(&self) -> bool {
+        #[cfg(unix)]
+        return ori_pty::peer::is_alike(&self.0);
+        #[cfg(windows)]
+        return self.0.caller().is_ok_and(|they| ori_pty::windows::pipe::Who::own().is_ok_and(|own| own == they));
+    }
+}
+
 impl Line {
     /// Ends it for both sides, and for whoever reads here. What was written still arrives.
     pub fn end(&self) {

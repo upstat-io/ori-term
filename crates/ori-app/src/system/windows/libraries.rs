@@ -12,6 +12,7 @@ pub fn only_of_the_system() {
 }
 
 /// As the linker lays it out: its size is first.
+#[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
 #[repr(C, align(8))]
 struct Loading([u32; 40]);
 

@@ -1,7 +1,7 @@
 //! One row as quads, with what lies over it: marks, labels, cursors and text being composed.
 
 use crate::loaded;
-use crate::paint::{Colors, Paint};
+use crate::paint::{Above, Colors, Paint};
 use crate::quad::{Quad, Rect, opaque};
 use crate::rare;
 use crate::sprite::{self, Pattern};
@@ -115,26 +115,29 @@ pub fn build((row, order): (&Row, Option<&Order>), over: &Over, columns: usize, 
     extras.dedup_by(|a, b| a.0 == b.0);
     for label in &labels {
         let end = (label.column + label.text.chars().count()).min(columns);
-        paints[label.column.min(end)..end].fill(Paint { text: label.ink, back: label.back, under: None, alone: false });
+        paints[label.column.min(end)..end].fill(Paint { text: label.ink, back: label.back, under: None, over: Above::Mark });
     }
     for (span, look, color) in &mut extras {
         let cell = paints[span.start];
         let (text, back) = colors.extra(over.tints, cell);
         *color = back;
         if *look == CursorLook::Block {
-            paints[span.clone()].fill(Paint { text, back, under: None, alone: true });
+            paints[span.clone()].fill(Paint { text, back, under: None, over: Above::Cursor });
         }
     }
     if let Some((span, CursorLook::Block)) = &cursor {
         let (text, back) = colors.under_cursor(paints[span.start]);
-        paints[span.clone()].fill(Paint { text, back, under: None, alone: true });
+        paints[span.clone()].fill(Paint { text, back, under: None, over: Above::Cursor });
     }
     // A block has gone into the colours of its cell by now, and needs none.
     let cursor = cursor.map(|(span, look)| {
         let color = if look == CursorLook::Block { colors.cursor } else { colors.under_cursor(paints[span.start]).1 };
         (span, look, color)
     });
-    let row = Painter { row, order, paints, hidden: over.hidden, wide: size == LineSize::Wide, colors, cells };
+    // What lies over the row may reach beyond its text. In another order, blanks stand anywhere.
+    let reached = over.marks.iter().map(|m| m.columns.end).chain(cursor.iter().map(|c| c.0.end)).chain(extras.iter().map(|e| e.0.end)).chain(labels.iter().map(|l| l.column + l.text.chars().count()));
+    let end = if order.is_some() { columns } else { reached.fold(row.used(), usize::max).min(columns) };
+    let row = Painter { row, order, paints, end, hidden: over.hidden, wide: size == LineSize::Wide, colors, cells };
     row.grounds(back);
     // A stroke through text lies over it, the others under it.
     let rare = row.lines(text, front);
@@ -206,17 +209,17 @@ fn compose(row: &Row, columns: usize, start: usize, preedit: &str) -> Row {
 
 /// The colours of every column, marks included.
 fn paint(paints: &mut Vec<Paint>, row: &Row, columns: usize, colors: &Colors, marks: &[Mark]) {
-    let blank = Cell::default();
     paints.clear();
-    paints.extend(row.cells().iter().chain(std::iter::repeat(&blank)).take(columns).map(|c| colors.paint(c)));
+    paints.resize(columns, colors.paint(&Cell::default()));
+    paints.iter_mut().zip(&row.cells()[..row.used()]).for_each(|(paint, cell)| *paint = colors.paint(cell));
     for mark in marks {
         let swaps = mark.text.is_none() && mark.back.is_none() && mark.under.is_none();
         for paint in &mut paints[mark.columns.start.min(columns)..mark.columns.end.min(columns)] {
             if swaps {
-                (paint.text, paint.back) = (paint.back, paint.text);
+                (paint.text, paint.back, paint.over) = (paint.back, paint.text, Above::Mark);
                 continue;
             }
-            *paint = Paint { text: mark.text.unwrap_or(paint.text), back: mark.back.unwrap_or(paint.back), under: mark.under.or(paint.under), alone: false };
+            *paint = Paint { text: mark.text.unwrap_or(paint.text), back: mark.back.unwrap_or(paint.back), under: mark.under.or(paint.under), over: if mark.back.is_some() { Above::Mark } else { paint.over } };
         }
     }
 }
@@ -226,6 +229,8 @@ struct Painter<'a> {
     row: &'a Row,
     order: Option<&'a Order>,
     paints: &'a [Paint],
+    /// From this column on there is only the ground of the terminal.
+    end: usize,
     /// Blinking cells are in their hidden phase.
     hidden: bool,
     /// Its letters are twice as wide as they are by their height.
@@ -262,7 +267,7 @@ impl Painter<'_> {
     /// The columns with something to show, with their cells, but for those of blocks.
     fn shown(&self) -> impl Iterator<Item = (usize, &Cell, Paint)> {
         let shown = |c: &Cell| !c.flags.has(Flags::SIZED) && self.shows(c);
-        self.row.cells().iter().zip(self.paints).enumerate().map(|(i, (c, p))| (i, c, *p)).filter(move |(_, c, _)| shown(c))
+        self.row.cells().iter().zip(&self.paints[..self.end]).enumerate().map(|(i, (c, p))| (i, c, *p)).filter(move |(_, c, _)| shown(c))
     }
 
     fn bar(&self, columns: Range<usize>, y: i32, height: i32) -> Rect {
@@ -271,7 +276,19 @@ impl Painter<'_> {
 
     fn grounds(&self, out: &mut Vec<Quad>) {
         let mut start = 0;
-        for run in self.paints.chunk_by(|a, b| a.back == b.back) {
+        if self.colors.through.is_some() {
+            // What marks something has to be seen, whatever is behind the window.
+            for run in self.paints[..self.end].chunk_by(|a, b| a.back == b.back && (a.over == Above::Nothing) == (b.over == Above::Nothing)) {
+                let (back, marked) = (run[0].back, run[0].over != Above::Nothing);
+                if marked || back != self.colors.ground() {
+                    let color = if marked { opaque(back) } else { self.colors.fill(back) };
+                    out.push(Quad::solid(self.bar(start..start + run.len(), 0, self.cells.height), color));
+                }
+                start += run.len();
+            }
+            return;
+        }
+        for run in self.paints[..self.end].chunk_by(|a, b| a.back == b.back) {
             if run[0].back != self.colors.ground() {
                 out.push(Quad::solid(self.bar(start..start + run.len(), 0, self.cells.height), self.colors.fill(run[0].back)));
             }
@@ -282,12 +299,12 @@ impl Painter<'_> {
     /// Says whether any cell has a rare style or shows what a program loaded, as this looks
     /// at all of them.
     fn lines(&self, text: &mut Text, out: &mut Vec<Quad>) -> bool {
-        let Cells { light, height, underline, .. } = *self.cells;
+        let Cells { light, underline, under, .. } = *self.cells;
         let mut rare = false;
         for (column, cell, paint) in self.shown() {
-            let mut line = |y, color| join(out, Quad::solid(self.bar(column..column + 1, y, light), opaque(color)));
+            let mut line = |y, thick, color| join(out, Quad::solid(self.bar(column..column + 1, y, thick), opaque(color)));
             if cell.flags.has(Flags::OVERLINE) {
-                line(0, paint.text);
+                line(0, light, paint.text);
             }
             let color = self.row.extra(column).map_or(Color::DEFAULT, |e| {
                 // Without the cells of blocks, only what a program loaded is a cell's own.
@@ -299,13 +316,12 @@ impl Painter<'_> {
             let pattern = match paint.under.unwrap_or(cell.flags.underline()) {
                 Underline::None => continue,
                 Underline::Single => {
-                    line(underline, color);
+                    line(underline, under, color);
                     continue;
                 }
                 Underline::Double => {
-                    let lower = (underline + light).min(height - light);
-                    line(lower - 2 * light, color);
-                    line(lower, color);
+                    let (tops, thick) = self.cells.double();
+                    tops.into_iter().for_each(|y| line(y, thick, color));
                     continue;
                 }
                 Underline::Curly => Pattern::Curly,
@@ -371,21 +387,21 @@ impl Painter<'_> {
             let (block, height) = (&*bit.block, self.cells.height);
             let (cells, (_, top)) = self.cells.of(block);
             let (ink, under) = (opaque(paint.text), opaque(paint.back));
-            let all = |y: i32, color| Quad::solid(Rect { x: 0, y: top + y, width: block.columns() as i32 * self.cells.width, height: cells.light }, color);
+            let all = |y: i32, height: i32, color| Quad::solid(Rect { x: 0, y: top + y, width: block.columns() as i32 * self.cells.width, height }, color);
             if cell.flags.has(Flags::OVERLINE) {
-                out.push(all(0, ink));
+                out.push(all(0, cells.light, ink));
             }
             let color = self.row.extra(at).map_or(Color::DEFAULT, |e| e.underline_color);
             let color = if paint.under.is_some() { ink } else { opaque(self.colors.resolve(color, paint.text)) };
             let pattern = match paint.under.unwrap_or(cell.flags.underline()) {
                 Underline::None => None,
                 Underline::Single => {
-                    out.push(all(cells.underline, color));
+                    out.push(all(cells.underline, cells.under, color));
                     None
                 }
                 Underline::Double => {
-                    let lower = (cells.underline + cells.light).min(cells.height - cells.light);
-                    out.extend([lower - 2 * cells.light, lower].map(|y| all(y, color)));
+                    let (tops, thick) = cells.double();
+                    out.extend(tops.map(|y| all(y, thick, color)));
                     None
                 }
                 Underline::Curly => Some(Pattern::Curly),
@@ -400,7 +416,7 @@ impl Painter<'_> {
             let style = Style { bold: cell.flags.has(Flags::BOLD), italic: cell.flags.has(Flags::ITALIC) };
             text.block(self.cells, block, style, (ink, under), out);
             if cell.flags.has(Flags::STRIKE) {
-                out.push(all(cells.strike, ink));
+                out.push(all(cells.strike, cells.light, ink));
             }
             for quad in &mut out[first..] {
                 quad.x += ((at as i32 - bit.column as i32) * self.cells.width) as i16;
@@ -429,7 +445,7 @@ impl Painter<'_> {
         let look = |cell: &Cell, paint: Paint, column| {
             let style = Style { bold: cell.flags.has(Flags::BOLD), italic: cell.flags.has(Flags::ITALIC) };
             let script = if ODD { self.row.extra(column).and_then(|e| e.rare.script()) } else { None };
-            (style, paint.text, paint.alone.then_some(column), script)
+            (style, paint.text, (paint.over == Above::Cursor).then_some(column), script)
         };
         let spell = |column, text: &mut Text, letters: &mut String| match ODD.then(|| self.black(column, text)).flatten() {
             Some(c) => letters.push(c),
@@ -446,15 +462,20 @@ impl Painter<'_> {
                 text.sprite(self.cells, if turned { bidi::mirrored(cell.ch) } else { cell.ch }, column as u16, opaque(paint.text), under(column as u16), out);
                 continue;
             }
+            if starts.is_empty() {
+                joined = joins(cell.ch);
+            }
             starts.push((letters.len() as u32, column as u16));
-            joined |= joins(cell.ch);
             let leftwards = self.leftwards(column);
             if !leftwards {
                 spell(column, text, letters);
             }
             let end = column + 1 + cell.flags.has(Flags::WIDE) as usize;
             let current = look(cell, paint, column);
-            if cells.peek().is_none_or(|(c, cell, paint)| *c != end || sprite::covers(cell.ch) || look(cell, *paint, *c) != current || self.leftwards(*c) != leftwards) {
+            // A word whose letters join is placed as a whole, by the widths of its font. Letters
+            // beside it that do not join would leave their cells with it.
+            let goes_on = |(c, cell, paint): &(usize, &Cell, Paint)| *c == end && !sprite::covers(cell.ch) && look(cell, *paint, *c) == current && self.leftwards(*c) == leftwards && joins(cell.ch) == joined;
+            if !cells.peek().is_some_and(goes_on) {
                 if leftwards {
                     // The shaper takes them as they are read.
                     starts.reverse();
@@ -465,7 +486,7 @@ impl Painter<'_> {
                 }
                 let small = current.3.map(|script| rare::small(self.cells, script));
                 let cells = small.as_ref().unwrap_or(self.cells);
-                if std::mem::take(&mut joined) {
+                if joined {
                     let first = if leftwards { starts.last() } else { starts.first() }.map_or(column, |s| s.1 as usize);
                     let word = if ODD && self.wide { Text::wide_word } else { Text::word };
                     word(text, cells, (letters, current.0, leftwards), first..end, (opaque(current.1), under(first as u16)), out);
@@ -637,6 +658,48 @@ mod tests {
         assert_eq!((back[3], text[3]), ([255, 0, 0, 255], GROUND));
         assert_eq!((back[4], back[5], text[5]), (TEXT, TEXT, [0, 255, 0, 255]));
         assert_eq!(text[0], TEXT);
+    }
+
+    /// A bold blank at its end shows nothing, but makes a row be looked at to there.
+    #[test]
+    fn what_lies_beyond_the_text_shows_as_it_does_among_it() {
+        const COLUMNS: usize = 20;
+        let mut text = Text::new(TextOptions::default(), 2048);
+        let cells = text.cells(16.0, 1.0);
+        let mark = |columns, back, under| Mark { line: 0, columns, text: None, back, under };
+        let on = |column, look| Some(Cursor { line: 0, column, look });
+        let overs = [
+            Over::default(),
+            Over { marks: vec![mark(1..9, None, None), mark(12..COLUMNS + 5, Some([1, 2, 3]), None)], ..Over::default() },
+            Over { marks: vec![mark(6..15, None, Some(Underline::Curly))], ..Over::default() },
+            Over { cursor: on(9, CursorLook::Block), ..Over::default() },
+            Over { cursor: on(COLUMNS - 1, CursorLook::Hollow), extras: vec![(7, CursorLook::Block), (11, CursorLook::Bar)], ..Over::default() },
+            Over { labels: vec![Label { line: 0, column: 8, text: "ab ".into(), ink: [1; 3], back: [9; 3] }], ..Over::default() },
+            Over { cursor: on(10, CursorLook::Bar), preedit: "xy".into(), ..Over::default() },
+        ];
+        for (reversed, through) in [(false, None), (true, None), (false, Some(90)), (true, Some(90))] {
+            let mut colors = Colors::new(&Palette::default(), reversed, false, 1.0);
+            colors.through = through;
+            for letters in ["", "abc"] {
+                let mut quads = |over: &Over, far: bool| {
+                    let mut row = Row::new(COLUMNS, Cell::default());
+                    letters.chars().enumerate().for_each(|(column, c)| row.write(column, c, false, &Pen::default()));
+                    if far {
+                        let mut bold = Pen::default();
+                        bold.flags.set(Flags::BOLD, true);
+                        row.write(COLUMNS - 1, ' ', false, &bold);
+                    }
+                    let (mut back, mut front) = (Vec::new(), Vec::new());
+                    build((&row, None), over, COLUMNS, (&colors, &cells), &mut text, &mut Scratch::default(), [&mut back, &mut front]);
+                    (back, front)
+                };
+                for over in &overs {
+                    assert!(quads(over, false) == quads(over, true), "{letters:?} {reversed} {through:?} {over:?}");
+                }
+                let (back, front) = quads(&overs[0], false);
+                assert_eq!((back.len(), front.is_empty()), (0, letters.is_empty()));
+            }
+        }
     }
 
     /// The quads of what stands over the ground.

@@ -15,6 +15,7 @@ use fontique::{
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::SystemTime;
 use unicode_script::{Script, UnicodeScript};
 
 /// Every font of the system. All who look for one open the list here.
@@ -100,24 +101,54 @@ pub(crate) enum Wanted {
     Family(Box<str>),
 }
 
+/// When something last came into each folder or went.
+pub(crate) fn times(folders: &[PathBuf]) -> Vec<Option<SystemTime>> {
+    folders.iter().map(|f| f.metadata().and_then(|m| m.modified()).ok()).collect()
+}
+
 pub(crate) struct Finder {
     options: Options,
     system: Option<System>,
+    /// Where fonts are installed. What is remembered holds until one of them changes.
+    pub(crate) folders: Vec<PathBuf>,
+    /// From this one on they hold what the system notes when it has read the others.
+    pub(crate) notes_from: usize,
+    /// How old the folders were when the list was first opened. A font that came later may not be
+    /// in it. What was found then stays in use, so a list opened anew has no newer ones.
+    pub(crate) seen: Vec<Option<SystemTime>>,
     /// Those in use, the ones of the options first.
     faces: Vec<Arc<Face>>,
-    /// The faces found for each script, which its other characters try first.
-    scripts: HashMap<Script, Vec<Arc<Face>>>,
+    /// The faces found for each script in a style, which its other characters try first.
+    scripts: HashMap<(Script, Style), Vec<Arc<Face>>>,
     /// Once it was looked for.
     icons: Option<Vec<Arc<Face>>>,
 }
 
 impl Finder {
     pub(crate) fn new(options: Options, system: Option<System>) -> Self {
-        Self { options, system, faces: Vec::new(), scripts: HashMap::new(), icons: None }
+        let notes_from = crate::system::folders().len();
+        Self { options, system, folders: folders(), notes_from, seen: Vec::new(), faces: Vec::new(), scripts: HashMap::new(), icons: None }
     }
 
     pub(crate) fn system(&mut self) -> &mut System {
-        self.system.get_or_insert_with(System::new)
+        self.open(System::new)
+    }
+
+    /// The list, which is read if it is not there.
+    pub(crate) fn open(&mut self, read: impl FnOnce() -> System) -> &mut System {
+        let system = self.system.take().unwrap_or_else(|| {
+            let (fonts, notes) = self.folders.split_at(self.notes_from);
+            let mut seen = times(fonts);
+            let system = read();
+            // To read the fonts may itself have the system note them, which is no change. A font
+            // below one of the folders shows in the notes alone, so they count from then on.
+            seen.extend(times(notes));
+            if self.seen.is_empty() {
+                self.seen = seen;
+            }
+            system
+        });
+        self.system.insert(system)
     }
 
     #[cfg(test)]
@@ -131,7 +162,7 @@ impl Finder {
     }
 
     /// Takes one into use that is there already.
-    pub(crate) fn add(&mut self, script: Option<Script>, face: &Arc<Face>) {
+    pub(crate) fn add(&mut self, script: Option<(Script, Style)>, face: &Arc<Face>) {
         if !self.faces.iter().any(|f| Arc::ptr_eq(f, face)) {
             self.faces.push(face.clone());
         }
@@ -200,7 +231,7 @@ impl Finder {
         // be one of the same script: a Japanese face has some Chinese characters
         // too, and which came first would decide how all of them look.
         let used = match script {
-            Some(script) => self.scripts.get(&script).and_then(|faces| faces.iter().find(|f| fits(f, cluster))),
+            Some(script) => self.scripts.get(&(script, style)).and_then(|faces| faces.iter().find(|f| fits(f, cluster))),
             None if own => None,
             None => self.faces.iter().find(|f| fits(f, cluster)),
         };
@@ -223,7 +254,7 @@ impl Finder {
         });
         let face = self.share(face?);
         if let Some(script) = script {
-            self.scripts.entry(script).or_default().push(face.clone());
+            self.scripts.entry((script, style)).or_default().push(face.clone());
         }
         Some(face)
     }
@@ -272,7 +303,7 @@ impl Drop for Ends {
 }
 
 /// Finds what is wanted until nothing is, on a thread of its own.
-fn look(finder: &Mutex<Finder>, memory: Option<&Path>, folders: &[PathBuf], ends: &Ends) {
+fn look(finder: &Mutex<Finder>, memory: Option<&Path>, ends: &Ends) {
     let mut finder = lock(finder);
     let mut news = Vec::new();
     // Who changes the options has a search of its own from then on.
@@ -292,7 +323,13 @@ fn look(finder: &Mutex<Finder>, memory: Option<&Path>, folders: &[PathBuf], ends
             continue;
         }
         if let Some(memory) = memory {
-            Known::add(memory, &head(&finder.options, folders), &std::mem::take(&mut news));
+            let head = head(&finder.options, &finder.folders);
+            let news = std::mem::take(&mut news);
+            // With a font that came meanwhile another one may be right, so the next start looks
+            // again. The times are read after the head, which can then have no newer ones.
+            if times(&finder.folders) == finder.seen {
+                Known::add(memory, &head, &news);
+            }
         }
         // It is rarely needed again, and the list is large.
         finder.system = None;
@@ -312,8 +349,6 @@ pub(crate) struct Search {
     apart: Option<Apart>,
     /// What an earlier run found, once anything was missing.
     known: Option<Known>,
-    /// Where fonts are installed. What is remembered holds until one of them changes.
-    pub(crate) folders: Vec<PathBuf>,
 }
 
 /// Nothing here is left half done where it could panic, so what another thread held is fine.
@@ -323,7 +358,7 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Search {
     pub(crate) fn new(finder: Finder, apart: Option<Apart>) -> Self {
-        Self { finder: Arc::new(Mutex::new(finder)), work: Arc::default(), apart, known: None, folders: folders() }
+        Self { finder: Arc::new(Mutex::new(finder)), work: Arc::default(), apart, known: None }
     }
 
     pub(crate) fn finder(&self) -> MutexGuard<'_, Finder> {
@@ -338,9 +373,11 @@ impl Search {
         self.apart.clone()
     }
 
-    /// The system's fonts for whoever comes after this, if no thread is using them.
-    pub(crate) fn into_system(self) -> Option<System> {
-        self.finder.try_lock().ok()?.system.take()
+    /// The system's fonts for whoever comes after this, if no thread is using them, and the times
+    /// that go with them.
+    pub(crate) fn into_system(self) -> Option<(System, Vec<Option<SystemTime>>)> {
+        let mut finder = self.finder.try_lock().ok()?;
+        Some((finder.system.take()?, std::mem::take(&mut finder.seen)))
     }
 
     /// What an earlier run found, if the font is still the same, or that there is none.
@@ -348,7 +385,9 @@ impl Search {
         let memory = self.apart.as_ref()?.memory.as_ref()?;
         if self.known.is_none() {
             // No thread has the finder yet, as none was started before this.
-            let head = head(&lock(&self.finder).options, &self.folders);
+            let finder = lock(&self.finder);
+            let head = head(&finder.options, &finder.folders);
+            drop(finder);
             self.known = Some(Known::read(memory, &head));
         }
         self.known.as_ref()?.face(what, style)
@@ -356,9 +395,16 @@ impl Search {
 
     /// Has a remembered face used for what is found later. A thread that is at work knows what it
     /// found itself, and is not waited for.
-    pub(crate) fn use_too(&self, cluster: &str, face: &Arc<Face>) {
+    pub(crate) fn use_too(&self, cluster: &str, style: Style, face: &Arc<Face>) {
         if let Ok(mut finder) = self.finder.try_lock() {
-            finder.add(script(cluster), face);
+            finder.add(script(cluster).map(|s| (s, style)), face);
+        }
+    }
+
+    /// Has whoever draws ask what came, as after a look.
+    pub(crate) fn wake(&self) {
+        if let Some(apart) = &self.apart {
+            (apart.wake)();
         }
     }
 
@@ -371,8 +417,8 @@ impl Search {
         work.wanted.push_back((what.clone(), style));
         if !work.running {
             let ends = Ends { work: Arc::downgrade(&self.work), wake: apart.wake.clone() };
-            let (finder, memory, folders) = (self.finder.clone(), apart.memory.clone(), self.folders.clone());
-            work.running = std::thread::Builder::new().name("fallback".into()).spawn(move || look(&finder, memory.as_deref(), &folders, &ends)).is_ok();
+            let (finder, memory) = (self.finder.clone(), apart.memory.clone());
+            work.running = std::thread::Builder::new().name("fallback".into()).spawn(move || look(&finder, memory.as_deref(), &ends)).is_ok();
             if !work.running {
                 work.wanted.clear();
                 return Some(Found { what: what.clone(), style, face: self.finder().find(what, style) });

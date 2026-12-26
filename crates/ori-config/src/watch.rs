@@ -9,6 +9,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod mac;
+
 /// Links that lead to links; more are a ring.
 const MOST_LINKS: usize = 16;
 
@@ -18,6 +22,11 @@ pub struct Watch {
     /// The files, the links to them, and the directories still to come.
     awaited: Arc<Mutex<BTreeSet<PathBuf>>>,
     directories: BTreeSet<PathBuf>,
+    /// Those that the library does not hear of, and what is told of them.
+    #[cfg(target_os = "macos")]
+    apart: std::collections::BTreeMap<PathBuf, mac::Stream>,
+    #[cfg(target_os = "macos")]
+    changed: Arc<Mutex<dyn Fn() + Send>>,
 }
 
 impl Watch {
@@ -26,6 +35,13 @@ impl Watch {
     pub fn new(changed: impl Fn() + Send + 'static) -> notify::Result<Self> {
         let awaited = Arc::<Mutex<BTreeSet<PathBuf>>>::default();
         let look = awaited.clone();
+        #[cfg(target_os = "macos")]
+        let shared = Arc::new(Mutex::new(changed));
+        #[cfg(target_os = "macos")]
+        let changed = {
+            let shared = shared.clone();
+            move || shared.lock().unwrap_or_else(PoisonError::into_inner)()
+        };
         let handler = move |event: notify::Result<notify::Event>| {
             // Without an event something was missed, so everything is looked at.
             let ours = match event {
@@ -37,7 +53,15 @@ impl Watch {
             }
         };
         let watcher = RecommendedWatcher::new(handler, Config::default().with_event_kinds(KINDS))?;
-        Ok(Self { watcher, awaited, directories: BTreeSet::new() })
+        Ok(Self {
+            watcher,
+            awaited,
+            directories: BTreeSet::new(),
+            #[cfg(target_os = "macos")]
+            apart: Default::default(),
+            #[cfg(target_os = "macos")]
+            changed: shared,
+        })
     }
 
     /// Watches these files and no others. Called again after each change, since a
@@ -60,12 +84,22 @@ impl Watch {
         }
         *self.awaited.lock().unwrap_or_else(PoisonError::into_inner) = awaited;
         for gone in self.directories.difference(&directories) {
+            #[cfg(target_os = "macos")]
+            if self.apart.remove(gone).is_some() {
+                continue;
+            }
             // One that was deleted is watched no more anyway.
             let _ = self.watcher.unwatch(gone);
         }
         let mut result = Ok(());
         let mut watched: BTreeSet<_> = self.directories.intersection(&directories).cloned().collect();
         for new in directories.difference(&self.directories) {
+            #[cfg(target_os = "macos")]
+            if let Some(stream) = self.apart(new) {
+                self.apart.insert(new.clone(), stream);
+                watched.insert(new.clone());
+                continue;
+            }
             match self.watcher.watch(new, RecursiveMode::NonRecursive) {
                 Ok(()) => drop(watched.insert(new.clone())),
                 Err(error) => result = Err(error),
@@ -73,6 +107,19 @@ impl Watch {
         }
         self.directories = watched;
         result
+    }
+
+    /// Watches a folder that the library would not hear of.
+    #[cfg(target_os = "macos")]
+    fn apart(&self, directory: &Path) -> Option<mac::Stream> {
+        let (awaited, changed, place) = (self.awaited.clone(), self.changed.clone(), directory.to_path_buf());
+        mac::Stream::new(mac::told_as(directory)?, move |name| {
+            // The lock on what is awaited is not held while others are told.
+            let ours = name.is_none_or(|n| awaited.lock().unwrap_or_else(PoisonError::into_inner).contains(&place.join(n)));
+            if ours {
+                changed.lock().unwrap_or_else(PoisonError::into_inner)();
+            }
+        })
     }
 }
 

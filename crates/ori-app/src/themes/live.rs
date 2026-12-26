@@ -44,8 +44,6 @@ impl Spot {
 pub enum Act {
     Nothing,
     Shown,
-    /// The colors are other ones now.
-    Wear,
     Cancel,
     Save,
 }
@@ -188,21 +186,17 @@ impl Making {
     }
 
     /// Takes the number that was typed, or says that it is none.
-    fn read(&mut self) -> Act {
+    fn read(&mut self) {
         if self.at != Spot::Value {
-            return Act::Shown;
+            return;
         }
         match parse(self.value.text()) {
             Some(color) => {
                 self.problem = None;
                 self.maker.set(color.rgb);
                 self.tell();
-                Act::Wear
             }
-            None => {
-                self.problem = Some("Cannot read this value as a color. Use a format like `#ff8800`, `rgb()`, or `hsl()`.".into());
-                Act::Shown
-            }
+            None => self.problem = Some("Cannot read this value as a color. Use a format like `#ff8800`, `rgb()`, or `hsl()`.".into()),
         }
     }
 
@@ -223,47 +217,42 @@ impl Making {
     pub fn click(&mut self, spot: Spot, within: (f64, f64)) -> Act {
         // What was typed counts, wherever the click goes.
         let typed = self.at == Spot::Value && spot != Spot::Value && parse(self.value.text()).is_some_and(|c| c.rgb != self.maker.part.of(self.maker.scheme()));
-        let worn = typed && self.read() == Act::Wear;
+        if typed {
+            self.read();
+        }
         self.problem = None;
         self.at = spot;
-        let act = match spot {
+        match spot {
             Spot::Name | Spot::Value => {
                 self.line().select_all();
-                return if worn { Act::Wear } else { Act::Shown };
+                return Act::Shown;
             }
-            Spot::Half(shade) => {
-                self.maker.turn(shade);
-                Act::Wear
-            }
+            Spot::Half(shade) => self.maker.turn(shade),
             Spot::Part(i) => {
                 if let Some(part) = Part::all().nth(i) {
                     self.maker.choose(part);
                 }
-                Act::Shown
             }
-            Spot::Plane | Spot::Hue => self.pull(spot, within),
+            Spot::Plane | Spot::Hue => {
+                self.pull(spot, within);
+            }
             Spot::Better => {
                 if let Some(color) = self.maker.part.better(self.maker.scheme()) {
                     self.maker.set(color);
                 }
-                self.settle();
-                Act::Wear
             }
-            Spot::Free => {
-                self.maker.free();
-                Act::Wear
+            Spot::Free => self.maker.free(),
+            Spot::Undo => {
+                self.maker.undo();
             }
-            Spot::Undo => self.travel(true),
-            Spot::Redo => self.travel(false),
+            Spot::Redo => {
+                self.maker.redo();
+            }
             Spot::Cancel => return Act::Cancel,
             Spot::Save => return Act::Save,
-        };
+        }
         self.settle();
-        if worn { Act::Wear } else { act }
-    }
-
-    fn travel(&mut self, back: bool) -> Act {
-        if if back { self.maker.undo() } else { self.maker.redo() } { Act::Wear } else { Act::Shown }
+        Act::Shown
     }
 
     /// The hand is there in the plane or on the line of hues, both from 0 to 1.
@@ -274,10 +263,9 @@ impl Making {
             Spot::Hue => [x * 360.0, strong, bright],
             _ => return Act::Nothing,
         };
-        let before = self.maker.part.of(self.maker.scheme());
         self.maker.pull(hand);
         self.tell();
-        if self.maker.part.of(self.maker.scheme()) == before { Act::Shown } else { Act::Wear }
+        Act::Shown
     }
 
     pub fn let_go(&mut self) {
@@ -290,13 +278,13 @@ impl Making {
         let (plain, shift) = (mods == Mods::default(), mods == Mods::SHIFT);
         let control = |c: char, more: Mods| key == Key::Char(c) && (mods == Mods::CTRL.with(more) || mods == Mods::SUPER.with(more));
         if control('s', Mods::default()) {
-            let act = self.read();
-            return if self.problem.is_some() { act } else { Act::Save };
+            self.read();
+            return if self.problem.is_some() { Act::Shown } else { Act::Save };
         }
         if !self.types() && control('z', Mods::default()) || !self.types() && (control('z', Mods::SHIFT) || control('y', Mods::default())) {
-            let act = self.travel(control('z', Mods::default()));
+            if control('z', Mods::default()) { self.maker.undo() } else { self.maker.redo() };
             self.settle();
-            return act;
+            return Act::Shown;
         }
         let along = match key {
             Key::Named(Named::Left) => (-1, 0),
@@ -320,13 +308,16 @@ impl Making {
                 Act::Cancel
             }
             Key::Named(Named::Tab) if plain || shift => {
-                let act = self.read();
+                self.read();
                 if self.problem.is_none() {
                     self.go(if shift { -1 } else { 1 });
                 }
-                act
+                Act::Shown
             }
-            Key::Named(Named::Enter) if self.types() => self.read(),
+            Key::Named(Named::Enter) if self.types() => {
+                self.read();
+                Act::Shown
+            }
             Key::Named(Named::Enter) | Key::Char(' ') if plain && !self.types() => match self.at {
                 Spot::Plane | Spot::Hue => Act::Nothing,
                 // On to picking it.
@@ -427,9 +418,9 @@ mod tests {
         keys(&mut m, "down right");
         assert_eq!(m.state()["color"], "red");
         let before = m.state()["value"].clone();
-        assert_eq!(keys(&mut m, "enter shift+right"), Act::Wear);
+        assert_eq!(keys(&mut m, "enter shift+right"), Act::Shown);
         assert_ne!(m.state()["value"], before);
-        assert_eq!(keys(&mut m, "ctrl+z"), Act::Wear);
+        assert_eq!(keys(&mut m, "ctrl+z"), Act::Shown);
         assert_eq!(m.state()["value"], before);
         assert_eq!(keys(&mut m, "tab"), Act::Shown);
         assert_eq!(m.at, Spot::Hue);
@@ -443,11 +434,11 @@ mod tests {
         assert_eq!(m.at, Spot::Part(0));
         m.insert("#12");
         m.insert("3456");
-        assert_eq!(keys(&mut m, "enter"), Act::Wear);
+        assert_eq!(keys(&mut m, "enter"), Act::Shown);
         assert_eq!(m.maker.scheme().foreground, [0x12, 0x34, 0x56]);
         m.click(Spot::Value, (0.0, 0.0));
         m.insert("hsl(0, 100%, 50%)");
-        assert_eq!(keys(&mut m, "tab"), Act::Wear);
+        assert_eq!(keys(&mut m, "tab"), Act::Shown);
         assert_eq!(m.maker.scheme().foreground, [255, 0, 0]);
         m.click(Spot::Value, (0.0, 0.0));
         m.insert("nonsense");

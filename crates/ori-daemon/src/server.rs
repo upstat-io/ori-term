@@ -6,10 +6,10 @@ use crate::ends::Ends;
 use crate::shared::{Out, Rest, Shared};
 use crate::system::{self, FETCHES, Line, Listener, Note, Waker, private};
 use crate::wire::{Ask, Listed, PROTOCOL, ShellId, Tell, With, receive, send, unpack};
-use crate::gate;
+use crate::{LINES, fitting, gate, longest, state_of};
 use crate::views::Counts;
 use anyhow::{Context, Result, bail};
-use ori_pty::{Program, Session, Sink, Size, Source, Spec, Terminal, Variables, Writer};
+use ori_pty::{Program, give_back, Session, Sink, Size, Source, Spec, Terminal, Variables, Writer};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::Shutdown;
@@ -19,18 +19,21 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Lines that are kept of what a shell prints while nobody shows it.
-pub const LINES: usize = 10_000;
-
 type Client = Arc<Mutex<Line>>;
 
 struct Shell {
     terminal: Terminal,
     pid: Option<u32>,
     note: Note,
+    /// How many lines above the screen are kept of it while no window has it alone.
+    lines: usize,
     now: Now,
     /// The last window that had it.
     of: u64,
+    /// It runs on though the last window that shows it closes it. A window that was closed is
+    /// still there for a while, and only watches. The person has not ended a shell with that if
+    /// the window in which they typed has gone and left it running.
+    goes_on: bool,
 }
 
 enum Now {
@@ -88,6 +91,8 @@ struct State {
     wanting: HashMap<ShellId, (u64, Client)>,
     /// Those that can go on with a shell that others show as well.
     sharing: HashSet<u64>,
+    /// Those that take what comes in parts, by each line.
+    parting: HashSet<u64>,
     /// The first line of the window, for each further one.
     beside: HashMap<u64, u64>,
     /// Who waits to show a shell with whoever has it.
@@ -162,26 +167,49 @@ impl Sink for Reader {
 }
 
 impl Keeper {
-    fn new(terminal: &Terminal, pid: Option<u32>, state: &[u8], blank: bool) -> Result<Self> {
+    fn new(terminal: &Terminal, pid: Option<u32>, state: &[u8], lines: usize, blank: bool) -> Result<Self> {
         let size = terminal.size()?;
         let now = if blank { system::set_aside(terminal, size)? } else { size };
-        let mut screen = ori_vt::Terminal::new(cells(now), LINES);
-        screen.set_redrawn(cfg!(windows));
-        screen.resize(cells(now), cell(size));
-        screen.go_on(state);
+        let screen = screen_of(now, cell(size), state, lines, terminal.redraws());
         let screen = Arc::new(Mutex::new(screen));
         // Its own thread hears of the end from the program itself.
         let session = Session::over(terminal.copy()?, pid, channel().1, |writer| Reader { screen: screen.clone(), writer })?;
         Ok(Self { session, screen, size, blank })
     }
 
-    /// Stops reading, and gives all that was. What comes after that is for the next.
-    fn stop(self) -> Vec<u8> {
+    /// Stops reading, and gives all that was, to one that takes `parts` or does not. What comes
+    /// after that is for the next.
+    fn stop(self, parts: bool) -> Vec<u8> {
         self.session.stop();
         let mut screen = lock(&self.screen);
         screen.resize(cells(self.size), cell(self.size));
-        if self.blank { system::after_a_death(&mut screen, LINES) } else { screen.again(LINES) }
+        if self.blank { fitting(&mut screen, longest(parts), system::after_a_death) } else { state_of(&mut screen, parts) }
     }
+}
+
+/// One that goes on from a state, and holds so many lines above the screen.
+pub fn screen(size: Size, cell: (u16, u16), state: &[u8], lines: usize) -> ori_vt::Terminal {
+    screen_of(size, cell, state, lines, cfg!(windows))
+}
+
+/// Whether a console stands between it and its programs that can be told to clear.
+#[cfg(windows)]
+fn clears(terminal: &Terminal) -> bool {
+    terminal.clears()
+}
+
+#[cfg(unix)]
+fn clears(_: &Terminal) -> bool {
+    false
+}
+
+/// The same of a terminal that draws its screen again itself, or does not.
+fn screen_of(size: Size, cell: (u16, u16), state: &[u8], lines: usize, redraws: bool) -> ori_vt::Terminal {
+    let mut screen = ori_vt::Terminal::new(cells(size), lines);
+    screen.set_redrawn(redraws);
+    screen.resize(cells(size), cell);
+    screen.go_on(state);
+    screen
 }
 
 pub fn cells(size: Size) -> ori_vt::grid::Size {
@@ -299,6 +327,8 @@ impl Server {
             {
                 break;
             }
+            // The next may come after days, and the state of a shell is long.
+            drop(received.rest);
             next = receive(&stream).unwrap_or(None);
         }
         // Or it would still be open for a moment when the next daemon begins.
@@ -310,16 +340,19 @@ impl Server {
     fn answer(self: &Arc<Self>, id: u64, client: &Client, ask: Ask, rest: &[u8]) -> Result<()> {
         let tell = |tell: Tell| send(&lock(client), &tell, With::default());
         match ask {
-            Ask::Hello { shares, beside, .. } => {
+            Ask::Hello { shares, beside, parts, .. } => {
                 let mut state = self.state();
                 if shares {
                     state.sharing.insert(id);
+                }
+                if parts {
+                    state.parting.insert(id);
                 }
                 if let Some(first) = beside {
                     state.beside.insert(id, first);
                 }
                 drop(state);
-                tell(Tell::Hello { protocol: PROTOCOL, version: env!("CARGO_PKG_VERSION").into(), line: Some(id) })
+                tell(Tell::Hello { protocol: PROTOCOL, version: env!("CARGO_PKG_VERSION").into(), line: Some(id), clears: true, shares: true, holds: true })
             }
             Ask::Start { spec, size } => self.start(id, client, &spec, size, &unpack(rest)?),
             Ask::Yields => {
@@ -379,11 +412,27 @@ impl Server {
                 self.typed(id, rest, answer);
                 Ok(())
             }
+            Ask::Clear { screen_too } => {
+                self.clear(id, screen_too);
+                Ok(())
+            }
+            Ask::Hold { shell, lines } => {
+                self.hold(id, shell, lines);
+                Ok(())
+            }
             Ask::Read { length } => {
                 self.change(id, |shared| shared.change(|views| views.read(id, length)));
                 Ok(())
             }
             Ask::Watch { on } => {
+                if !on {
+                    let mut state = self.state();
+                    let State { shells, views, .. } = &mut *state;
+                    // The person has it back.
+                    if let Some(known) = views.get(&id).and_then(|v| shells.get_mut(&v.shell)) {
+                        known.goes_on = false;
+                    }
+                }
                 self.change(id, |shared| shared.change(|views| views.watch(id, on)));
                 Ok(())
             }
@@ -403,6 +452,17 @@ impl Server {
                 let terminal = self.state().shells.get(&shell).filter(held).map(|s| s.terminal.copy()).transpose()?;
                 // Nobody waits for an answer, and one that is just ending needs no size.
                 let _ = terminal.map(|t| t.resize(size));
+                Ok(())
+            }
+            Ask::ClearAround { shell } => {
+                #[cfg(windows)]
+                {
+                    let held = |s: &&Shell| s.now.holder() == Some(id);
+                    let terminal = self.state().shells.get(&shell).filter(held).map(|s| s.terminal.copy()).transpose()?;
+                    let _ = terminal.map(|t| t.clear());
+                }
+                #[cfg(unix)]
+                let _ = shell;
                 Ok(())
             }
             Ask::Keep => {
@@ -443,9 +503,9 @@ impl Server {
         let (program, terminal) = Program::start(spec, size, Some(variables))?;
         let shell = ShellId(self.state().number());
         let note = system::note(&self.folder, shell.0)?;
-        let (pid, handed) = (program.pid(), (terminal.copy()?, note.copy()?));
-        self.state().shells.insert(shell, Shell { terminal, pid, note, now: Now::Held(id), of: id });
-        let sent = self.hand(id, client, &Tell::Started { shell, pid }, shell, handed, &[]);
+        let (pid, redraws, clears, handed) = (program.pid(), terminal.redraws(), clears(&terminal), (terminal.copy()?, note.copy()?));
+        self.state().shells.insert(shell, Shell { terminal, pid, note, lines: LINES, now: Now::Held(id), of: id, goes_on: false });
+        let sent = self.hand(id, client, &Tell::Started { shell, pid, redraws, clears }, shell, handed, &[]);
         if sent.is_err() {
             // Nobody knows of it.
             self.state().shells.remove(&shell);
@@ -484,7 +544,12 @@ impl Server {
         if let Some(Shell { now: Now::Shared(shared), .. }) = &known {
             shared.ended(code);
         }
+        // Only then was there a copy of it here.
+        let copied = known.as_ref().is_some_and(|s| s.now.holder().is_none());
         drop((known, still));
+        if copied {
+            give_back();
+        }
         if let Some(client) = holder {
             let _ = send(&lock(&client), &Tell::Exited { shell, code }, With::default());
         }
@@ -523,7 +588,7 @@ impl Server {
         }
     }
 
-    fn take(&self, id: u64, client: &Client, shell: ShellId) -> Result<()> {
+    fn take(self: &Arc<Self>, id: u64, client: &Client, shell: ShellId) -> Result<()> {
         let keeper = {
             let mut state = self.state();
             let known = state.shells.get_mut(&shell).context("the background session no longer exists")?;
@@ -536,20 +601,30 @@ impl Server {
             }
         };
         let (blank, size) = (keeper.blank, keeper.size);
-        let shown = keeper.stop();
+        let shown = keeper.stop(self.state().parting.contains(&id));
         let mut state = self.state();
         // It may have ended meanwhile.
         let known = state.shells.get_mut(&shell).context("the background session just ended")?;
-        (known.now, known.of) = (Now::Held(id), id);
-        let (pid, handed) = (known.pid, (known.terminal.copy()?, known.note.copy()?));
+        (known.now, known.of, known.goes_on) = (Now::Held(id), id, false);
+        let (pid, redraws, clears, handed) = (known.pid, known.terminal.redraws(), clears(&known.terminal), (known.terminal.copy()?, known.note.copy()?));
         drop(state);
         if blank {
+            if cfg!(windows) && !redraws {
+                // Its programs hear nothing of a size that it has, and nobody else draws again.
+                handed.0.resize(Size { rows: size.rows.saturating_add(1), ..size })?;
+            }
             handed.0.resize(size)?;
         }
-        // If the window has left, that shows with its next message, and the shell is kept.
         self.forget();
-        let _ = self.hand(id, client, &Tell::Taken { shell, pid, size, blank }, shell, handed, &shown);
-        Ok(())
+        let sent = self.hand(id, client, &Tell::Taken { shell, pid, size, blank, redraws, clears }, shell, handed, &shown);
+        if sent.is_err() {
+            // Nobody reads it otherwise.
+            self.leave(id, shell, (!blank).then_some(&shown));
+        }
+        // This may wait for the next one for days.
+        drop(shown);
+        give_back();
+        sent
     }
 
     /// Without a state it is as its note says, and shows nothing.
@@ -562,10 +637,10 @@ impl Server {
                 known.keep(&rest)
             } else {
                 let noted = if given.is_none() { known.note.read().unwrap_or_default() } else { Vec::new() };
-                Keeper::new(&known.terminal, known.pid, given.unwrap_or(&noted), given.is_none())
+                Keeper::new(&known.terminal, known.pid, given.unwrap_or(&noted), known.lines, given.is_none())
             };
             match kept {
-                Ok(keeper) => known.now = Now::Left(keeper),
+                Ok(keeper) => (known.now, known.goes_on) = (Now::Left(keeper), true),
                 // Without a reader it would hang for ever.
                 Err(_) => drop(state.shells.remove(&shell)),
             }
@@ -585,6 +660,7 @@ impl Server {
             state.clients.remove(&id);
             state.yielding.remove(&id);
             state.sharing.remove(&id);
+            state.parting.remove(&id);
             state.views.remove(&id);
             state.handing.retain(|(window, _), _| *window != id);
             state.shells.iter().filter(|(_, s)| s.now.holder() == Some(id)).map(|(&shell, _)| shell).collect()
@@ -606,7 +682,11 @@ impl Server {
         let ((line, outs), client) = (channel::<Out>(), client.clone());
         thread::Builder::new().name("view".into()).stack_size(128 << 10).spawn(move || {
             for Out { tell, rest, handed } in outs {
-                if send(&lock(&client), &tell, With { rest: &rest, handed: handed.as_ref() }).is_err() {
+                let client = lock(&client);
+                if send(&client, &tell, With { rest: &rest, handed: handed.as_ref() }).is_err() {
+                    // It may still be there, and wait for what does not come. Now it counts as
+                    // gone, and what it showed is read on here.
+                    let _ = client.shutdown(Shutdown::Both);
                     return;
                 }
             }
@@ -635,6 +715,37 @@ impl Server {
             && *to == id
         {
             rest.typed.extend(bytes);
+        }
+    }
+
+    /// A window that has it alone has the only copy, so nothing is to be done for that one.
+    fn clear(&self, id: u64, screen_too: bool) {
+        let _still = lock(&self.moving);
+        let mut state = self.state();
+        if let Some(shared) = state.shared(id) {
+            drop(state);
+            return shared.clear(id, screen_too);
+        }
+        let Some(shell) = state.views.get(&id).map(|v| v.shell) else { return };
+        if let Some(Now::Handing(to, rest)) = state.shells.get_mut(&shell).map(|s| &mut s.now)
+            && *to == id
+        {
+            rest.cleared = Some(screen_too || rest.cleared == Some(true));
+        }
+    }
+
+    /// The window that has it alone says how much a copy holds. With others, or before them, one
+    /// can only ask for more, or it would cut what they still want.
+    fn hold(&self, id: u64, shell: ShellId, lines: usize) {
+        let mut state = self.state();
+        let window = state.window(id);
+        let alone = state.shells.get(&shell).and_then(|s| s.now.holder()).is_some_and(|h| state.window(h) == window);
+        let Some(known) = state.shells.get_mut(&shell) else { return };
+        known.lines = if alone { lines } else { known.lines.max(lines) };
+        if let Now::Shared(shared) = &known.now {
+            let (shared, lines) = (shared.clone(), known.lines);
+            drop(state);
+            shared.hold(lines);
         }
     }
 
@@ -674,15 +785,15 @@ impl Server {
             Now::Shared(shared) => shared.clone(),
             now @ Now::Left(_) => {
                 let Now::Left(keeper) = std::mem::replace(now, Now::Between) else { return None };
-                let (terminal, pid) = (known.terminal.copy(), known.pid);
+                let (terminal, pid, lines) = (known.terminal.copy(), known.pid, known.lines);
                 drop(state);
                 let (blank, size) = (keeper.blank, keeper.size);
-                let kept = keeper.stop();
+                let kept = keeper.stop(true);
                 let shared = terminal.and_then(|terminal| {
                     if blank {
                         terminal.resize(size)?;
                     }
-                    Shared::new(shell, &terminal, pid, size, &kept, |_| ())
+                    Shared::new(shell, &terminal, pid, size, &kept, lines, |_| ())
                 });
                 state = self.state();
                 match (state.shells.get_mut(&shell), shared) {
@@ -700,15 +811,16 @@ impl Server {
                 }
             }
         };
-        let State { shells, joining, views, .. } = &mut *state;
-        let known = shells.get(&shell)?;
+        let State { shells, joining, views, parting, .. } = &mut *state;
+        let known = shells.get_mut(&shell)?;
         for one in joining.remove(&shell).into_iter().flatten() {
             let Some(view) = views.get_mut(&one.id) else { continue };
             let handed = if one.watches { None } else { known.terminal.copy().ok().zip(known.note.copy().ok()) };
             let _ = view.line.send(Out { handed, ..Tell::Joined { shell, pid: known.pid }.into() });
             view.shared = Some(shared.clone());
+            known.goes_on &= one.watches;
             shared.change(|views| views.count(one.counts));
-            shared.join(one.id, view.line.clone(), |views| views.join(one.id, one.size, one.watches));
+            shared.join(one.id, view.line.clone(), parting.contains(&one.id), |views| views.join(one.id, one.size, one.watches));
         }
         None
     }
@@ -723,10 +835,10 @@ impl Server {
             bail!("nobody asked for the background session");
         }
         let holds = |s: &&mut Shell, state: &HashMap<u64, u64>| s.now.holder().is_some_and(|h| state.get(&h).copied().unwrap_or(h) == window);
-        let State { shells, beside, asked, views, .. } = &mut *state;
+        let State { shells, beside, asked, views, parting, .. } = &mut *state;
         let known = shells.get_mut(&shell).filter(|s| holds(s, beside)).context("the background session just ended")?;
         let view = views.get_mut(&by.id).context("the line is gone")?;
-        let shared = Shared::new(shell, &known.terminal, known.pid, by.size, given, |now| now.begin(by.id, view.line.clone(), by.size, by.watches, by.counts))?;
+        let shared = Shared::new(shell, &known.terminal, known.pid, by.size, given, known.lines, |now| now.begin(by.id, view.line.clone(), parting.contains(&by.id), by.size, by.watches, by.counts))?;
         asked.remove(&shell);
         (known.now, known.of) = (Now::Shared(shared.clone()), window);
         view.shared = Some(shared);
@@ -734,14 +846,25 @@ impl Server {
     }
 
     /// One of several goes, or was not one of them. `ends` if it closes the shell, which goes on
-    /// if there are others.
+    /// if there are others, or if it is to go on without any.
     fn part(self: &Arc<Self>, id: u64, ends: bool) -> bool {
         let still = lock(&self.moving);
         let mut state = self.state();
         let Some((shell, shared)) = state.views.get_mut(&id).and_then(|v| Some((v.shell, v.shared.take()?))) else { return false };
-        // One that only watches ends nothing.
-        let ends = ends && shared.may_type(id);
-        if shared.part(id) == 0 && ends {
+        let typed = shared.may_type(id);
+        let last = shared.part(id) == 0;
+        let State { shells, views, .. } = &mut *state;
+        let known = shells.get_mut(&shell).filter(|s| s.now.is(&shared));
+        // Windows close and leave in no fixed order, so it is remembered who said what.
+        let goes_on = known.is_some_and(|known| {
+            if ends {
+                known.goes_on &= !typed;
+            } else if !views.iter().any(|(id, v)| v.shared.as_ref().is_some_and(|s| Arc::ptr_eq(s, &shared)) && shared.may_type(*id)) {
+                known.goes_on = true;
+            }
+            known.goes_on
+        });
+        if last && ends && !goes_on {
             let known = state.shells.get(&shell).is_some_and(|s| s.now.is(&shared)).then(|| state.shells.remove(&shell));
             drop(state);
             shared.finish();
@@ -825,6 +948,7 @@ impl Server {
             let _ = view.line.send(Out { rest: rest.typed.into(), ..Tell::Yours.into() });
         }
         drop(state);
+        give_back();
         self.serve(shell);
     }
 }
@@ -857,7 +981,13 @@ impl State {
 impl Shell {
     /// Reads it from here on, as nobody shows it any more.
     fn keep(&self, rest: &Rest) -> Result<Keeper> {
-        let keeper = Keeper::new(&self.terminal, self.pid, &rest.state, false)?;
+        let cleared = rest.cleared.map(|screen_too| -> Result<_> {
+            let size = self.terminal.size()?;
+            let mut screen = screen_of(size, cell(size), &rest.state, self.lines, self.terminal.redraws());
+            screen.clear(screen_too);
+            Ok(state_of(&mut screen, true))
+        });
+        let keeper = Keeper::new(&self.terminal, self.pid, cleared.transpose()?.as_ref().unwrap_or(&rest.state), self.lines, false)?;
         keeper.session.writer().write(&*rest.typed);
         Ok(keeper)
     }
@@ -876,4 +1006,168 @@ fn first() -> Result<u64> {
 /// What a thread that failed was changing is whole, as nothing here changes in steps.
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use ori_pty::Host;
+
+    const SIZE: Size = Size { rows: 24, columns: 80, width: 640, height: 384 };
+
+    struct Hears(Sender<Vec<u8>>);
+
+    impl Sink for Hears {
+        fn output(&mut self, bytes: &[u8]) {
+            let _ = self.0.send(bytes.into());
+        }
+        fn exited(&mut self, _: u32) {}
+        fn state(&mut self) -> Option<Vec<u8>> {
+            Some(Vec::new())
+        }
+    }
+
+    /// A daemon, and a window that has two shells.
+    struct Scene {
+        folder: PathBuf,
+        socket: PathBuf,
+        serves: thread::JoinHandle<Result<()>>,
+        window: Daemon,
+        shell: Box<dyn Source>,
+        other: Box<dyn Source>,
+    }
+
+    fn started(window: &Daemon, script: &str) -> Box<dyn Source> {
+        let spec = Spec { command: ["/bin/sh", "-c", script].map(String::from).into(), ..Spec::default() };
+        let (hears, heard) = channel();
+        let shell = window.start(&spec, SIZE, Box::new(|_| Box::new(Hears(hears)))).unwrap();
+        heard.recv().unwrap();
+        shell
+    }
+
+    impl Scene {
+        fn new(name: &str, script: &str) -> Self {
+            let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+            let folder = checkout.join(format!(".local/test/{name}-{}", std::process::id()));
+            let socket = Daemon::socket(&folder);
+            private(&socket).unwrap();
+            let (tell, told) = channel();
+            let at = socket.clone();
+            let serves = thread::spawn(move || serve(&at, || Ok(tell.send(())?)));
+            told.recv().unwrap();
+            let window = Daemon::connect(&socket, || unreachable!()).unwrap();
+            let (shell, other) = (started(&window, script), started(&window, "echo go; exec cat"));
+            Self { folder, socket, serves, window, shell, other }
+        }
+
+        /// Another window, by its bare line.
+        fn line(&self) -> Line {
+            let line = system::connect(&self.socket).unwrap();
+            send(&line, &crate::client::hello(PROTOCOL, None), With::default()).unwrap();
+            assert!(matches!(next(&line), Tell::Hello { .. }));
+            line
+        }
+
+        /// The same, that shows the shell too and answers for it.
+        fn beside(&self) -> Line {
+            let line = self.line();
+            let shell = ShellId(self.shell.number().unwrap());
+            send(&line, &Ask::Join { shell, size: SIZE, watches: false, counts: Counts::default() }, With::default()).unwrap();
+            while !matches!(next(&line), Tell::Again { .. }) {}
+            send(&line, &Ask::Typed { answer: false }, With { rest: b"one\n", handed: None }).unwrap();
+            while !matches!(next(&line), Tell::Answers { on: true }) {}
+            line
+        }
+
+        /// Waits until the shells are so.
+        fn until(&self, is: impl Fn(&[Listed]) -> bool) {
+            let begun = std::time::Instant::now();
+            while !is(&self.window.list().unwrap().0) {
+                assert!(begun.elapsed().as_secs() < 60, "nobody has the shell");
+                thread::yield_now();
+            }
+        }
+
+        fn end(self) {
+            let other = self.other.number();
+            // The other shell of the window has noticed nothing.
+            assert!(self.window.list().unwrap().0.iter().any(|s| Some(s.shell.0) == other && s.held));
+            drop((self.shell, self.other, self.window));
+            self.serves.join().unwrap().unwrap();
+            std::fs::remove_dir_all(self.folder).unwrap();
+        }
+    }
+
+    fn next(line: &Line) -> Tell {
+        receive::<Tell>(line).unwrap().unwrap().message.unwrap()
+    }
+
+    #[test]
+    fn a_program_goes_on_though_one_of_its_windows_takes_nothing_more() {
+        // Much more than a terminal holds.
+        let mut scene = Scene::new("deaf", "stty -echo; echo go; read a; read b; seq 1 100000");
+        let deaf = scene.beside();
+        deaf.shutdown(Shutdown::Read).unwrap();
+        scene.shell.writer().write("two\n");
+        let shell = std::mem::replace(&mut scene.shell, started(&scene.window, "echo go; exec cat"));
+        let number = shell.number().unwrap();
+        assert!(shell.leave(&mut Vec::new));
+        scene.until(|all| all.iter().all(|s| s.shell.0 != number));
+        scene.end();
+    }
+
+    #[test]
+    fn a_shell_comes_back_from_a_window_that_cannot_be_given_it() {
+        let mut scene = Scene::new("alone", "stty -echo; echo go; read a; read b; echo $a $b; exec cat");
+        let deaf = scene.beside();
+        // The next that it is told is that it has the shell alone.
+        deaf.shutdown(Shutdown::Read).unwrap();
+        let shell = std::mem::replace(&mut scene.shell, started(&scene.window, "echo go; exec cat"));
+        let number = shell.number().unwrap();
+        assert!(shell.leave(&mut Vec::new));
+        scene.until(|all| all.iter().any(|s| s.shell.0 == number && !s.held));
+        let (hears, heard) = channel();
+        let again = scene.window.take(number, Box::new(|_, _| Box::new(Hears(hears)))).unwrap();
+        again.writer().write("two\n");
+        let mut all = Vec::new();
+        while !String::from_utf8_lossy(&all).contains("one two") {
+            all.extend(heard.recv_timeout(std::time::Duration::from_secs(60)).unwrap());
+        }
+        drop(again);
+        scene.end();
+    }
+
+    #[test]
+    fn a_shell_that_cannot_be_taken_up_is_there_for_the_next() {
+        let scene = Scene::new("taken", "echo go; exec cat");
+        let [id, mark] = [0; 2].map(|_| {
+            let shell = started(&scene.window, "echo go; exec cat");
+            let id = shell.number().unwrap();
+            assert!(shell.leave(&mut Vec::new));
+            id
+        });
+        let deaf = scene.line();
+        deaf.shutdown(Shutdown::Read).unwrap();
+        send(&deaf, &Ask::Take { shell: ShellId(id) }, With::default()).unwrap();
+        // Either it hangs up over this, or it takes what is said next. So it has seen to it.
+        let _ = send(&deaf, &Ask::End { shell: ShellId(mark) }, With::default());
+        let begun = std::time::Instant::now();
+        while !has_hung_up(&deaf) && scene.window.list().unwrap().0.iter().any(|s| s.shell.0 == mark) {
+            assert!(begun.elapsed().as_secs() < 60, "it does not answer");
+        }
+        scene.until(|all| all.iter().any(|s| s.shell.0 == id && !s.held));
+        let (hears, heard) = channel();
+        let again = scene.window.take(id, Box::new(|_, _| Box::new(Hears(hears)))).unwrap();
+        again.writer().write("still\n");
+        assert!(heard.recv_timeout(std::time::Duration::from_secs(60)).is_ok());
+        drop((again, deaf));
+        // It is still there if the line was hung up first.
+        drop(scene.window.take(mark, Box::new(|_, _| Box::new(Hears(channel().0)))));
+        scene.end();
+    }
+
+    /// Whether the other side takes nothing any more.
+    fn has_hung_up(line: &Line) -> bool {
+        send(line, &Ask::Yields, With::default()).is_err()
+    }
 }

@@ -9,14 +9,16 @@ use ori_render::capture::Shot;
 use ori_render::effect::{Effects, Given, Stage, Through};
 use ori_render::gpu::{Gpu, Renderer};
 use ori_render::quad::{Quad, Rect};
+use ori_render::software::{Bands, Past};
 use ori_render::text::Text;
-use ori_render::{software, wgpu};
+use ori_render::wgpu;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use winit::event_loop::OwnedDisplayHandle;
-use winit::raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
+use winit::raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle, WindowHandle};
 use winit::window::Window;
 
 pub struct Graphics {
@@ -40,6 +42,13 @@ pub struct Layer<'a> {
     pub given: &'a Given,
 }
 
+/// Whether a driver is being started. The app hears only later what came of it.
+static STARTING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_starting() -> bool {
+    STARTING.load(Ordering::Relaxed)
+}
+
 /// A driver that fails again sooner than this is left alone.
 const PROVEN: Duration = Duration::from_secs(60);
 
@@ -58,14 +67,20 @@ impl std::fmt::Debug for Started {
 
 pub enum Canvas {
     Gpu(Surface),
-    Cpu(softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>),
+    Cpu(Processor),
+}
+
+pub struct Processor {
+    surface: softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>,
+    past: Past,
 }
 
 impl Canvas {
     pub fn on_cpu(display: OwnedDisplayHandle, window: &Arc<Window>) -> Result<Self> {
         let failed = |e: softbuffer::SoftBufferError| anyhow!("drawing without the GPU: {e}");
         let context = softbuffer::Context::new(display).map_err(failed)?;
-        Ok(Self::Cpu(softbuffer::Surface::new(&context, window.clone()).map_err(failed)?))
+        let surface = softbuffer::Surface::new(&context, window.clone()).map_err(failed)?;
+        Ok(Self::Cpu(Processor { surface, past: Past::default() }))
     }
 
     /// The processor's follows the window by itself.
@@ -75,23 +90,29 @@ impl Canvas {
         }
     }
 
-    pub fn show(&mut self, graphics: Option<&mut Graphics>, window: &Window, text: &mut Text, quads: &[Quad], layer: Option<Layer>) -> Shown {
+    /// `lines` says where the first line of text begins and how tall each is, as text that
+    /// scrolls is moved and not drawn again.
+    pub fn show(&mut self, graphics: Option<&mut Graphics>, window: &Window, text: &mut Text, quads: &[Quad], lines: (i32, i32), layer: Option<Layer>) -> Shown {
         match (self, graphics) {
             (Self::Gpu(surface), Some(graphics)) => graphics.show(surface, window, text, quads, layer),
             (Self::Gpu(_), None) => Shown::Later,
-            (Self::Cpu(surface), _) => {
+            (Self::Cpu(Processor { surface, past }), _) => {
                 let size = window.inner_size();
                 let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return Shown::Later };
                 let mut show = || {
                     surface.resize(width, height)?;
                     let mut pixels = surface.buffer_mut()?;
-                    software::draw(&mut pixels, size.into(), text, quads);
+                    let age = pixels.age();
+                    past.draw(&mut pixels, age, Bands::of(size.into(), lines, quads, text.generation()), text, quads);
                     window.pre_present_notify();
+                    // Always all of it: X11 without a compositor forgets what was covered, and
+                    // tells no more than that the window is to be drawn.
                     pixels.present()
                 };
                 match show() {
                     Ok(()) => Shown::Yes,
                     Err(error) => {
+                        past.forget();
                         eprintln!("ori-term: Could not use the GPU: {error}. The app will draw with the CPU instead, which is slower.");
                         Shown::Later
                     }
@@ -110,15 +131,65 @@ pub struct Surface {
     /// How often in a row it could not be drawn on.
     refused: u32,
     /// Whether the desktop can show what is behind the window.
-    clear: bool,
-    /// Nothing has been shown on it yet.
-    fresh: bool,
+    clear: Clear,
+    /// Whether that was wanted when it was last asked for, and whether it is so.
+    wanted: bool,
+    through: Shows,
+    /// So many pictures are still to be shown before what the processor drew goes.
+    fresh: u8,
 }
+
+/// On a Mac the processor's picture is a layer of its own. If that went before the first picture
+/// of the GPU is seen, there would be nothing for a moment, so it goes with the second.
+const FRESH: u8 = if cfg!(target_os = "macos") { 2 } else { 1 };
 
 impl Surface {
     /// Whether what is drawn half through shows what is behind the window.
     pub fn is_see_through(&self) -> bool {
-        self.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied
+        self.through == Shows::Yes
+    }
+
+    /// The same with the reason. None if it is not wanted or was not asked for yet.
+    pub fn through(&self) -> Option<Shows> {
+        self.wanted.then_some(self.through)
+    }
+}
+
+/// Whether what is behind a window shows through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shows {
+    Yes,
+    /// It would if the window were opened now.
+    Anew,
+    No,
+}
+
+/// How a window comes to show what is behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clear {
+    Never,
+    /// The driver offers it and has to be told.
+    Told,
+    /// The driver hands on how much each pixel covers without a word, and the desktop goes by
+    /// that if the window was made for it.
+    Anyway(RawWindowHandle),
+    /// The driver offers it only to windows that were made for it, and this one may not be.
+    Made(RawWindowHandle),
+}
+
+impl Clear {
+    /// The drawing library says of OpenGL that it can never do this, without asking. With Mesa's
+    /// it does. Of others that is not known, and a window that is solid is better than one
+    /// whose ground only turns dark.
+    fn of(modes: &[wgpu::CompositeAlphaMode], driver: &wgpu::AdapterInfo, window: Option<RawWindowHandle>) -> Self {
+        if modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+            return Self::Told;
+        }
+        match (window, driver.backend) {
+            (Some(window), wgpu::Backend::Gl) if cfg!(target_os = "linux") && driver.driver_info.contains("Mesa") => Self::Anyway(window),
+            (Some(window), wgpu::Backend::Vulkan) => Self::Made(window),
+            _ => Self::Never,
+        }
     }
 }
 
@@ -133,7 +204,12 @@ pub enum Shown {
 impl Graphics {
     /// Starts the driver and tells when that is done, and when it fails later.
     pub fn start(display: OwnedDisplayHandle, window: Arc<Window>, failed: impl Fn() + Clone + Send + Sync + 'static, tell: impl FnOnce(Started) + Send + 'static) -> Result<()> {
-        let run = move || tell(Started(Self::new((&display, &window), failed)));
+        STARTING.store(true, Ordering::Relaxed);
+        let run = move || {
+            let started = Started(Self::new((&display, &window), failed));
+            STARTING.store(false, Ordering::Relaxed);
+            tell(started);
+        };
         if system::DRAWS_ANYWHERE {
             std::thread::Builder::new().name("graphics".into()).spawn(run)?;
         } else {
@@ -174,7 +250,8 @@ impl Graphics {
         options.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         let instance = wgpu::Instance::new(options);
         let surface = instance.create_surface(Anywhere(window.clone()))?;
-        let gpu = Gpu::new(&instance, Some(&surface), failed)?;
+        let mut gpu = Gpu::new(&instance, Some(&surface), failed)?;
+        gpu.direct = system::direct(&gpu.device);
         Ok((instance, surface, gpu))
     }
 
@@ -195,14 +272,27 @@ impl Graphics {
         config.present_mode = if modes.contains(&wgpu::PresentMode::Mailbox) { wgpu::PresentMode::Mailbox } else { wgpu::PresentMode::Fifo };
         config.desired_maximum_frame_latency = 1;
         surface.configure(&self.gpu.device, &config);
-        let clear = can.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied);
-        Ok(Surface { surface, config, refused: 0, clear, fresh: true })
+        let clear = Clear::of(&can.alpha_modes, &self.gpu.adapter.get_info(), window.window_handle().ok().map(|h| h.as_raw()));
+        Ok(Surface { surface, config, refused: 0, clear, wanted: false, through: Shows::No, fresh: FRESH })
     }
 
     /// Has what is behind the window show through, or not. That costs the desktop work, so
     /// it is on only while it is wanted.
     pub fn let_through(&self, surface: &mut Surface, on: bool) {
-        let mode = if on && surface.clear { wgpu::CompositeAlphaMode::PreMultiplied } else { wgpu::CompositeAlphaMode::Auto };
+        // This is said for every picture, and the answer may be a question to the desktop.
+        if surface.wanted == on {
+            return;
+        }
+        surface.wanted = on;
+        surface.through = match surface.clear {
+            _ if !on => Shows::No,
+            Clear::Never => Shows::No,
+            Clear::Told => Shows::Yes,
+            Clear::Anyway(window) => system::mixes(window),
+            // The driver has refused this one, whatever the desktop says.
+            Clear::Made(window) => if system::mixes(window) == Shows::Anew { Shows::Anew } else { Shows::No },
+        };
+        let mode = if surface.is_see_through() && surface.clear == Clear::Told { wgpu::CompositeAlphaMode::PreMultiplied } else { wgpu::CompositeAlphaMode::Auto };
         if surface.config.alpha_mode != mode {
             surface.config.alpha_mode = mode;
             surface.surface.configure(&self.gpu.device, &surface.config);
@@ -257,11 +347,15 @@ impl Graphics {
         }
         window.pre_present_notify();
         self.gpu.queue.present(frame);
-        if std::mem::take(&mut surface.fresh) {
-            system::taken_over(window);
-        }
         if stale {
             surface.surface.configure(&self.gpu.device, &surface.config);
+        }
+        if surface.fresh > 0 {
+            surface.fresh -= 1;
+            if surface.fresh > 0 {
+                return Shown::Again;
+            }
+            system::taken_over(window);
         }
         Shown::Yes
     }
@@ -279,5 +373,33 @@ impl HasWindowHandle for Anywhere {
 impl HasDisplayHandle for Anywhere {
     fn display_handle(&self) -> std::result::Result<DisplayHandle<'_>, HandleError> {
         self.0.display_handle()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::ptr::NonNull;
+    use wgpu::{AdapterInfo, Backend, CompositeAlphaMode, DeviceType};
+    use winit::raw_window_handle::WaylandWindowHandle;
+
+    #[test]
+    fn a_window_is_see_through_only_where_that_is_known() {
+        let window = RawWindowHandle::Wayland(WaylandWindowHandle::new(NonNull::dangling()));
+        let driver = |backend, says: &str| {
+            let mut info = AdapterInfo::new(DeviceType::Other, backend);
+            info.driver_info = says.into();
+            info
+        };
+        let clear = |modes: &[_], driver| Clear::of(modes, &driver, Some(window));
+        let solid = [CompositeAlphaMode::Opaque];
+
+        let mesa = "OpenGL ES 3.2 Mesa 26.2.8";
+        assert_eq!(clear(&solid, driver(Backend::Gl, mesa)), Clear::Anyway(window));
+        assert_eq!(clear(&solid, driver(Backend::Gl, "OpenGL ES 3.2 NVIDIA 620.85.02")), Clear::Never);
+        // Vulkan is asked and believed, whoever made the driver.
+        assert_eq!(clear(&solid, driver(Backend::Vulkan, mesa)), Clear::Made(window));
+        assert_eq!(clear(&solid, driver(Backend::Metal, "")), Clear::Never);
+        assert_eq!(clear(&[CompositeAlphaMode::Opaque, CompositeAlphaMode::PreMultiplied], driver(Backend::Vulkan, mesa)), Clear::Told);
     }
 }

@@ -60,7 +60,7 @@ impl App {
         let gives = gives && !self.is_finding(at);
         let Some(pane) = self.pointing.follower.moved(was, left, to, gives) else { return };
         if self.current(at) != Some(pane) && self.session.focus_pane(pane).is_ok() {
-            self.settle(event_loop);
+            self.settle_chosen(event_loop);
         }
     }
 

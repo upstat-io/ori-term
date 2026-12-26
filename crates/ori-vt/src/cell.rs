@@ -6,8 +6,8 @@
 
 use crate::line::{Bit, Facts, Stature};
 use crate::loaded::Loaded;
-use crate::parser::first_character;
-use crate::width::alone_beyond_ascii;
+use crate::parser::{TOP, first_character};
+use crate::width::{alone, alone_beyond_ascii};
 pub use crate::line::{Hyperlink, LineSize, Mark};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
@@ -248,7 +248,7 @@ pub struct Pen {
 }
 
 impl Pen {
-    fn is_plain(&self) -> bool {
+    pub(crate) fn is_plain(&self) -> bool {
         self.fg == Color::DEFAULT && self.bg == Color::DEFAULT && self.flags.style() == Flags(0) && !self.needs_extra()
     }
 
@@ -381,34 +381,137 @@ pub(crate) struct Run {
 /// So many letters of ASCII are worth being put apart from what is around them.
 pub(crate) const LONG: usize = 24;
 
-enum Part<'a> {
-    Letters(&'a [u8]),
-    One(char, bool),
+/// Where the characters of a run go, each if there is room for it.
+trait Room {
+    fn narrow(&mut self, ch: char) -> bool;
+    fn wide(&mut self, ch: char) -> bool;
+    /// As many of these as there is room for. Returns how many that were.
+    fn letters(&mut self, letters: &[u8]) -> usize;
 }
 
-/// Tells of the characters at the start of a text that join nothing, those of ASCII together and
-/// of all others whether they are wide, as long as there is room and up to many letters of ASCII.
-#[inline(always)]
-fn run_of<const WIDE: bool>(text: &[u8], room: usize, mut tell: impl FnMut(Part)) -> Run {
-    let (mut rest, mut columns, mut last) = (text, 0, ' ');
-    while let Some(&first) = rest.first() {
-        if first < 0x80 {
-            let count = rest.iter().take(LONG.min(room - columns)).take_while(|b| **b < 0x80).count();
-            let (letters, more) = rest.split_at(count);
-            let Some(&letter) = letters.last().filter(|_| count < LONG) else { break };
-            tell(Part::Letters(letters));
-            (rest, columns, last) = (more, columns + count, letter as char);
-            continue;
-        }
-        let Some((ch, length)) = first_character(rest) else { break };
-        let width = alone_beyond_ascii::<WIDE>(ch);
-        if width == 0 || columns + width > room {
-            break;
-        }
-        tell(Part::One(ch, width == 2));
-        (rest, columns, last) = (&rest[length..], columns + width, ch);
+/// So many columns, to know what goes into them before anything is written.
+impl Room for usize {
+    #[inline(always)]
+    fn narrow(&mut self, _: char) -> bool {
+        self.checked_sub(1).map(|left| *self = left).is_some()
     }
-    Run { columns, bytes: text.len() - rest.len(), last }
+
+    #[inline(always)]
+    fn wide(&mut self, _: char) -> bool {
+        self.checked_sub(2).map(|left| *self = left).is_some()
+    }
+
+    #[inline(always)]
+    fn letters(&mut self, letters: &[u8]) -> usize {
+        let count = letters.len().min(*self);
+        *self -= count;
+        count
+    }
+}
+
+/// Cells that need only their characters.
+impl Room for &mut [Cell] {
+    #[inline(always)]
+    fn narrow(&mut self, ch: char) -> bool {
+        self.split_off_first_mut().map(|one| one.ch = ch).is_some()
+    }
+
+    #[inline(always)]
+    fn wide(&mut self, ch: char) -> bool {
+        let Some([one, other]) = self.split_off_mut(..2) else { return false };
+        one.ch = ch;
+        one.flags = one.flags.with(Flags::WIDE);
+        other.flags = other.flags.with(Flags::SPACER);
+        true
+    }
+
+    #[inline(always)]
+    fn letters(&mut self, letters: &[u8]) -> usize {
+        let count = letters.len().min(self.len());
+        let cells = self.split_off_mut(..count).unwrap_or_default();
+        cells.iter_mut().zip(letters).for_each(|(cell, b)| cell.ch = *b as char);
+        count
+    }
+}
+
+/// Puts the characters at the start of a text that join nothing where they go, as long as there
+/// is room and up to many letters of ASCII. Returns how many bytes that were.
+///
+/// Words and signs of all lengths alternate in most text, so there is one loop for all, in which
+/// each character is told and read from four bytes at once. Each length goes on by itself, as
+/// what they have in common would cost another step for it.
+#[inline(always)]
+fn run_of<const WIDE: bool>(text: &[u8], room: &mut impl Room) -> usize {
+    let mut rest = text;
+    loop {
+        if let Some(four) = rest.first_chunk() {
+            let four = u32::from_le_bytes(*four);
+            if four & 0x80 == 0 {
+                if let Some(eight) = rest.first_chunk() && u64::from_le_bytes(*eight) & TOP == 0 {
+                    let count = rest.iter().take(LONG).take_while(|b| **b < 0x80).count();
+                    let done = if count < LONG { room.letters(&rest[..count]) } else { 0 };
+                    if done > 0 {
+                        rest = &rest[done..];
+                        continue;
+                    }
+                } else if room.narrow(four as u8 as char) {
+                    rest = &rest[1..];
+                    continue;
+                }
+                break;
+            }
+            if four & 0xc0e0 == 0x80c0 {
+                if put_code::<WIDE>((four & 0x1f) << 6 | four >> 8 & 0x3f, room) {
+                    rest = &rest[2..];
+                    continue;
+                }
+                break;
+            }
+            // Three bytes whose first five bits are zeros have room in two, and are no character.
+            if four & 0xc0_c0f0 == 0x80_80e0 && four & 0x200f != 0 {
+                if put_code::<WIDE>((four & 0xf) << 12 | four >> 2 & 0xfc0 | four >> 16 & 0x3f, room) {
+                    rest = &rest[3..];
+                    continue;
+                }
+                break;
+            }
+        }
+        match any_alone::<WIDE>(rest) {
+            Some((ch, columns)) if put(ch, columns, room) => rest = &rest[ch.len_utf8()..],
+            _ => break,
+        }
+    }
+    text.len() - rest.len()
+}
+
+/// Puts one character of two or three bytes.
+#[inline(always)]
+fn put_code<const WIDE: bool>(code: u32, room: &mut impl Room) -> bool {
+    char::from_u32(code).is_some_and(|ch| put(ch, alone_beyond_ascii::<WIDE>(ch), room))
+}
+
+/// Puts one character, if it joins nothing and there is room for it.
+#[inline(always)]
+fn put(ch: char, columns: usize, room: &mut impl Room) -> bool {
+    match columns {
+        0 => false,
+        1 => room.narrow(ch),
+        _ => room.wide(ch),
+    }
+}
+
+/// The first character of any text and its columns, for the last bytes of one and for characters
+/// of four.
+#[cold]
+#[inline(never)]
+fn any_alone<const WIDE: bool>(text: &[u8]) -> Option<(char, usize)> {
+    first_character(text).map(|(ch, _)| (ch, alone::<WIDE>(ch)))
+}
+
+/// The last character of a text that is whole.
+fn last_character(text: &[u8]) -> char {
+    let start = text.iter().rposition(|b| b & 0xc0 != 0x80).unwrap_or(0);
+    first_character(&text[start..]).map_or(' ', |(ch, _)| ch)
 }
 
 /// Writes letters that are alike in all else. Apart from what makes the cell, so that it
@@ -456,7 +559,19 @@ impl Row {
     }
 
     /// Empties the row, keeping its storage.
+    #[inline]
     pub(crate) fn clear(&mut self, blank: Cell) {
+        // Nearly every row of output, and each one that scrolls is cleared.
+        if self.extras.capacity() == 0 && blank.is_blank() {
+            self.cells[..self.occupied].fill(blank);
+            (self.occupied, self.holds, self.turned, self.facts) = (0, Holds::Ascii, false, Facts::default());
+        } else {
+            self.clear_all(blank);
+        }
+    }
+
+    #[inline(never)]
+    fn clear_all(&mut self, blank: Cell) {
         if blank.is_blank() {
             self.cells[..self.occupied].fill(blank);
             (self.occupied, self.holds) = (0, Holds::Ascii);
@@ -529,28 +644,22 @@ impl Row {
         // other the last column has to be known before anything is written, as half of a wide
         // character may be left over.
         let ready = self.is_ready(start, pen);
-        let room = if ready { columns.len() } else { run_of::<WIDE>(text, columns.len(), |_| ()).columns };
+        let mut most = columns.len();
         if ready {
             self.holds = self.holds.with_more();
         } else {
-            let cell = self.prepare(start, start + room, ' ', pen);
-            self.cells[start..start + room].fill(cell);
+            let mut left = most;
+            run_of::<WIDE>(text, &mut left);
+            most -= left;
+            let cell = self.prepare(start, start + most, ' ', pen);
+            self.cells[start..start + most].fill(cell);
         }
-        let mut cells = self.cells[start..start + room].iter_mut();
-        let run = run_of::<WIDE>(text, room, |part| match part {
-            Part::Letters(letters) => letters.iter().zip(cells.by_ref()).for_each(|(b, cell)| cell.ch = *b as char),
-            Part::One(ch, wide) => {
-                let Some(one) = cells.next() else { return };
-                one.ch = ch;
-                if wide && let Some(other) = cells.next() {
-                    one.flags = one.flags.with(Flags::WIDE);
-                    other.flags = other.flags.with(Flags::SPACER);
-                }
-            }
-        });
-        self.occupy(start + run.columns);
-        self.wrapped &= start + run.columns < self.cells.len();
-        run
+        let mut cells = &mut self.cells[start..start + most];
+        let bytes = run_of::<WIDE>(text, &mut cells);
+        let columns = most - cells.len();
+        self.occupy(start + columns);
+        self.wrapped &= start + columns < self.cells.len();
+        Run { columns, bytes, last: last_character(&text[..bytes]) }
     }
 
     /// Writes the same narrow character to a range of columns.
@@ -876,7 +985,8 @@ mod tests {
         let single = (0..60_000).filter(|&i| Color::either(pair(i).0, pair(i).1) == pair(i).1).count();
         assert!(single >= 60_000 - PAIRS.len());
         assert_eq!(first.kind(), ColorKind::Either { light: pair(9).0, dark: pair(9).1 });
-        assert_eq!(size_of_val(&PAIRS), 48 << 10);
+        // A lock takes 4 bytes more on a Mac.
+        assert_eq!(size_of_val(&PAIRS), if cfg!(target_os = "macos") { 64 << 10 } else { 48 << 10 });
     }
 
     #[test]
@@ -888,6 +998,39 @@ mod tests {
             let expected = if column == 2 { "abx" } else { "ab x" };
             assert_eq!(r.text(0..8), expected);
             assert!(r.cells().iter().all(|c| !c.flags.has(Flags::WIDE) && !c.flags.has(Flags::SPACER)));
+        }
+    }
+
+    /// All orders of pieces of every length, with room for some of it and for all: what is written,
+    /// and what is only counted, is what reading one character after the other says.
+    #[test]
+    fn a_run_is_what_its_characters_are_one_by_one() {
+        let pieces: [&[u8]; 14] = [
+            b"a", b"seven..", b"eight...", &[b'x'; LONG], "\u{fc}".as_bytes(), "\u{436}".as_bytes(), "\u{6f22}".as_bytes(), "\u{304b}".as_bytes(), "\u{20000}".as_bytes(),
+            "\u{301}".as_bytes(), "\u{1f468}".as_bytes(), b"\xe0\x81\x81", b"\xed\xa0\x80", b"\xe6\xbc",
+        ];
+        for order in 0..14 * 14 * 14 {
+            let text = [order / 14 / 14, order / 14 % 14, order % 14].map(|piece| pieces[piece]).concat();
+            for most in [0, 1, 2, 3, 8, 9, 40, 80] {
+                let (mut at, mut known) = (0, Vec::new());
+                while let Some((ch, length)) = first_character(&text[at..]) {
+                    let columns = alone::<false>(ch);
+                    let many = ch.is_ascii() && text[at..].iter().take(LONG).filter(|b| b.is_ascii()).count() == LONG;
+                    if columns == 0 || known.len() + columns > most || many {
+                        break;
+                    }
+                    known.push((ch, if columns == 2 { Flags::WIDE } else { Flags(0) }));
+                    known.extend((columns == 2).then_some((' ', Flags::SPACER)));
+                    at += length;
+                }
+                let (mut left, mut row) = (most, Row::new(most, Cell::default()));
+                assert_eq!((run_of::<false>(&text, &mut left), most - left), (at, known.len()), "{text:x?} in {most}");
+                let run = row.write_alone::<false>(0..most, &text, &Pen::default());
+                assert_eq!((run.bytes, run.columns), (at, known.len()), "{text:x?} in {most}");
+                assert!(row.cells[..run.columns].iter().map(|c| (c.ch, c.flags)).eq(known.iter().copied()), "{text:x?} in {most}");
+                let last = known.iter().rfind(|(_, flags)| *flags != Flags::SPACER).map_or(' ', |(ch, _)| *ch);
+                assert_eq!(run.last, last, "{text:x?} in {most}");
+            }
         }
     }
 

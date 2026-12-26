@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn an_effect_hears_of_a_cursor_as_thick_as_the_person_wants_it() {
-        let cells = Cells { size: 15.0, width: 9, height: 20, baseline: 15, light: 1, underline: 17, strike: 10 };
+        let cells = Cells { size: 15.0, width: 9, height: 20, baseline: 15, light: 1, underline: 17, under: 1, strike: 10 };
         for (thick, wide, tall) in [(0, 2, 2), (1, 1, 1), (4, 4, 4), (50, 9, 20)] {
             let all = [CursorShape::Block, CursorShape::Bar, CursorShape::Underline].map(|c| shape(c, &cells, thick));
             assert_eq!(all, [(0, 9, 20), (2, wide, 20), (3, 9, tall)], "{thick}");

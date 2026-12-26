@@ -7,7 +7,7 @@ use crate::giving::{Giving, Hears};
 use crate::system::{Carrier, Carry, Gift, Pointer, SurfaceId};
 use crate::window::{Hold, Under, Window};
 use anyhow::Result;
-use ori_mux::{Axis, ContentId, Part, Place, Rect, Refusal, Session, Spot, View, WindowId};
+use ori_mux::{Axis, ContentId, Part, Place, Rect, Refusal, Session, Spot, TabId, View, WindowId};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::CursorIcon;
 
 /// How far the pointer moves, in logical pixels, before a press is a drag.
-const THRESHOLD: f64 = 8.0;
+pub const THRESHOLD: f64 = 8.0;
 /// How much of the first tab in sight stands for the tabs before it.
 const EDGE: f64 = 12.0;
 
@@ -238,7 +238,7 @@ impl App {
             let window = &self.windows[over];
             let index = View { window: id, bar, along: window.room().along(), tabs: &tabs, frame: window.frame() }.index(x, y);
             let index = match end {
-                Some(_) if before == now => return self.point(None, None),
+                Some(_) if before == now => return self.show_held(None, None, Some((id, tab))),
                 Some((_, (shown, onwards))) => {
                     let own = self.session.window(id).and_then(|w| w.tabs().iter().position(|t| t.id() == tab));
                     let to = turned(tabs.len() + usize::from(own.is_none()), &shown, onwards);
@@ -255,7 +255,7 @@ impl App {
             if moved || hidden {
                 self.settle(event_loop);
             }
-            return self.point(None, None);
+            return self.show_held(None, None, Some((id, tab)));
         }
         // Found on a copy. Over the middle of a pane it stays the window it is; to put
         // it home first and pull it out again would open one for every movement.
@@ -317,13 +317,20 @@ impl App {
     }
 
     fn point(&mut self, place: Option<Place>, outline: Option<(WindowId, Rect)>) {
+        self.show_held(place, outline, None);
+    }
+
+    /// Shows where letting go would put what is dragged: an outline, or the tab in the bar of
+    /// a window that it already is.
+    fn show_held(&mut self, place: Option<Place>, outline: Option<(WindowId, Rect)>, tab: Option<(WindowId, TabId)>) {
         if let Some(drag) = &mut self.carrying.drag {
             drag.place = place;
         }
         for window in &mut self.windows {
             let mark = outline.filter(|o| o.0 == window.id).map(|o| o.1);
-            if window.mark != mark {
-                window.mark = mark;
+            let held = tab.filter(|t| t.0 == window.id).map(|t| t.1);
+            if (window.mark, window.held) != (mark, held) {
+                (window.mark, window.held) = (mark, held);
                 window.refresh();
             }
         }

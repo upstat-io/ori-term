@@ -195,7 +195,7 @@ mod tests {
             (Icon::Frame, &[7.0, 11.0], 1, true),
             (Icon::Dot, &[4.0, 6.0], 1, true),
             (Icon::Arrow, &[9.0], 1, true),
-            (Icon::Cross, &[7.0], 1, true),
+            (Icon::Cross, &[7.0, 10.0, 11.0], 1, true),
             (Icon::Up, &[9.0], 1, true),
             (Icon::Down, &[9.0], 1, true),
             (Icon::Split, &[11.0], 1, true),

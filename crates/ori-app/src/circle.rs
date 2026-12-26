@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// How many modules the largest circle has. Whoever makes it smaller writes that here.
-const LARGEST: usize = 56;
+const LARGEST: usize = 55;
 
 type Graph = BTreeMap<String, BTreeSet<String>>;
 

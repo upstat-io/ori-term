@@ -1,9 +1,9 @@
 //! What the settings screen looks like.
 
 use super::keys::Row;
-use super::pages::{OPEN, beside, elsewhere, headings, help, is_filed, meaning, name_of, named, shown};
+use super::pages::{OPEN, beside, headings, help, is_filed, meaning, name_of, named, shown};
 use super::values::{items, written};
-use super::{Awaited, CANCEL, FILE, Part, SAVE, Screen, Spot, label, preview, tool};
+use super::{Awaited, CANCEL, FILE, Part, REVERT, SAVE, Screen, Spot, label, preview, tool};
 use crate::chrome::Area;
 use crate::theme::Chrome;
 use ori_core::Kind;
@@ -55,7 +55,7 @@ impl Screen {
         };
         let shown = self.profile.as_deref().map_or("Global".into(), |p| format!("Profile: {p}"));
         let title = View::text(title.to_uppercase(), 18.0, c.text_bright).bold().length(Length::Share(1.0));
-        let title = View::row(vec![title, self.opener(&pen, Spot::Profile, &shown).length(Length::Fixed(190.0_f64.min(room * 0.45)))]).gap(12.0).length(Length::Fixed(32.0));
+        let title = View::row(vec![title, self.opener(&pen, Spot::Profile, &shown).length(Length::Fixed(190.0_f64.min(room * 0.45))), self.sign(&pen, Spot::Close, Icon::Cross)]).gap(12.0).length(Length::Fixed(32.0));
         let head = View::column(vec![title]).padding([14.0, PADDING, 12.0, PADDING]);
         let part = self.part();
         let mut rows = Vec::new();
@@ -92,7 +92,10 @@ impl Screen {
         }
         main.push(View::scroll(body, self.offset, reveal).barred(c.border_strong).length(Length::Share(1.0)));
         if let Some(problem) = &self.facts.problem {
-            main.push(View::text(problem.clone(), SMALL, c.danger).padding([0.0, PADDING, 0.0, PADDING]).borders([border(1.0, c.border), None, None, None]).length(Length::Fixed(26.0)));
+            // The reason stands at its end, often after a long path.
+            let lines = wrapped(problem, room, |t| ruler.wide(t, SMALL)).into_iter().take(4).map(|l| View::text(l, SMALL, c.danger).length(Length::Fixed(17.0))).collect::<Vec<_>>();
+            let high = lines.len() as f64 * 17.0 + 9.0;
+            main.push(View::column(lines).padding([4.0, PADDING, 4.0, PADDING]).borders([border(1.0, c.border), None, None, None]).length(Length::Fixed(high)));
         }
         main.push(self.footer(&pen, room));
         let main = View::column(main).length(Length::Share(1.0));
@@ -130,6 +133,13 @@ impl Screen {
         let label = View::text(text, 12.0, c.base).bold().centered().length(Length::Share(1.0));
         let inner = View::row(vec![label]).fill(if lit { c.text_bright } else { c.accent }).id(Area::Setting(spot)).length(Length::Fixed(HIGH));
         middle(inner).length(Length::Fixed(width))
+    }
+
+    /// A button in its place that cannot be used now.
+    fn idle_button(&self, pen: &Pen, text: &str, width: f64) -> View<Area> {
+        let c = pen.c;
+        let label = View::text(text, 12.0, c.border_strong).centered().length(Length::Share(1.0));
+        middle(View::row(vec![label]).borders([border(EDGE, c.border); 4]).length(Length::Fixed(HIGH))).length(Length::Fixed(width))
     }
 
     /// A box that opens a list, with the row of it that counts now.
@@ -218,7 +228,7 @@ impl Screen {
             let mut parts = vec![View::text(page.name.clone(), PLAIN, ink).length(Length::Share(1.0))];
             let mut own = self.facts.entries.iter().filter(|e| page.has(e));
             if page.changed {
-                parts.push(View::text(own.count().to_string(), SMALL, c.text_muted));
+                parts.push(View::text(own.filter(|e| e.differs).count().to_string(), SMALL, c.text_muted));
             } else if own.any(|e| e.unsaved) {
                 parts.push(View::icon(Icon::Dot, 6.0, c.accent));
             }
@@ -247,9 +257,19 @@ impl Screen {
         let said = View::text(said, 12.0, c.accent);
         let edge = [border(EDGE, c.border), None, None, None];
         let mut buttons = vec![self.button(pen, Spot::Command(FILE), label(FILE), 130.0)];
-        if self.facts.unsaved > 0 {
-            buttons.extend([self.button(pen, Spot::Command(CANCEL), label(CANCEL), 90.0), self.main_button(pen, Spot::Command(SAVE), label(SAVE), 90.0)]);
-        }
+        // Always there, so that one sees that a change waits for them.
+        buttons.extend(if self.facts.unsaved > 0 {
+            [self.button(pen, Spot::Command(CANCEL), label(CANCEL), 90.0), self.main_button(pen, Spot::Command(SAVE), label(SAVE), 90.0)]
+        } else {
+            [CANCEL, SAVE].map(|id| self.idle_button(pen, label(id), 90.0))
+        });
+        // It stands apart from the others, so that none comes under a pointer that still clicks.
+        let back = self.facts.revert.filter(|_| self.facts.unsaved == 0).is_some();
+        let said = if back {
+            View::row(vec![self.button(pen, Spot::Command(REVERT), self.label(REVERT), 110.0), View::empty().length(Length::Share(1.0))])
+        } else {
+            said
+        };
         if room >= NARROW {
             buttons.insert(0, said.length(Length::Share(1.0)));
             return View::row(buttons).gap(8.0).padding([0.0, PADDING, 0.0, PADDING]).borders(edge).length(Length::Fixed(48.0));
@@ -257,7 +277,7 @@ impl Screen {
         // The buttons share what room there is, and the words stand above them.
         let shares = [130.0, 90.0, 90.0].map(Length::Share);
         let buttons = View::row(buttons.into_iter().zip(shares).map(|(b, share)| b.length(share)).collect()).gap(8.0).length(Length::Fixed(HIGH + 8.0));
-        let words = if self.facts.unsaved > 0 { 20.0 } else { 0.0 };
+        let words = if back { HIGH + 4.0 } else if self.facts.unsaved > 0 { 20.0 } else { 0.0 };
         View::column(vec![said.length(Length::Fixed(words)), buttons]).padding([4.0, PADDING, 4.0, PADDING]).borders(edge).length(Length::Fixed(words + HIGH + 18.0))
     }
 
@@ -286,7 +306,7 @@ impl Screen {
     /// Whether nothing is said of a setting but its name.
     fn is_bare(&self, i: usize) -> bool {
         let entry = &self.facts.entries[i];
-        (help(&entry.setting).is_empty() || is_filed(&entry.setting)) && elsewhere(&entry.setting).is_none() && meaning(entry).is_none() && self.why(entry).is_none()
+        (help(&entry.setting).is_empty() || is_filed(&entry.setting)) && entry.counts() && entry.noted().is_empty() && entry.setting.options.iter().all(|o| o.help.is_empty()) && self.why(entry).is_none()
     }
 
     fn row(&self, pen: &Pen, i: usize, room: f64, ruler: &mut Ruler) -> View<Area> {
@@ -300,34 +320,55 @@ impl Screen {
         // A switch is so small that it has room beside its words in any window.
         let control = if setting.kind == Kind::Bool { SWITCH } else { CONTROL };
         let below = listed || room < NARROW && control == CONTROL;
+        let wide = if below { room } else { room - control - 24.0 };
         let mut name = vec![View::text(setting.title.clone(), PLAIN, c.text_bright)];
         if entry.unsaved {
             name.push(View::icon(Icon::Dot, 6.0, c.accent));
         }
-        name.push(View::empty().length(Length::Share(1.0)));
+        // It stands beside the name, since a line of its own would push the rows below away.
+        if entry.set {
+            let (spot, was) = (Spot::Reset(i), format!("Reset ({})", shown(entry, &setting.default)));
+            let free = wide - ruler.wide(&setting.title, PLAIN) - 32.0;
+            let text = if ruler.wide(&was, SMALL) <= free { was } else { "Reset".into() };
+            let long = ruler.wide(&text, SMALL).ceil() + 1.0;
+            if long > free {
+                name[0] = View::text(setting.title.clone(), PLAIN, c.text_bright).length(Length::Share(1.0));
+            } else {
+                name.push(View::empty().length(Length::Share(1.0)));
+            }
+            let lit = self.at == spot || pen.hover == Some(spot);
+            let under = border(1.0, if lit { c.text_bright } else { c.surface });
+            let text = View::text(text, SMALL, if lit { c.text_bright } else { c.accent });
+            let text = View::row(vec![text]).borders([None, None, under, None]).id(Area::Setting(spot)).length(Length::Fixed(19.0));
+            name.push(middle(text).length(Length::Fixed(long)));
+        } else {
+            name.push(View::empty().length(Length::Share(1.0)));
+        }
         // By itself it stands at the middle of its control, and else where its words begin.
         let mut words = vec![View::row(name).gap(8.0).length(Length::Fixed(if bare && !below { HIGH } else { 20.0 }))];
-        let wide = if below { room } else { room - control - 24.0 };
-        if let Some(only) = elsewhere(setting) {
-            words.push(View::text(only, SMALL, c.accent).length(Length::Fixed(17.0)));
+        if !entry.counts() {
+            words.push(View::text(entry.idle.clone(), SMALL, c.accent).length(Length::Fixed(17.0)));
         }
+        let line = || View::empty().length(Length::Fixed(17.0));
+        let note: Vec<_> = wrapped(entry.noted(), wide, |t| ruler.wide(t, SMALL)).into_iter().filter(|l| !l.is_empty()).map(|l| View::text(l, SMALL, c.accent).length(Length::Fixed(17.0))).collect();
         let help = help(setting);
-        if !help.is_empty() && !is_filed(setting) {
-            words.extend(self.words(pen, &help, wide, ruler));
+        let help = if help.is_empty() || is_filed(setting) { Vec::new() } else { self.words(pen, &help, wide, ruler) };
+        // One that comes and goes with other settings takes the room of the help.
+        let (noted, high) = (note.len(), help.len());
+        words.extend(note);
+        if entry.note.is_empty() {
+            words.extend(help);
+        } else {
+            words.extend((noted..high).map(|_| line()));
         }
-        if let Some(meaning) = meaning(entry) {
-            words.extend(self.words(pen, meaning, wide, ruler));
-        }
+        // As much room as the longest of them needs, whichever is chosen.
+        let most = setting.options.iter().filter(|o| !o.help.is_empty()).map(|o| self.words(pen, &o.help, wide, ruler).len()).max().unwrap_or(0);
+        let meaning = meaning(entry).map_or(Vec::new(), |m| self.words(pen, m, wide, ruler));
+        let left = most - meaning.len();
+        words.extend(meaning);
+        words.extend((0..left).map(|_| line()));
         if let Some(why) = self.why(entry) {
             words.extend(self.words(pen, &why, wide, ruler));
-        }
-        if entry.set {
-            let (spot, was) = (Spot::Reset(i), shown(entry, &setting.default));
-            let lit = self.at == spot || pen.hover == Some(spot);
-            let text = View::text(format!("Reset ({was})"), SMALL, if lit { c.text_bright } else { c.accent }).length(Length::Fit);
-            let under = border(1.0, if lit { c.text_bright } else { c.surface });
-            let text = View::row(vec![text]).borders([None, None, under, None]).id(Area::Setting(spot));
-            words.push(View::row(vec![text, View::empty().length(Length::Share(1.0))]).length(Length::Fixed(19.0)));
         }
         let words = View::column(words);
         let mut out = Vec::new();
@@ -399,7 +440,8 @@ impl Screen {
             let button = self.button(pen, Spot::Command(command), label(command), 130.0);
             out.push(View::row(vec![View::empty().length(Length::Share(1.0)), button]).length(Length::Fixed(HIGH)));
         }
-        if !entry.swatches.is_empty() && self.typed() {
+        // The room is there for both themes, whichever of them counts.
+        if self.typed() && matches!(setting.id.as_str(), "colors.scheme" | "colors.light_scheme") {
             let colors = entry.swatches.iter().map(|color| View::empty().fill(*color).length(Length::Share(1.0))).collect();
             out.push(View::row(colors).length(Length::Fixed(14.0)));
         }

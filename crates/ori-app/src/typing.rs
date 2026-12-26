@@ -15,6 +15,7 @@ use std::cell::OnceCell;
 use std::time::{Duration, Instant};
 use winit::event::Modifiers;
 use winit::event_loop::ActiveEventLoop;
+use winit::window::WindowId;
 
 /// So long may a key wait for what runs in its pane.
 const PATIENCE: Duration = Duration::from_millis(50);
@@ -46,6 +47,8 @@ pub struct Keying {
     /// Keys whose press was ours, so that their release is no news to programs.
     ours: Vec<Key>,
     held: Modifiers,
+    /// The window that told of them, while it is open.
+    holder: Option<WindowId>,
     /// The window that Option was settled for, and whether something was composed there.
     heeded: Option<(ori_mux::WindowId, bool)>,
     /// Until when a script has modes for held keys go on. It is kept apart from the keys of
@@ -95,9 +98,38 @@ impl Keying {
         keys::mods(self.held.state())
     }
 
-    pub fn hold(&mut self, modifiers: impl Into<Modifiers>) {
+    fn hold(&mut self, modifiers: impl Into<Modifiers>) {
         self.held = modifiers.into();
         self.check_held();
+    }
+
+    /// A window says which modifier keys are down. One that is closed already may still be
+    /// the only one told: GNOME names the keys before the window that they are meant for.
+    pub fn hears(&mut self, window: WindowId, open: bool, modifiers: impl Into<Modifiers>) {
+        let modifiers = modifiers.into();
+        // That none is down is also what a window hears when it loses the keyboard, and
+        // then it is no news of the one that has it.
+        if self.holder.is_some_and(|h| h != window) && (!open || modifiers.state().is_empty()) {
+            return;
+        }
+        self.holder = open.then_some(window);
+        self.hold(modifiers);
+    }
+
+    /// A window got the keyboard. What another heard last holds no longer: closed with keys
+    /// down, it never hears of their release. Windows tells the new one of its keys before
+    /// this, X11 and Wayland after it, and macOS with the next key, each only if some are
+    /// down or always.
+    pub fn turn_to(&mut self, window: WindowId) {
+        if self.holder.replace(window).is_some_and(|h| h != window) {
+            self.hold(Modifiers::default());
+        }
+    }
+
+    /// A key that was down when a window got the keyboard, which Windows and X11 tell of as
+    /// if it was pressed then. It was meant for the window before, and so is its release.
+    pub fn was_down(&mut self, key: Key) {
+        self.ours.push(key);
     }
 
     /// Has Option settled anew, since other keys are bound or another choice was made.
@@ -258,7 +290,17 @@ impl App {
         Ways { option: if alt { system::option_keys() } else { None }, ctrl_alt: system::CTRL_ALT_TYPES.then_some(self.settings.now.ctrl_alt_is_altgr) }
     }
 
-    pub fn key(&mut self, event_loop: &ActiveEventLoop, at: usize, event: &winit::event::KeyEvent) {
+    /// A made-up one tells of a key that was pressed, or let go, while another window had
+    /// the keyboard.
+    pub fn key(&mut self, event_loop: &ActiveEventLoop, at: usize, event: &winit::event::KeyEvent, made_up: bool) {
+        // The made-up release is for the window that loses the keyboard, whose program may
+        // have had the press.
+        if made_up && event.state.is_pressed() {
+            if let Some(pressed) = keys::translate(event, &self.keying.held, self.ways()) {
+                self.keying.was_down(pressed.event().key);
+            }
+            return;
+        }
         if event.state.is_pressed() && event.text.as_ref().is_some_and(|t| system::was_given(t)) {
             return;
         }
@@ -328,8 +370,13 @@ impl App {
                 self.join_now(content);
             }
         } else if ended.is_none() {
-            if down && self.settings.now.pointer_hides {
-                self.windows[at].hide_pointer(true);
+            if event.kind != Kind::Release {
+                // One that is held on until it repeats here is the program's after all, and
+                // so is its release.
+                self.keying.lets_go(event.key);
+            }
+            if down {
+                self.hide_pointer(at);
             }
             self.send_key(at, &event);
             self.privacy.stir(self.settings.now.private, secret::ends(event.key, event.mods, event.kind), Instant::now());
@@ -361,6 +408,9 @@ impl App {
             // What is open is not for the panes behind it.
             // The settings close themselves by the key that opened them.
             if !self.registry.command(&command).is_ok_and(|c| c.handler.traits().keeps_overlay) {
+                if self.asks_to_leave(at, Some((command.clone(), arguments.clone()))) {
+                    return;
+                }
                 self.close_overlay(at);
             }
             return self.command(event_loop, at, &command, arguments);
@@ -401,10 +451,15 @@ impl App {
         if self.type_over(at, text) || self.type_find(at, text) || self.keying.is_deaf() {
             return;
         }
-        if self.settings.now.pointer_hides {
+        self.hide_pointer(at);
+        self.send_text(at, text);
+    }
+
+    fn hide_pointer(&mut self, at: usize) {
+        let console = self.current_pane(at).and_then(|p| self.consoles.get(&p.content));
+        if console.is_some_and(|c| c.hides_pointer(self.settings.now.pointer_hides)) {
             self.windows[at].hide_pointer(true);
         }
-        self.send_text(at, text);
     }
 }
 
@@ -471,6 +526,104 @@ mod tests {
         let mut other = in_mode(json!({ "keys": {} }));
         other.lose();
         assert!(!over(&other));
+    }
+
+    /// What is said when the keyboard goes from one window to another.
+    enum Said {
+        /// By an open window, or by one that is closed.
+        Mods(u64, bool, ModifiersState),
+        Keyboard(u64),
+        MadeUp(char),
+    }
+    use Said::{Keyboard, MadeUp, Mods as Down};
+
+    const NONE: ModifiersState = ModifiersState::empty();
+    const CTRL: ModifiersState = ModifiersState::CONTROL;
+
+    /// The modifiers that count in the end, after the first window had the keyboard with
+    /// Ctrl down.
+    fn after(said: impl IntoIterator<Item = Said>) -> (Keying, Mods) {
+        let mut keying = Keying::default();
+        keying.turn_to(1.into());
+        keying.hears(1.into(), true, CTRL);
+        assert_eq!(keying.mods(), Mods::CTRL);
+        for one in said {
+            match one {
+                Down(window, open, state) => keying.hears(window.into(), open, state),
+                Keyboard(window) => keying.turn_to(window.into()),
+                MadeUp(key) => keying.was_down(Key::Char(key)),
+            }
+        }
+        let mods = keying.mods();
+        (keying, mods)
+    }
+
+    #[test]
+    fn on_windows_the_modifiers_are_those_of_the_window_with_the_keyboard() {
+        // Both stay open. The new one hears first, and only of keys that are down.
+        assert_eq!(after([Down(1, true, NONE), MadeUp('n'), Down(2, true, CTRL), Keyboard(2)]).1, Mods::CTRL);
+        assert_eq!(after([Down(1, true, NONE), MadeUp('n'), Keyboard(2)]).1, Mods::default());
+        // The first is closed by a key, and says that none is down or nothing at all.
+        assert_eq!(after([Down(1, false, NONE), Keyboard(2)]).1, Mods::default());
+        assert_eq!(after([Keyboard(2)]).1, Mods::default());
+        assert_eq!(after([Down(2, true, CTRL), Keyboard(2)]).1, Mods::CTRL);
+        // It comes back later, after no window of ours had the keyboard.
+        assert_eq!(after([Down(1, true, NONE), Keyboard(1)]).1, Mods::default());
+        assert_eq!(after([Down(1, true, NONE), Down(1, true, CTRL), Keyboard(1)]).1, Mods::CTRL);
+    }
+
+    #[test]
+    fn on_x11_the_modifiers_are_those_of_the_window_with_the_keyboard() {
+        // It always tells of them, after the keys that it makes up.
+        assert_eq!(after([Down(1, true, NONE), Keyboard(2), MadeUp('n'), Down(2, true, CTRL)]).1, Mods::CTRL);
+        assert_eq!(after([Down(1, true, NONE), Keyboard(2), MadeUp('n'), Down(2, true, NONE)]).1, Mods::default());
+        // The first is closed.
+        assert_eq!(after([Keyboard(2)]).1, Mods::default(), "until it is told");
+        assert_eq!(after([Keyboard(2), MadeUp('n'), Down(2, true, CTRL)]).1, Mods::CTRL);
+    }
+
+    #[test]
+    fn on_wayland_the_modifiers_are_those_of_the_window_with_the_keyboard() {
+        assert_eq!(after([Down(1, true, NONE), Keyboard(2), Down(2, true, CTRL)]).1, Mods::CTRL);
+        assert_eq!(after([Down(1, true, NONE), Keyboard(2), Down(2, true, NONE)]).1, Mods::default());
+        assert_eq!(after([Keyboard(2), Down(2, true, CTRL)]).1, Mods::CTRL);
+        // GNOME tells of them first, which reaches the closed window and no other.
+        assert_eq!(after([Down(1, false, CTRL), Keyboard(2)]).1, Mods::CTRL);
+        assert_eq!(after([Down(1, false, NONE), Keyboard(2)]).1, Mods::default());
+    }
+
+    #[test]
+    fn on_a_mac_the_modifiers_are_those_of_the_window_with_the_keyboard() {
+        // The new window hears with the next key, and only if some are down.
+        assert_eq!(after([Down(1, true, NONE), Keyboard(2)]).1, Mods::default());
+        assert_eq!(after([Keyboard(2)]).1, Mods::default());
+        assert_eq!(after([Keyboard(2), Down(2, true, CTRL)]).1, Mods::CTRL);
+    }
+
+    #[test]
+    fn a_window_without_the_keyboard_says_nothing_of_the_keys() {
+        assert_eq!(after([Keyboard(2), Down(2, true, CTRL), Down(1, true, NONE)]).1, Mods::CTRL);
+        assert_eq!(after([Keyboard(2), Down(1, false, CTRL)]).1, Mods::default());
+    }
+
+    #[test]
+    fn a_key_that_was_down_already_is_no_press_and_no_release() {
+        let (mut keying, _) = after([Down(1, true, NONE), MadeUp('n'), Down(2, true, CTRL), Keyboard(2)]);
+        assert_eq!([keying.lets_go(Key::Char('n')), keying.lets_go(Key::Char('n'))], [true, false], "the next one is the program's");
+    }
+
+    #[test]
+    fn a_mode_for_held_keys_goes_on_in_the_next_window_only_if_they_are_held_there() {
+        let given = json!({ "keys": { "tab": "tab.go" }, "while_held": true });
+        let over = |then: &[(u64, ModifiersState)]| {
+            let (mut keying, _) = after([]);
+            keying.enter(modes::read(&crate::commands::registry(), "m", &given).unwrap().0);
+            then.iter().for_each(|(window, state)| keying.hears((*window).into(), true, *state));
+            keying.turn_to(2.into());
+            keying.mode().unwrap().until.is_some()
+        };
+        assert!(over(&[]));
+        assert!(!over(&[(2, CTRL)]));
     }
 
     #[test]

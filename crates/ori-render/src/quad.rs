@@ -113,6 +113,20 @@ impl Quad {
         self
     }
 
+    /// Brings what it shows closer to a ground, by so much of 255. The pixels are those that the
+    /// ground would make as clear over all of them, but what is behind the window stays as it is.
+    pub fn fade(&mut self, ground: [u8; 3], share: u8) {
+        let part = |own: u8, to: u8| ((own as u32 * (255 - share as u32) + to as u32 * share as u32 + 127) / 255) as u8;
+        if self.fill == Fill::Image as u32 || self.fill == Fill::Picture as u32 {
+            self.color[3] = part(self.color[3], 0);
+            return;
+        }
+        for (own, to) in (0..3).zip(ground) {
+            self.color[own] = part(self.color[own], to);
+            self.under[own] = part(self.under[own], to);
+        }
+    }
+
     /// The part inside `clip`, moved by an offset first.
     pub fn placed(mut self, dx: i32, dy: i32, clip: Rect) -> Option<Self> {
         let (x, y) = (self.x as i32 + dx, self.y as i32 + dy);

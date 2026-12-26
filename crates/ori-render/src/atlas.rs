@@ -102,6 +102,11 @@ impl Atlas {
         Some((band, &self.pixels[top as usize * stride..bottom as usize * stride]))
     }
 
+    /// Whether all of it is to go to the GPU, as after it was emptied.
+    pub fn is_new(&self) -> bool {
+        self.dirty == Some((0, self.side))
+    }
+
     /// Everything goes to the GPU again, as after a device was lost.
     pub fn resend(&mut self) {
         self.dirty = Some((0, self.side));

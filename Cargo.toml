@@ -1,9 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["libraries"]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 repository = "https://github.com/upstat-io/ori-term"
 publish = false
@@ -21,6 +22,13 @@ serde_json = "1"
 unicode-segmentation = "1.14"
 unicode-width = "0.2.3"
 windows-sys = "0.61"
+
+# As published but for one place in `src/device/queue.rs`, which says why. It goes with the
+# version of wgpu: when that changes, so must this.
+[patch.crates-io]
+wgpu-core = { path = "libraries/wgpu-core" }
+# As published but for its input methods under X11, which its README tells of.
+winit = { path = "libraries/winit" }
 
 # Every piece of unsafe code says why it is sound.
 [workspace.lints.clippy]

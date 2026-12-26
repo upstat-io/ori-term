@@ -10,6 +10,7 @@ use crate::wishes::Allowed;
 use ori_config::Settings;
 use ori_core::{Registry, Right};
 use ori_mux::Side;
+use ori_render::ori_font::Range;
 use ori_render::text::TextOptions;
 use ori_vt::terminal::{CursorShape, UsualCursor};
 use serde::Deserialize;
@@ -47,7 +48,10 @@ pub struct Now {
     pub outlive: bool,
     /// Whether each program has a group of its own.
     pub own_scope: bool,
+    /// Whether new shells run in the console of the system where the app has a newer one.
+    pub systems_console: bool,
     pub on_close: OnClose,
+    pub stays: Stays,
     pub updates: crate::updates::Wish,
     /// How other machines are reached: the program and its first arguments.
     pub ssh: Vec<String>,
@@ -95,6 +99,8 @@ pub struct Now {
     pub bell_flash: bool,
     pub notices: crate::notices::When,
     pub profile: Option<String>,
+    /// The colours of the tabs of each profile that has one, and of those without a profile.
+    pub tab_colors: crate::theme::TabColors,
     /// The plugins that run, and what each may do.
     pub plugins: BTreeMap<String, BTreeSet<Right>>,
     /// Those of ours that are written in Lua.
@@ -106,7 +112,11 @@ pub struct Now {
 pub struct Style {
     /// Logical pixels.
     pub padding: f64,
+    /// Whether what is left over beside the text is shared out to all sides.
+    pub centered: bool,
     pub line_height: f32,
+    /// How much closer to their ground panes without the focus are, of 255.
+    pub fade: u8,
     /// How large everything around the panes is; 1 is as designed.
     pub interface: f64,
     pub frame: Edge,
@@ -131,6 +141,8 @@ pub struct Style {
     pub scrollbar_width: f64,
     /// How much the ground of panes covers of what is behind the window, of 255.
     pub opacity: u8,
+    /// Whether that goes for grounds that programs colour as well.
+    pub through: bool,
     /// Whether the desktop blurs that.
     pub blur: bool,
 }
@@ -160,6 +172,14 @@ words! {
         Program = "program",
         Always = "always",
         Never = "never",
+    }
+}
+
+words! {
+    /// Which colour bold text has that a program gives one of the first eight.
+    pub enum Bold {
+        Same = "same",
+        Bright = "bright",
     }
 }
 
@@ -218,6 +238,15 @@ words! {
     /// Whether closing asks first.
     pub enum Ask {
         Running = "running",
+        Always = "always",
+        Never = "never",
+    }
+}
+
+words! {
+    /// Which panes stay when their program has ended.
+    pub enum Stays {
+        Failed = "failed",
         Always = "always",
         Never = "never",
     }
@@ -340,6 +369,34 @@ pub fn feature(name: &str) -> Option<[u8; 4]> {
     <[u8; 4]>::try_from(name.as_bytes()).ok().filter(|n| n.iter().all(u8::is_ascii_alphanumeric))
 }
 
+/// The most ranges of characters that have a font of their own.
+pub const MOST_RANGES: usize = 256;
+
+/// The characters that an entry for them names: `U+E0A0-U+E0D4`, `U+2665`, a character itself,
+/// or several of these with commas.
+pub fn characters(entry: &str) -> Option<Vec<(char, char)>> {
+    fn one(text: &str) -> Option<char> {
+        let mut letters = text.chars();
+        match (letters.next(), letters.next()) {
+            (Some(letter), None) => Some(letter),
+            _ => {
+                let digits = text.strip_prefix("U+").or_else(|| text.strip_prefix("u+"))?;
+                let plain = (1..=6).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit());
+                u32::from_str_radix(digits, 16).ok().filter(|_| plain).and_then(char::from_u32)
+            }
+        }
+    }
+    // Both signs may be meant themselves.
+    if let Some(letter) = one(entry) {
+        return Some(vec![(letter, letter)]);
+    }
+    let part = |text: &str| {
+        let (from, to) = text.split_once('-').map_or((text, text), |(from, to)| (from.trim(), to.trim()));
+        Some((one(from)?, one(to)?)).filter(|(from, to)| from <= to)
+    };
+    entry.split(',').map(|text| part(text.trim())).collect()
+}
+
 /// As so many of 255.
 fn percent(value: f64) -> u8 {
     (value * 2.55).round() as u8
@@ -363,8 +420,16 @@ pub fn resolve(registry: &Registry<Handler>, file: &Settings) -> Now {
     text.font.bold.families = get(registry, file, "text.bold_family");
     text.font.slanted.families = get(registry, file, "text.italic_family");
     text.font.slants = get(registry, file, "text.italic");
-    text.font.ligatures = get(registry, file, "text.ligatures");
+    text.letter_spacing = get(registry, file, "text.letter_spacing");
+    text.underline = get(registry, file, "text.underline_thickness");
+    // Many fonts make up a joined sign from pieces, one for each column, which come apart with
+    // more room. Arabic is joined by other features and stays whole.
+    text.font.ligatures = get::<bool>(registry, file, "text.ligatures") && text.letter_spacing <= 1.0;
     text.font.features = features.iter().filter_map(|(name, value)| Some((feature(name)?, *value))).collect();
+    let ranges: BTreeMap<String, String> = get(registry, file, "text.ranges");
+    let named = ranges.iter().filter(|(_, family)| !family.trim().is_empty());
+    let named = named.flat_map(|(entry, family)| characters(entry).unwrap_or_default().into_iter().map(move |(from, to)| Range { from, to, family: family.trim().into() }));
+    text.font.ranges = named.take(MOST_RANGES).collect();
     let profile: String = get(registry, file, "app.profile");
     let here = |id| get::<Where>(registry, file, id) == Where::Here;
     Now {
@@ -372,7 +437,9 @@ pub fn resolve(registry: &Registry<Handler>, file: &Settings) -> Now {
         text_size: get(registry, file, "text.size"),
         style: Style {
             padding: get(registry, file, "window.padding"),
+            centered: get(registry, file, "text.centered"),
             line_height: get(registry, file, "text.line_height"),
+            fade: (get::<f64>(registry, file, "panes.fade") / 100.0 * 255.0).round() as u8,
             interface: get::<f64>(registry, file, "window.interface_size") / 100.0,
             frame: get(registry, file, "window.frame"),
             buttons: get(registry, file, "window.buttons"),
@@ -388,6 +455,7 @@ pub fn resolve(registry: &Registry<Handler>, file: &Settings) -> Now {
             scrollbar: get(registry, file, "panes.scrollbar"),
             scrollbar_width: get(registry, file, "panes.scrollbar_width"),
             opacity: percent(get(registry, file, "window.opacity")),
+            through: get(registry, file, "window.opacity_colors"),
             blur: get(registry, file, "window.blur"),
         },
         paper: get::<Option<String>>(registry, file, "window.picture").filter(|p| !p.is_empty()).map(|path| crate::backdrop::Paper {
@@ -420,8 +488,10 @@ pub fn resolve(registry: &Registry<Handler>, file: &Settings) -> Now {
         restore: get(registry, file, "app.restore"),
         outlive: get(registry, file, "app.outlive"),
         own_scope: get(registry, file, "shell.own_scope"),
+        systems_console: cfg!(windows) && get::<system::Console>(registry, file, "shell.console") == system::Console::System,
         ssh: get(registry, file, "app.ssh"),
         on_close: get(registry, file, "app.on_close"),
+        stays: get(registry, file, "panes.ended"),
         updates: get(registry, file, crate::updates::SETTING),
         keypad: get(registry, file, "input.keypad"),
         option: get(registry, file, "input.option"),
@@ -472,7 +542,71 @@ pub fn resolve(registry: &Registry<Handler>, file: &Settings) -> Now {
             opener: get(registry, file, "links.opener"),
         },
         profile: Some(profile).filter(|p| !p.is_empty()),
+        tab_colors: std::iter::once(None).chain(file.profiles().map(Some)).filter_map(|name| {
+            let color: String = value(registry, file, "tabs.color", name);
+            (color != "none").then(|| (name.map(String::from), color))
+        }).collect(),
         plugins: get(registry, file, "plugins.enabled"),
         features: get(registry, file, "plugins.features"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn characters_are_named_by_their_numbers_or_by_themselves() {
+        let one = |c| Some(vec![(c, c)]);
+        for (entry, wanted) in [
+            ("U+E0A0-U+E0D4", Some(vec![('\u{e0a0}', '\u{e0d4}')])),
+            ("u+e0a0 - U+e0d4,U+2665 , é", Some(vec![('\u{e0a0}', '\u{e0d4}'), ('♥', '♥'), ('é', 'é')])),
+            ("가-힣", Some(vec![('가', '힣')])),
+            ("U+10FFFF", one(char::MAX)),
+            ("-", one('-')),
+            (",", one(',')),
+        ] {
+            assert_eq!(characters(entry), wanted, "{entry}");
+        }
+        for entry in ["", "U+", "U+D800", "U+110000", "U+0000041", "U++41", "b-a", "ab", "a-", "a-b-c", "a,,b", "E0A0"] {
+            assert_eq!(characters(entry), None, "{entry}");
+        }
+    }
+
+    #[test]
+    fn signs_are_not_joined_where_letters_have_more_room_than_the_font_gives_them() {
+        let registry = crate::commands::registry();
+        let of = |text: &str| {
+            let now = resolve(&registry, &ori_config::read(text, &registry, &[]).unwrap().0);
+            (now.text.letter_spacing, now.text.font.ligatures)
+        };
+        assert_eq!(of(""), (1.0, true));
+        assert_eq!(of("[text]\nletter_spacing = 0.9\n"), (0.9, true));
+        assert_eq!(of("[text]\nletter_spacing = 1.2\n"), (1.2, false));
+        assert_eq!(of("[text]\nligatures = false\n"), (1.0, false));
+    }
+
+    #[test]
+    fn a_share_in_percent_is_one_of_255() {
+        let registry = crate::commands::registry();
+        let of = |text: &str| resolve(&registry, &ori_config::read(text, &registry, &[]).unwrap().0);
+        assert_eq!((of("").style.fade, of("").text.underline), (0, 1.0));
+        assert_eq!(of("[panes]\nfade = 60\n").style.fade, 153);
+        assert_eq!(of("[panes]\nfade = 1\n").style.fade, 3);
+        assert_eq!(of("[text]\nunderline_thickness = 2.5\n").text.underline, 2.5);
+    }
+
+    #[test]
+    fn tabs_have_the_colour_of_their_profile_or_the_one_for_all() {
+        let registry = crate::commands::registry();
+        let of = |text: &str| resolve(&registry, &ori_config::read(text, &registry, &[]).unwrap().0).tab_colors;
+        assert!(of("").is_empty());
+        let all = of("[tabs]\ncolor = 'blue'\n[profiles.work.tabs]\ncolor = 'red'\n[profiles.plain.tabs]\ncolor = 'none'\n[profiles.other.shell]\nmarks = false\n");
+        let named = |name: Option<&str>| all.get(&name.map(String::from)).map(String::as_str);
+        assert_eq!([named(None), named(Some("work")), named(Some("plain")), named(Some("other"))], [Some("blue"), Some("red"), None, Some("blue")]);
+        let theme = crate::theme::Theme::built_in();
+        let ori_core::Kind::Choice { options } = &registry.setting("tabs.color").unwrap().kind else { panic!("it is a choice") };
+        assert!(options.iter().filter(|o| *o != "none").all(|o| theme.of_tab(o).is_some()));
+        assert_eq!(options.len(), crate::theme::TAB_COLORS.len() + 1);
     }
 }

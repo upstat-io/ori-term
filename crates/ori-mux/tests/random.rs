@@ -192,6 +192,7 @@ fn assert_there_and_back(session: &Session, random: &mut Random) -> bool {
     let Some((pane, neighbour, side)) = random.pick(&found) else { return false };
     let tab = session.spot(pane).unwrap().tab;
     let mut copy = session.clone();
+    assert_eq!(copy.state(), session.state());
     assert_eq!(copy.rearrange(Part::Pane(pane), Place::Beside(neighbour, side)), Err(Refusal::AlreadyThere));
     copy.rearrange(Part::Pane(pane), Place::NewWindow).unwrap();
     copy.rearrange(Part::Pane(pane), Place::Beside(neighbour, side)).unwrap();
@@ -246,6 +247,7 @@ fn everything_holds_through_random_histories() {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut session = Session::default();
         let mut contents = 0;
+        let mut states = BTreeMap::new();
         let mut gone: BTreeSet<u64> = BTreeSet::new();
         let mut shut: Vec<Closed> = Vec::new();
         for _ in 0..STEPS {
@@ -257,7 +259,8 @@ fn everything_holds_through_random_histories() {
                 contents += 1;
                 ContentId(contents)
             };
-            let result: Result<Option<Change>, Refusal> = match random.below(26) {
+            let step = random.below(26);
+            let result: Result<Option<Change>, Refusal> = match step {
                 0..=5 if !crowded => session.open(fresh(), things.place(&mut random)).map(|r| Some(r.1)),
                 6 if !crowded => {
                     let over = SavedNode::Pane(fresh());
@@ -317,6 +320,12 @@ fn everything_holds_through_random_histories() {
                 }
                 _ => session.rearrange(things.part(&mut random), things.place(&mut random)).map(Some),
             };
+            assert!(session == before || session.state() != before.state(), "a change that the number does not show");
+            assert!(states.insert(session.state(), session.clone()).is_none_or(|was| was == session), "one number for two sessions");
+            if step == 8 && result.is_ok() {
+                let others = |s: &Session| s.windows().iter().filter(|w| w.id() != session.windows()[0].id()).cloned().collect::<Vec<_>>();
+                assert!(others(&before).iter().all(|w| others(&session).contains(w)), "choosing a pane changed another window");
+            }
             match &result {
                 Ok(change) => {
                     done += 1;

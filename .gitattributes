@@ -1,0 +1,3 @@
+# Every file is what it is on every system. A signature, the scripts for shells and what tests
+# compare count each byte, and git for Windows would write other line ends into them.
+* -text

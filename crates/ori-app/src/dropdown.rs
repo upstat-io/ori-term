@@ -144,6 +144,13 @@ fn door(settings: &Path) -> PathBuf {
     control::home().join(crate::settings::beside(settings, "ori-dropdown"))
 }
 
+/// What the desktop gave this start for coming forward. Under X11 it has the older name, and says
+/// when the key was pressed.
+fn token() -> Option<String> {
+    let given = |name| std::env::var(name).ok();
+    given("XDG_ACTIVATION_TOKEN").or_else(|| if given("WAYLAND_DISPLAY").is_none() { given("DESKTOP_STARTUP_ID") } else { None })
+}
+
 /// Asks the app that has the window, if one runs, and says whether it did.
 pub fn ask(settings: &Path, start: Start) -> Result<bool> {
     let Ok(mut client) = Client::new(&door(settings)) else { return Ok(false) };
@@ -152,7 +159,7 @@ pub fn ask(settings: &Path, start: Start) -> Result<bool> {
         return Ok(true);
     }
     system::let_forward();
-    let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    let token = token();
     match client.call(&Call { command: TOGGLE.into(), arguments: Values::from_iter([("token".to_string(), json!(token))]), window: None })? {
         Answer::Error(why) => bail!(why),
         Answer::Result(_) => Ok(true),
@@ -174,6 +181,11 @@ impl Dropdown {
         self.window == Some(window)
     }
 
+    /// Whether the app goes on when its last window is gone.
+    pub fn stays(&self) -> bool {
+        self.stays
+    }
+
     /// Whether the app has to go on without a window on the screen.
     pub fn holds(&self) -> bool {
         self.stays || self.door.is_some() && self.window.is_some()
@@ -185,7 +197,7 @@ impl App {
     pub fn begin_dropdown(&mut self, event_loop: &ActiveEventLoop) -> Result<bool> {
         let Some(start) = self.options.dropdown else { return Ok(false) };
         self.open_dropdown_door()?;
-        self.dropdown.token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+        self.dropdown.token = token();
         match start {
             Start::Waiting => {
                 self.dropdown.stays = true;
@@ -286,13 +298,17 @@ impl App {
     pub fn toggle_dropdown(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) -> Result<bool> {
         let on_screen = self.dropdown.window.and_then(|id| self.windows.iter().position(|w| w.id == id));
         if let Some(at) = on_screen {
+            let focused = self.windows[at].focused;
+            // The press of the key itself looks like a loss of the keyboard.
+            #[cfg(target_os = "linux")]
+            let focused = focused || system::has_keyboard(&self.windows[at].handle);
             // One that lies below others is wanted in front, where it can come there.
             let raised = self.dropdown.shown.as_mut().is_none_or(|s| std::mem::replace(&mut s.raised, true));
-            if !self.windows[at].focused && !raised && system::raise(&self.windows[at].handle, token) {
+            if !focused && !raised && system::raise(&self.windows[at].handle, token) {
                 return Ok(true);
             }
             self.hide_dropdown();
-            return Ok(false);
+            return Ok(self.shows_dropdown());
         }
         self.dropdown.token = token;
         self.show_dropdown(event_loop)?;
@@ -320,9 +336,17 @@ impl App {
         Ok(())
     }
 
-    /// Takes it off the screen. What runs in it goes on.
+    fn shows_dropdown(&self) -> bool {
+        self.windows.iter().any(|w| self.dropdown.is(w.id))
+    }
+
+    /// Takes it off the screen. What runs in it goes on. It stays if it is all there is to see of
+    /// the app and no key would bring it back.
     pub fn hide_dropdown(&mut self) {
         let Some(id) = self.dropdown.window.filter(|_| self.needed_for_drag().is_none()) else { return };
+        if !self.dropdown.holds() && self.windows.iter().all(|w| w.id == id) {
+            return;
+        }
         self.drop_from_screen();
         self.parting.close(self.windows.extract_if(.., |w| w.id == id));
         self.give_keyboard();
@@ -337,7 +361,14 @@ impl App {
 
     /// Hides it when the person went on to another window, if they want that.
     pub fn leave_dropdown(&mut self, at: usize) {
-        if self.settings.now.dropdown.leaves && self.dropdown.is(self.windows[at].id) {
+        // One that has not had the keyboard yet cannot lose it, though X11 says so while it opens.
+        let had = self.dropdown.shown.as_ref().is_some_and(|s| !s.raised);
+        if had && self.settings.now.dropdown.leaves && self.dropdown.is(self.windows[at].id) {
+            // While the key is held the window is told of a loss too, and would go and come again.
+            #[cfg(target_os = "linux")]
+            if system::has_keyboard(&self.windows[at].handle) {
+                return;
+            }
             self.hide_dropdown();
         }
     }
@@ -431,12 +462,12 @@ impl App {
 pub fn commands() -> [Declared; 1] {
     let given = Schema::default().with_default("show", Kind::Bool.optional(), Value::Null, "Set to `true` to show it, or `false` to hide it. Switches between shown and hidden when omitted.");
     [act(TOGGLE, "Show or hide quick terminal", "Windows", Effect::Risks, given, |app, event_loop, _, given| {
-        let shown = app.dropdown.window.is_some_and(|id| app.windows.iter().any(|w| w.id == id));
+        let shown = app.shows_dropdown();
         let now = match given.get("show").and_then(Value::as_bool) {
             Some(wanted) if wanted == shown => shown,
             Some(false) => {
                 app.hide_dropdown();
-                false
+                app.shows_dropdown()
             }
             Some(true) => app.show_dropdown(event_loop).map(|()| true)?,
             None => app.toggle_dropdown(event_loop, None)?,

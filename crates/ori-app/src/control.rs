@@ -444,7 +444,7 @@ mod tests {
 
     #[test]
     fn nobody_can_keep_another_user_out_of_a_folder_for_all() {
-        let me = std::fs::metadata("/proc/self").unwrap().uid();
+        let me = rustix::process::getuid().as_raw();
         assert_eq!(folder_in(Path::new(env!("CARGO_MANIFEST_DIR"))), "ori-term");
         // The root of the system stands for one of somebody else.
         assert_eq!(folder_in(Path::new("/")), format!("ori-term-{me}"));

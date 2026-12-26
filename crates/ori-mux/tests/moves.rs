@@ -469,3 +469,28 @@ fn a_name_that_a_program_found_gives_way_to_one_that_the_person_gave() {
 fn read_whole(text: &str) -> SavedSession<ContentId> {
     serde_json::from_str::<SavedSession<u64>>(text).unwrap().map(ContentId)
 }
+
+#[test]
+fn a_colour_stays_with_its_tab_wherever_that_goes() {
+    let mut session = Session::default();
+    let one = session.open(ContentId(1), Place::NewWindow).unwrap().0;
+    let window = session.windows()[0].id();
+    let two = session.open(ContentId(2), Place::Bar(window, 1)).unwrap().0;
+    let tabs = [0, 1].map(|n| session.windows()[0].tabs()[n].id());
+    let color = |session: &Session, tab: TabId| session.tab(tab).unwrap().color().map(String::from);
+    session.color_tab(tabs[0], Some("red".into())).unwrap();
+    session.color_tab(tabs[1], Some("blue".into())).unwrap();
+    session.rearrange(Part::Tab(tabs[1]), Place::NewWindow).unwrap();
+    assert_eq!([color(&session, tabs[0]), color(&session, tabs[1])], [Some("red".into()), Some("blue".into())]);
+
+    // The tab that stays has its own, and a pane that leaves takes none along.
+    session.rearrange(Part::Tab(tabs[1]), Place::Beside(one, Side::Right)).unwrap();
+    assert_eq!(color(&session, tabs[0]), Some("red".into()));
+    session.rearrange(Part::Pane(two), Place::NewWindow).unwrap();
+    let left = session.windows().iter().flat_map(|w| w.tabs()).find(|t| t.focused() == two).unwrap().id();
+    assert_eq!([color(&session, tabs[0]), color(&session, left)], [Some("red".into()), None]);
+
+    session.color_tab(tabs[0], None).unwrap();
+    assert_eq!(color(&session, tabs[0]), None);
+    assert!(session.color_tab(tabs[1], Some("red".into())).is_err(), "it is gone");
+}

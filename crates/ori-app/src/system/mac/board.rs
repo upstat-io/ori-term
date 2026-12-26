@@ -35,9 +35,10 @@ impl Board {
         if primary {
             return Err(Trouble::Missing);
         }
-        let types = NSPasteboard::generalPasteboard().types();
+        // The system may change its own list, which ends the app if that is being walked through.
+        let types = NSPasteboard::generalPasteboard().types().map(|t| t.to_vec()).unwrap_or_default();
         let mut kinds: Vec<String> = Vec::new();
-        for kind in types.iter().flat_map(|t| t.iter()).filter_map(|t| kind(t.to_string())) {
+        for kind in types.iter().filter_map(|t| kind(t.to_string())) {
             if !kinds.contains(&kind) {
                 kinds.push(kind);
             }

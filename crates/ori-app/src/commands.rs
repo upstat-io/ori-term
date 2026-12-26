@@ -24,6 +24,8 @@ pub type Run = fn(&mut App, &ActiveEventLoop, usize, &Values) -> anyhow::Result<
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ends {
+    /// What runs in a pane, which stays.
+    Program,
     Pane,
     Tab,
     Window,

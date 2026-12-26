@@ -1,6 +1,8 @@
 //! Shells at the other end of a line, which here is a pair of sockets.
 #![cfg(unix)]
 
+mod ends;
+
 use ori_daemon::Daemon;
 use ori_daemon::far::{Far, Said, relay};
 use ori_pty::{Host, Sink, Size, Source, Spec, State, Writer};
@@ -24,14 +26,20 @@ struct Machine {
 
 impl Machine {
     fn new(name: &str) -> Self {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../.local/test/f{}-{name}", std::process::id()));
+        // Not by its real path, which can be longer, and that of a socket has to be short.
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+        let folder = checkout.join(format!(".local/test/f{}-{name}", std::process::id()));
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder).unwrap();
-        let folder = folder.canonicalize().unwrap();
         let (tell, ready) = channel();
         let socket = Daemon::socket(&folder);
         let daemon = std::thread::spawn(move || ori_daemon::serve(&socket, || Ok(tell.send(())?)).unwrap());
         ready.recv_timeout(LIMIT).unwrap();
         Self { folder, daemon: Some(daemon) }
+    }
+
+    /// Its folder by the path that a system tells where a program is.
+    fn real(&self) -> PathBuf {
+        self.folder.canonicalize().unwrap()
     }
 
     fn daemon(&self) -> Daemon {
@@ -53,7 +61,9 @@ impl Machine {
 impl Drop for Machine {
     fn drop(&mut self) {
         // It goes with its last shell, so none may be left behind.
-        if !std::thread::panicking() {
+        if std::thread::panicking() {
+            ends::end_all(Daemon::socket(&self.folder));
+        } else {
             self.daemon.take().unwrap().join().unwrap();
         }
         let _ = std::fs::remove_dir_all(&self.folder);
@@ -154,10 +164,12 @@ fn a_shell_there_is_like_one_here() {
 fn what_runs_there_and_where_is_told_without_asking() {
     let machine = Machine::new("now");
     let (far, _said, _) = machine.join();
-    let folder = machine.folder.clone();
+    let folder = machine.real();
     let (one, heard) = start(&far, &format!("cd {}; echo there; exec cat", folder.display()));
     until(&heard, "there");
+    let end = std::time::Instant::now() + LIMIT;
     while (one.running().as_deref(), one.directory().as_deref()) != (Some("cat"), Some(folder.as_path())) {
+        assert!(std::time::Instant::now() < end, "{:?} in {:?}", one.running(), one.directory());
         std::thread::yield_now();
     }
 }
@@ -190,7 +202,7 @@ fn a_cut_line_loses_nothing_and_what_ran_can_be_taken_up() {
 fn where_a_quiet_one_is_and_what_runs_in_it_is_told_once_it_is_taken_up() {
     let machine = Machine::new("quiet");
     let daemon = machine.daemon();
-    let folder = machine.folder.join("here");
+    let folder = machine.real().join("here");
     std::fs::create_dir(&folder).unwrap();
     let (far, _said, _) = machine.join();
     let (one, heard) = start(&far, &format!("cd '{}'; echo ready; exec cat", folder.display()));
@@ -288,10 +300,15 @@ fn one_that_floods_and_is_not_read_holds_up_nobody_and_can_be_ended() {
 fn an_end_that_speaks_something_else_is_named() {
     let (here, there) = UnixStream::pair().unwrap();
     let (tell, said) = channel();
-    std::io::Write::write_all(&mut &there, &b"This account is not available.\n".repeat(3000)).unwrap();
+    // More than some systems hold for a line, so somebody has to read meanwhile.
+    let other = there.try_clone().unwrap();
+    let writes = std::thread::spawn(move || drop(std::io::Write::write_all(&mut &other, &b"This account is not available.\n".repeat(3000))));
     let _far = Far::on(here, move |s| drop(tell.send(s))).unwrap();
     assert!(matches!(said.recv_timeout(LIMIT).unwrap(), Said::Strange(_)));
     assert_eq!(said.recv_timeout(LIMIT).unwrap(), Said::Gone);
+    // Nobody reads the rest, and it ends with the line.
+    there.shutdown(std::net::Shutdown::Both).unwrap();
+    writes.join().unwrap();
 }
 
 /// Words as they go over the line, about a shell.
@@ -353,7 +370,7 @@ fn a_folder_that_is_no_text_is_told_to_who_can_read_it_and_left_out_for_an_older
         }
     }
     assert!(told[0].contains(r#""directory":null"#), "{told:?}");
-    assert!(told[1].contains(&format!(r#""directory":"{}""#, machine.folder.display())), "{told:?}");
+    assert!(told[1].contains(&format!(r#""directory":"{}""#, machine.real().display())), "{told:?}");
     (&here).write_all(&words(1, r#""end""#)).unwrap();
     here.shutdown(Shutdown::Write).unwrap();
     relaying.join().unwrap().unwrap();
@@ -425,4 +442,46 @@ fn a_shell_can_be_asked_back_from_a_line_that_is_dead_without_a_word() {
     drop(go_on);
     assert!(matches!(over.recv_timeout(LIMIT), Err(_) | Ok(Got::Exited(0))));
     drop((old, new, first, second));
+}
+
+#[test]
+fn what_was_cleared_here_is_not_there_when_it_is_taken_up() {
+    for cut in [false, true] {
+        let machine = Machine::new(if cut { "clearcut" } else { "clear" });
+        let daemon = machine.daemon();
+        let (far, _said, line) = machine.join();
+        let (one, heard) = start(&far, "seq -f old%g 100; printf 'left> '; read a; echo $a; exec cat");
+        until(&heard, "left>");
+        assert!(one.clear(true));
+        one.writer().write("new\n");
+        until(&heard, "new\r\nnew");
+        if cut {
+            line.shutdown(Shutdown::Both).unwrap();
+        } else {
+            assert!(one.leave(&mut Vec::new));
+        }
+        let number = left(&daemon, 1)[0];
+        let (far, _said, _) = machine.join();
+        let (_again, _heard, shown) = take(&far, number);
+        assert!(text(&shown).starts_with("left> new\nnew\n"), "{:?}", text(&shown));
+    }
+}
+
+#[test]
+fn an_older_end_is_not_told_to_clear_and_keeps_its_line() {
+    use std::io::{Read, Write};
+    let (here, there) = UnixStream::pair().unwrap();
+    // The same as 0.9.1 greets, which ends the line at an order that it does not know.
+    (&there).write_all(&[b"\0ori-term shells\n".to_vec(), words(0, r#"{"hello":{"language":1,"version":"0.9.1"}}"#)].concat()).unwrap();
+    let (tell, said) = channel();
+    let far = Far::on(here, move |s| drop(tell.send(s))).unwrap();
+    assert_eq!(said.recv_timeout(LIMIT).unwrap(), Said::Hello("0.9.1".into()));
+    let (one, _heard) = start(&far, "cat");
+    assert!(!one.clear(true));
+    assert!(one.leave(&mut Vec::new));
+    drop(far);
+    let mut told = Vec::new();
+    (&there).read_to_end(&mut told).unwrap();
+    let told = String::from_utf8_lossy(&told);
+    assert!(told.contains("start") && told.contains("leave") && !told.contains("clear"), "{told:?}");
 }

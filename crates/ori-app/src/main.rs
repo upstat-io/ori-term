@@ -34,6 +34,8 @@ mod floats;
 mod fair;
 mod graphics;
 mod handing;
+#[cfg(test)]
+mod handover;
 mod hearing;
 mod highlights;
 mod hosts;
@@ -75,13 +77,16 @@ mod select;
 mod secret;
 mod selecting;
 mod sending;
+mod several;
 mod settings;
 mod shells;
+mod sight;
 mod sounding;
 mod steps;
 #[cfg(all(test, target_os = "linux"))]
 mod surface;
 mod system;
+mod tabcolor;
 mod theme;
 mod timers;
 mod tmux;

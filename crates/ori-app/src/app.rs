@@ -16,7 +16,7 @@ use crate::graphics::{Graphics, Started};
 use serde_json::Value;
 use crate::outside::Outside;
 use crate::pane::News;
-use crate::parting::{Happened, Parting};
+use crate::parting::{self, Happened, Parting};
 use crate::picker::Choice;
 use crate::plugins::{Done, Plugins, Word};
 use crate::views::Views;
@@ -25,7 +25,7 @@ use crate::system;
 use crate::theme::Theme;
 use crate::timers::Timer;
 use crate::typing::Keying;
-use crate::window::{Scene, Window, composes};
+use crate::window::{Scene, Window, composes, is_shortcut};
 use crate::workspace::Shown;
 use anyhow::{Context, Result};
 use ori_api::{Answer, Call, Reply};
@@ -166,6 +166,7 @@ pub struct App {
     pub watched: crate::watching::Watched,
     /// Whether the person can see a window.
     pub seen: bool,
+    pub walked: crate::sight::Walked,
     pub pointing: Pointing,
     /// The panes that are typed into together.
     pub together: std::collections::BTreeSet<ContentId>,
@@ -184,6 +185,8 @@ pub struct App {
     pub pictures: Vec<crate::control::Picture>,
     pub proxy: EventLoopProxy<Signal>,
     pub opened: u64,
+    /// On Windows, the last shell that asked for the newer console had it.
+    pub newer_console: bool,
     desktop: system::Desktop,
     controls: Controls,
     /// What did not work, for the status bar.
@@ -228,6 +231,7 @@ impl App {
             pointing: Pointing::default(),
             watched: Default::default(),
             seen: true,
+            walked: Default::default(),
             registry,
             timers: parts.iter().flat_map(|p| p.timers).collect(),
             signs: parts.iter().filter_map(|p| p.sign).collect(),
@@ -267,6 +271,7 @@ impl App {
             pictures: Vec::new(),
             proxy,
             opened: 0,
+            newer_console: false,
             failure: None,
             failed: None,
             outside: Outside::default(),
@@ -350,10 +355,9 @@ impl App {
     /// Draws a window, on the screen or for a caller.
     pub fn draw<T>(&mut self, at: usize, how: impl FnOnce(&mut Window, &mut Scene, Option<&mut Graphics>) -> T) -> T {
         self.order_paper(at);
-        self.wear();
         let problem = self.problem();
         let signs = self.signs(self.windows[at].id);
-        let mut scene = Scene { session: &self.session, consoles: &mut self.consoles, theme: &self.theme, text: &mut self.text, registry: &self.registry, views: &self.views, together: &self.together, asleep: &self.asleep, mode: self.keying.mode().map(|m| m.title.as_str()), problem, signs, moves: self.settings.now.effects.moves, controls: &self.controls };
+        let mut scene = Scene { session: &self.session, consoles: &mut self.consoles, theme: &self.theme, tab_colors: &self.settings.now.tab_colors, text: &mut self.text, registry: &self.registry, views: &self.views, together: &self.together, asleep: &self.asleep, mode: self.keying.mode().map(|m| m.title.as_str()), problem, signs, moves: self.settings.now.effects.moves, controls: &self.controls };
         how(&mut self.windows[at], &mut scene, self.graphics.as_mut())
     }
 
@@ -543,6 +547,8 @@ impl ApplicationHandler<Signal> for App {
         self.privacy = Default::default();
         self.remember_dropdown();
         self.keep_last();
+        // Not before, as that asks them how they are shown.
+        self.windows.iter().for_each(parting::fade);
         self.leave_every_tmux();
         let hosts = &self.hosts;
         self.consoles.retain(|content, _| hosts.of(*content).is_none());
@@ -590,6 +596,10 @@ impl App {
                     self.windows.iter_mut().for_each(Window::refresh);
                 }
                 self.give_pictures();
+                let missing = self.text.absent().map(String::from).collect();
+                if self.settings.misses_fonts(missing) {
+                    self.follow_settings(Store::load);
+                }
             }
             Signal::Paper(id, order, result) => self.paper_came(id, order, result),
             Signal::Effects(made) => {
@@ -659,8 +669,18 @@ impl App {
                 self.make_accessible(event_loop);
             }
             system::News::Quit => {
-                let at = self.windows.iter().position(|w| w.focused).unwrap_or(0);
-                if self.windows.is_empty() { event_loop.exit() } else { self.command(event_loop, at, "app.quit", Values::new()) }
+                if self.windows.is_empty() {
+                    return self.quit_unseen(event_loop);
+                }
+                // One on the screen asks rather than one in the Dock.
+                let on_screen = || self.windows.iter().position(|w| w.handle.is_minimized() != Some(true));
+                let at = self.windows.iter().position(|w| w.focused).or_else(on_screen).unwrap_or(0);
+                self.command(event_loop, at, "app.quit", Values::new());
+                // If the app goes on there is a question, which nobody may see where that window is.
+                #[cfg(target_os = "macos")]
+                if !event_loop.exiting() && let Some(window) = self.windows.get(at) {
+                    system::call_up(&window.handle);
+                }
             }
             system::News::Open(folder) => {
                 let at = self.windows.iter().position(|w| w.focused).unwrap_or(0);
@@ -673,8 +693,13 @@ impl App {
     }
 
     fn windowed(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let Some(at) = self.windows.iter().position(|w| w.handle.id() == id) else { return };
-        let hidden = self.waits_to_hang(self.windows[at].id);
+        let Some(at) = self.windows.iter().position(|w| w.handle.id() == id) else {
+            if let WindowEvent::ModifiersChanged(modifiers) = event {
+                self.keying.hears(id, false, modifiers);
+            }
+            return;
+        };
+        let hidden =self.waits_to_hang(self.windows[at].id);
         let window = &mut self.windows[at];
         let mods = self.keying.mods();
         if let Some(access) = &mut window.access {
@@ -694,11 +719,15 @@ impl App {
             WindowEvent::RedrawRequested if hidden => {}
             WindowEvent::RedrawRequested => {
                 self.draw(at, |window, scene, graphics| window.draw(scene, graphics));
-                system::was_drawn();
+                if let Some(window) = self.windows.get(at) {
+                    system::was_drawn(&window.handle, &window.native);
+                }
                 let result = self.start_graphics(event_loop, true);
                 self.note(result);
             }
+            WindowEvent::Moved(at) => window.moved_to(at),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                window.lose_pointer();
                 let result = self.arrange(at);
                 self.note(result);
                 if system::STRETCHES && !hidden {
@@ -709,6 +738,9 @@ impl App {
             WindowEvent::CloseRequested => self.command(event_loop, at, "window.close", Values::new()),
             WindowEvent::ThemeChanged(theme) => self.lit(theme == winit::window::Theme::Light),
             WindowEvent::Focused(focused) => {
+                if focused {
+                    self.keying.turn_to(id);
+                }
                 self.focus(at, focused);
                 if focused { self.reach_dropdown(at) } else { self.leave_dropdown(at) }
                 self.heed_drops(event_loop);
@@ -719,12 +751,12 @@ impl App {
                 window.refresh();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.keying.hold(modifiers);
+                self.keying.hears(id, true, modifiers);
                 self.watch_presses(event_loop, at);
                 self.point_again(at, self.keying.mods());
             }
             // While text is being composed, keys belong to the input method.
-            WindowEvent::KeyboardInput { event, .. } if window.preedit.is_empty() => self.key(event_loop, at, &event),
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } if window.preedit.is_empty() => self.key(event_loop, at, &event, is_synthetic),
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
                 if composes(&mut window.preedit, text) {
                     if window.overlay.is_some() || self.is_finding(at) {
@@ -742,6 +774,7 @@ impl App {
                 window.caret.forget();
                 window.refresh();
             }
+            WindowEvent::Ime(Ime::Commit(text)) if is_shortcut(&text, self.keying.mods()) => {}
             WindowEvent::Ime(Ime::Commit(text)) => self.committed(event_loop, at, &text),
             WindowEvent::CursorMoved { position, .. } => self.moved(event_loop, at, (position.x, position.y), mods),
             WindowEvent::CursorLeft { .. } => {

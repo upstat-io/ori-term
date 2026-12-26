@@ -229,8 +229,15 @@ program hears that it cannot. With Shift held the mouse selects text as always.
   answer. Only a target that speaks version 5 and names the move is believed when it says it moved. A
   target that says no is asked again every 350 ms while the pointer rests on it, since Chrome answers before its
   page has decided. It is the only clock, and at rest there is neither thread nor connection.
-  Windows and macOS have no such part yet, so no drag begins there and the mouse selects text. Windows waits for
-  its console, which drops these sequences.
+  On macOS the system does the work (`crates/ori-app/src/system/mac/gift.rs`). A target asks for data on the
+  thread of our windows, which must not wait for a program, so all of it is asked for as the drag begins, up to
+  64 MB of a kind, and the drag goes up once the list of files is there. What has not come when a target
+  wants it is missing for that drag. Files go as their addresses, and their end never names a move, since Finder
+  moves them itself and may still be at it. What came whole stays until something else is on the
+  system's board for drags, as Safari reads after the end. The system has no call to end a drag, so one that
+  its program ends gets the key by which a person would, and its board is emptied. At rest there is neither
+  thread nor timer.
+  Windows has no such part yet, so no drag begins there and the mouse selects text.
 - The data goes from the thread that reads the program to one that writes to the target, with
   1 MB between them at most (`crates/ori-app/src/giving.rs`, 5). A target that does not read holds back that
   program and no other. Whoever ends the drag ends the wait: a closed pane, a new drag, a target that is gone.
@@ -388,11 +395,9 @@ use the same interfaces.
   is one reader, the built-in theme included, and one file to edit. The person's files are
   never replaced unasked, and every guess is told. A list
   tries each theme on what is open: the change stays unsaved until it is chosen.
-- A theme that is being made (`theme.make`) is worn without being in a file: the store gives
-  its colours for all that has the scheme it was begun from. Windows take them on once before
-  a picture is drawn, however often they changed since the last one. Nothing of it exists
-  while no theme is being made, but for one that was left with changes, which waits to be
-  taken up again.
+- A theme that is being made (`theme.make`) is known to its panel alone until it is saved.
+  Nothing of it exists while no theme is being made, but for one that was left with changes,
+  which waits to be taken up again.
 - Plugins see output as `pane.printed`: whole lines, once each, never again when a screen is
   redrawn or rewrapped. A plugin has one batch at a
   time, of at most 500 rows; what comes faster is passed over and counted, so that a slow
@@ -411,6 +416,14 @@ use the same interfaces.
 - A program that asks hears how large the window, its text and the screen are. Where the
   window stands is not told: Wayland tells it nobody, and elsewhere each move would have to wake
   every pane. The title is never told, since a program could have the shell read it as typed.
+- What the terminal can do is told as it is: each number in the answer to `CSI c` is of something that works, texts for
+  keys and the status line only while programs may have them, and devices that there are not are told as missing. There are never more than 16, as Neovim reads no more.
+- A program can take the cursor with its looks and sets, the tab stops and the table of colors along and bring them
+  back (`crates/ori-vt/src/terminal/state.rs`). A report that is not whole changes
+  nothing. A set that a program loaded is told as ASCII or Latin-1, since the program chose its name. The colors are
+  told in hundredths, so only those that would be told otherwise are set, and one that is the theme's again follows
+  the theme. Tab stops and the table of colors are not told while more than 64 KB of answers wait: the question is
+  passed over, and the program may ask again.
 - Controls of one byte (0x80 to 0x9F) are read only after a program left UTF-8 by `ESC % @`, since
   in UTF-8 such a byte is a part of a letter. Keys, the mouse and answers are sent with them if it
   asked for that too, by `ESC SP G`. Text
@@ -532,7 +545,7 @@ most are tabs, names and folders, more than text.
 ## How a program comes up
 
 On Linux and macOS this is code of our own (`crates/ori-pty/src/unix/start.rs`); on Windows
-the system's console has a way of its own (`crates/ori-pty/src/windows/console.rs`).
+a console has a way of its own (`crates/ori-pty/src/windows/console.rs`).
 
 - Both ends of a terminal are opened so that nothing else inherits them. If they were marked
   a moment later, a program that another thread starts in between would hold the terminal, and
@@ -544,6 +557,18 @@ the system's console has a way of its own (`crates/ori-pty/src/windows/console.r
   file does not exist, is a folder, may not be run, or names a program that is missing.
 - The terminal is told that letters are UTF-8, so that taking one back where lines are read
   takes back all of its bytes.
+
+On Windows a console stands between a program and the app. The system's own leaves out what it does
+not know, such as pictures and `tmux -CC`. So the app brings Microsoft's newer one, `conpty.dll` with
+`OpenConsole.exe`, in a folder named by its version beside the app, and loads it by its full path from
+there alone. The system's is taken if a setting says so, if the
+files are missing or do not start, and for the rest of the process once a newer one has ended by
+itself. The newer one passes output on unchanged and never draws again: the terminal alone knows where
+the cursor is. So the prompt keeps its row at every size and goes back to it once there is room, as
+PowerShell goes on typing there, and the talk with tmux answers the console when it asks for the
+cursor in between. Measured in a VM, system's and newer: 100 MB of plain text 8.1 and 1.2 s, coloured
+6.9 and 1.6 s; 1.4 and 2.2 MB of memory for each console; 92 and 0 of 20,000 lines lost while the
+window changes size; the first prompt of cmd after 23 and 21 ms. On Linux and macOS there is none of it.
 
 ## Programs that outlive the app
 
@@ -578,7 +603,7 @@ none does.
   is told of the windows, tabs and splits in the next turn of the event loop after a change, once for all that changed together and only if it differs, which is newer than the file; what
   stands in neither gets a tab. Panes out of sight are taken up as well.
 - While nobody shows a program, the daemon reads what it prints, or it would stand still, into
-  a terminal of its own with 10,000 lines. `Terminal::again` in
+  a terminal of its own with as many lines as `scrollback.lines` allows. `Terminal::again` in
   `crates/ori-vt/src/terminal/again.rs` puts down the state of a terminal as bytes that bring another
   one there exactly, in the middle of a sequence or a letter too. Nothing is answered meanwhile, or
   again.
@@ -586,8 +611,10 @@ none does.
   While several show it, the daemon reads (`crates/ori-daemon/src/shared.rs`), keeps a screen of its own and writes to each
   window by a thread for each, so that a slow one holds nobody up; the last one gets the terminal back. That costs about
   3 MB with 10,000 lines and 0.1 MB for each window beyond the second, of which 2.1 MB stay when it is one window again.
-  Which window gets, answers and sizes the shell is decided in `crates/ori-daemon/src/views.rs`. No command of the app opens
-  a second view yet.
+  Which window gets, answers and sizes the shell is decided in `crates/ori-daemon/src/views.rs`. `tab.show_again` shows the
+  program of a tab in another window, and `pane.watch` makes a pane read-only. The window typed in last sets the size.
+  Where that is larger than a pane, the pane shows the part with the cursor, and the status bar says so. A service says in its greeting that several can show a shell (`shares`). On a Mac one
+  that does not is not asked to, as the program could stand still for good.
 - **What a crash loses** is the text on the screen of the window that died, and what it had read and not
   shown. How the terminal was set is not lost: the window notes it in a shared piece
   of memory whenever it changes. The program is told of another size when its window
@@ -599,9 +626,14 @@ none does.
 - Closing a pane or a tab ends what is in it. Where something runs in a window that is closed, some want to be asked
   and others want it to go on, so the question offers both, and `app.on_close = "leave"` does the second
   unasked. `crates/ori-app/src/restore/left.rs` leaves a window: each program goes to the daemon with the
-  state of its terminal, 10,000 lines and 16 MB at most, and with how the window was. The next start brings all of it
+  state of its terminal and with how the window was. The next start brings all of it
   back, and `window.take` one window at once; `window.left` lists them. A window whose shells only wait
-  is just closed.
+  is just closed. The state has as many lines as the setting allows, up to 256 MB, and is cut at its older end beyond
+  that. If it is longer than 16 MB, it goes in parts to a side that says it takes them; an older version gets the last
+  16 MB, or the 10,000 lines that it holds.
+- If a shell cannot be handed to a window, the daemon keeps it and reads on. A window that a message does not reach
+  counts as gone. One whose own line ends asks the daemon whether it still has the shell before it reads by itself, so
+  that two never read one terminal.
 - **Shells of another machine** (`crates/ori-daemon/src/far.rs`): the person's own `ssh` starts this program there with a
   word of its own, and that is a window of the daemon there. Everything goes over its two streams, one
   login for all panes of a machine. The machine belongs to the pane.
@@ -624,17 +656,19 @@ none does.
     The two then say which version is where and do not join, so this takes the shells of other machines from everyone who has
     not updated both ends. **A field of the greeting** is for everything else: a side says in it what it can read, a side
     of before leaves it out, and it is then not sent what it does not know. That holds for a new kind of message too,
-    as an unknown one ends the line. `any_folder` is the first such field.
+    as an unknown one ends the line. `any_folder` is the first such field, and `clears`, by which the far end
+    says that it knows `Order::Clear`, the second.
   - A folder goes over the line as its bytes, since Windows and Unix write paths down differently. A name that is no
     text is told only to a side that said `any_folder`. On Windows its bytes are kept as lone surrogates, so that a
     split opens in the same folder.
   - A pane that is shown late has the size that it was given in the meantime.
   - If `ssh` is not there, no pane opens, and the message names `app.ssh` and where Windows has one.
-  - **A machine without the app** can be given this very file (`crates/ori-app/src/hosts/copying.rs`). It is looked at first, over the same ssh, which changes nothing there. Only if it has the
+  - **A machine without the app** can be given this very file (`crates/ori-app/src/hosts/copying.rs`). What finds no app there says what machine it is, which changes nothing. Only if it has the
     same system and processor, no file of that name and a folder that can be written to, the person is asked. A yes sends
     the file through ssh's input: nothing is downloaded, as many such machines reach no other. It gets its name only
-    once all bytes are there and it has run, so one that cannot run there leaves nothing. Then the panes that
-    waited start by themselves. All that is said passes through the shell of the login to `sh`, in single quotes.
+    once all bytes are there and it has run, so one that cannot run there leaves nothing. Then it is started
+    over the same connection, and the panes that waited go on by themselves: each connection more may ask for a
+    password or a key once more. All that is said passes through the shell of the login to `sh`, in single quotes.
   - It asks each time a pane is opened there, as without the app nothing comes of that pane; a "no" ends the matter for
     this pane. At rest there is no thread and no list for it.
   - Links to files, folders and the scripts that mark prompts are matters of the other machine: nothing it prints opens a
@@ -646,7 +680,9 @@ none does.
 - Each version of the protocol has a socket of its own. A newer app starts nothing in an older daemon, but
   takes up what was left there, in the words of that version, from number 3 on; `Older` in
   `crates/ori-daemon/src/client.rs`. It has a line there only while it shows one of its shells, so that
-  daemon ends with its last. A daemon of a number that is not known is said to be there and left alone. One
+  daemon ends with its last. The number also goes up when new shells are to have what an older daemon cannot
+  do: an update ends no daemon, and with the same number the old one would be asked for new shells for as long
+  as one of its own is open. A daemon of a number that is not known is said to be there and left alone. One
   that is started at the socket of another number refuses, which happens if the file of an app that runs is
   replaced; that app then runs its shells itself.
 - A new window comes up normal, maximized or in full screen (`window.start`), and the first one at a place if one
@@ -654,19 +690,36 @@ none does.
   `window.remember` a new window looks like the one that closed last, kept in `window.json` beside the other state
   and written only when a window goes. Windows that come back with their tabs keep their own look, and their place
   where the system tells it, which Wayland does not. A place counts only while a screen is there.
+- **Ended panes.** `panes.ended` says which panes stay when their program has ended: those that
+  failed before anything was typed there, all, or none. A line
+  below the output names the program, its code and two keys: Enter runs the same command again, in
+  the same pane, folder and profile, below what the last one printed; Ctrl+D closes.
+  Ctrl+C does nothing there, as whoever presses it twice to stop a program would lose the pane.
+- **Starting again.** `pane.restart` runs the program of a pane once more in its place, with its
+  command, folder, profile, host and size, and what was printed stays above. The pane gets a new
+  content id, so that neither late output nor the late end of the old program reaches the new one.
+  It asks first whenever closing the pane would. Panes of tmux refuse, as their programs belong to
+  tmux.
 - **Clearing.** `scrollback.clear` clears a pane whatever runs in it, with Cmd+K on macOS and no key elsewhere.
   `all` moves the prompt and what is typed there to the top and drops everything above; `history` drops the
   scrollback only and leaves the screen. In a program that fills the pane both drop only the scrollback. The
-  terminal does it itself and types nothing to the shell, so that it works while a program runs. Windows' own console has a copy of the screen and no call to clear it.
-- **Ended panes.** A pane whose program failed stays, with the program, its code and both keys in a line: Enter
-  runs the same command again, in the same pane, folder and profile, below what the last one printed; Ctrl+D
-  closes. Ctrl+C does nothing, as whoever presses it twice to stop a program would lose the pane.
+  terminal does it itself and types nothing to the shell, so that it works while a program runs. On Windows a console has a copy of the screen. The newer one can drop
+  it but for the row with the cursor, which is done only while nothing but `cmd` runs in it: any other editor of
+  lines would go on at its old row. There `all` keeps that one row, of a longer prompt too. Everywhere else on
+  Windows `all` drops only the scrollback, and the status bar says so.
+  Our own copies are told (`Source::clear` in `crates/ori-pty`), or the lines would be back when a window takes the
+  shell up: the screen of the daemon while several windows show a shell, which passes it on to the other windows, and
+  that of the far end for a shell of another machine. A window alone with a shell of this machine has the only copy.
+  An older far end does not know the order and would end the line at it, so it is not sent, and the status bar says
+  that the lines may still be there. What is printed in the moment before the order arrives is cleared in the copy
+  too. If a pane is cleared while its line is down, the far end does not hear of it, and its text comes back with
+  the line. What tmux itself keeps of a pane that it shows here is not cleared.
 - **Settings from other files.** `include = ["colors.toml"]` at the top of a settings file takes in others. Of
   those the later counts more than the earlier, and the file that names them most. Names count from the
   folder of the file that says them, and `~` works. A missing file is told with its line and stops nothing;
   it counts as soon as it is there. At most 64 files, 8 deep and 4 MB together; a circle is told and not
   followed. All of them are watched like the settings file itself, and while one is half written, what it said
-  before stays.
+  before stays. What is wrong in one is told with the file it stands in, to scripts by `settings.file` as well.
 - On Linux each program in a pane, and the daemon, gets a scope of its own from the person's systemd
   (`crates/ori-app/src/system/linux/scopes.rs`), as Konsole and VTE do it
   and [people asked of tmux](https://github.com/tmux/tmux/issues/428).
@@ -693,6 +746,8 @@ been asked, and that it leaves them without a terminal.
   manager or to whoever built it: that one never offers an update and never looks for one. Neither does a build without a key, which could take none.
 - On Linux a desktop finds the icon by the name of the app, among installed files. The program gives its
   windows the same icon (`crates/ori-app/src/system/linux/icon.rs`), for a copy that was never installed. The installed one comes first, as a set of icons may have its own.
+  It is given after the second picture of a window, as asking the desktop and unpacking it would hold up
+  the first by more than a millisecond.
 - **Consent**: `app.updates` stands at `ask`, and nothing goes out before a yes, as a terminal has
   to work without the network. The installers of Linux and Windows ask when
   a person runs them; in all other cases the app has one sign in its status bar, once. An answer
@@ -935,8 +990,9 @@ programs want the pointer to say what a click does.
 - A sequence may have 256 numbers instead of 32, so that a hundred cursors fit in one.
 - `crates/ori-vt/src/terminal/shapes.rs` knows the pointer's shapes by their names in CSS, with
   a stack of 16 for each of the two screens. Other names change nothing.
-- Over a link or folded lines, and with Shift held, the pointer is ours. The shape changes at
-  once, not with the next movement.
+- Over a link or folded lines the pointer is ours, and with Shift held too, unless the program asked for
+  Shift. The shape changes at once, not with the next movement.
+- A program may say when typing hides the pointer. If it says nothing, the person's setting holds.
 - `crates/ori-vt/src/terminal/locator.rs` is DEC's locator, which few ask for. It takes clicks only if the program wants them
   reported, and never the wheel. The terminal hears of the pointer even while nobody asked,
   as a program may turn the locator on and ask at once. Like the mouse modes, it goes off
@@ -946,8 +1002,11 @@ programs want the pointer to say what a click does.
 
 ## What shows through
 
-- Only the plain ground of the panes lets anything through. Text, cells with a colour of
-  their own, floating panes and all that is around the panes stay solid.
+- The plain ground of the panes lets through what is behind. Text, floating panes and all that is
+  around the panes stay solid. Cells with a colour of their own do too, unless
+  `window.opacity_colors` is on: people whose editor or tmux paints its own ground ask for that. Their ground then covers as much as the plain one and stands in
+  its place, as two see-through grounds over each other would let less through and mix their
+  colours. What marks something, a selection, a match or the cursor, stays solid.
 - `window.opacity` and `window.blur` are two settings. `window.solid` makes one window
   solid for a while.
 - The app's own colour is cut to what is around the panes (`crates/ori-render/src/quad.rs`),
@@ -1007,7 +1066,7 @@ Sixel and as iTerm2 sends them.
   scrolls, leaves and goes with its text.
 - What a program sends is never trusted. A picture has at most 10,000 pixels a side and
   4,096 frames, a screen 4,096 places. All screens, pages and the status line together keep
-  160 MiB of pictures. When that is full, pictures out of sight go first, then the oldest of
+  as much of pictures as `panes.picture_memory` says, 160 MB unless set. When that is full, pictures out of sight go first, then the oldest of
   the screen that shows; a page that does not show never pushes out what does. Data is
   unpacked no further than the size it was announced with.
 - A program may name a file or shared memory in place of sending pixels. The core has no
@@ -1149,8 +1208,9 @@ A chord ends in a key or in a button of the mouse, notches of the wheel among th
 (`crates/ori-app/src/keys.rs`), so all that a key can depend on holds for both.
 
 - `crates/ori-app/src/menu.rs` asks the table before a press or a notch does what it usually
-  does. A program that has the pointer is asked first, unless Shift is held, and that
-  Shift is then no part of the binding.
+  does. A program that has the pointer is asked first, unless
+  Shift is held, and that Shift is then no part of the binding. A program that asks for Shift gets it,
+  but only while it has the pointer.
 - Fingers on a pad add up to notches; what is left over counts for the next.
 - The menu is the list of the palette with a place of its own, so keys and screen readers
   work it. Its rows are commands of the registry by their names.
@@ -1187,6 +1247,10 @@ how it ended, when somebody asks and not before.
   As login shells they are left as they are. They never say that a
   command begins, only how the last one ended. So what runs in them is not saved, nor told of when
   it ends, and a command that waits for their prompt comes from a file that somebody wrote.
+- The bash that comes with macOS is 3.2 and is started as it was asked for, with no prompt marked. The way
+  into a newer one, `--posix` with a file in `ENV`, would have it read neither our lines nor the person's own
+  files. It is known by the file that is run and not by its name, so `bash` from a `PATH` with a newer
+  one in front of it is marked.
 - WSL starts whichever shell the person has there, so nothing can be said to it: bash finds our
   lines in its environment, and takes them out of it at its first prompt. Others in WSL are not marked.
   A bash that is marked on Windows also says in which folder it is, as the system cannot tell.
@@ -1293,6 +1357,16 @@ editor that links open files with.
   which moved the window and ended every drag.
 - An empty toolbar makes the title bar as tall as ours. It would also take every press
   on the bar, so those go to our view directly, except on the buttons and the edge.
+- The system moves a window by its title bar before the app hears of the press. Our tabs
+  lie there, so our view claims the whole title bar through
+  `_opaqueRectForWindowMoveWhenInTitlebar`. Apple documents this nowhere; Chromium relies
+  on it too. At the start we ask whether the system's views still know the name. If they do
+  not, the window is made unmovable: tabs and moving by the bar keep working, but the system
+  no longer tiles the window. If Apple keeps the name and stops heeding it, we cannot
+  notice, and dragging a tab moves the window. So that is tried on each new macOS.
+- To move a window by our bar the system is given the press that began it, which each
+  window keeps until the button is let go. The window library gives it the latest movement,
+  with which the window follows only for a part of the way, or not at all.
 - In full screen the system puts its title bar into a window of its own. What that shows
   is hidden, and standard buttons from the system stand in our bar instead.
 - How far the menu bar is out is read from `revealAmount`, which is not public; browsers
@@ -1427,6 +1501,9 @@ bound:
   Alacritty since 2017 (alacritty#969).
 - Scrollback has a budget in bytes beside its lines: a long link in every cell once
   took 610 MB for 375 lines, and now 77 MB at most at 200 columns.
+- At its limit of lines the newest row of the scrollback is written into the oldest one's storage, and only the place
+  where they begin moves on. Whoever adds or takes rows has them put in order first, which moves no more rows than
+  were written over since.
 - Events that nobody took, and answers that a program does not read, are dropped
   beyond a bound; what the person typed never is.
 - The clipboard is read on a thread of its own, since the program that has it may hang.
@@ -1458,10 +1535,18 @@ measured from the start.
   coloured cells 9, where it was 30.
 - Parsing a run of text costs one scan and one row write, not a call per cell.
 - Scrolling reuses row storage and moves no cells.
+- Where more plain lines come at once than there are rows that scroll, those that would have left before anybody could
+  look go straight into the scrollback, or nowhere in a region and on the alternate screen that keep none (`pass_lines` in
+  `crates/ori-vt/src/terminal/edit.rs`). Everything else is printed as usual, and what is there afterwards is the same.
+  A flood of short lines costs 62 % fewer instructions so, one above a last line that stays 74 %, and one on the
+  alternate screen 87 %.
 - The renderer copies out only changed rows, under a short lock, and never holds
   the lock while it talks to the GPU.
 - The shell starts as soon as the window has a size, and the first frame waits for
   neither plugins nor a font scan: both have caches or load behind it.
+- After each turn of the main loop the app asks whether anything may look different from before, and goes through the
+  panes only then. With 20 tabs a key costs as much as with three. Choosing a tab or a pane arranges and draws its own
+  window and no other; whatever can change more than that still arranges all of them.
 
 - The sheets of letters stop at 2048 a side, 4 MB for plain letters and 17 MB for coloured ones, with a copy of the
   same size in the program's memory. A full sheet is emptied and starts small again. Only when what
@@ -1471,7 +1556,7 @@ measured from the start.
 ### Cost of being open
 
 Users judge a terminal by what it costs while it does nothing, and by how soon a
-new window can be typed in ([what they say]).
+new window can be typed in.
 
 - Nothing is drawn unless something changed. A cursor stops blinking 15 seconds
   after the last input, the time kitty and Windows Terminal use; then no timer
@@ -1482,6 +1567,12 @@ new window can be typed in ([what they say]).
   a lock while it opens a driver, and a picture that needs that waits. A window shows after 15 ms on the test laptop, against
   52 ms when it waited for the driver, 26 ms for foot and 80 ms for Alacritty. A
   machine without a usable GPU goes on this way.
+- Where the processor goes on drawing, only the lines that changed are drawn, and lines that scrolled are moved
+  (`Past` in `crates/ori-render/src/software.rs`). Each band of rows as tall as a line of text has one number for
+  all that it is made of. The numbers of the last three pictures are kept, because desktops hand out two or three
+  buffers in turn; a buffer that is older than those is drawn whole. A key then costs 0.23 million instructions
+  instead of 0.51, and a line that scrolls a full window of 1920 x 1200 costs 0.70 instead of 1.48. The numbers
+  take less than 3 kB at 4K. The finished picture is still handed to the desktop whole.
 - The shell starts before either, so it gets ready beside them.
 - On Linux only the Vulkan driver of the GPU that shows the boot screen is
   loaded, unless the person's environment names another. Loading all thirteen
@@ -1497,8 +1588,7 @@ new window can be typed in ([what they say]).
   to look for. Its cell stays empty until then. What was found is kept in a file of about 1 kB,
   which holds only as long as the font folders are unchanged.
 - Where no font is set, the app has those of the system: its interface font for
-  tabs, menus and settings, its fixed-width one for panes. People ask for this
-  ([what they say]). The first window takes what the
+  tabs, menus and settings, its fixed-width one for panes. People ask for this. The first window takes what the
   desktop's own files name, without opening a font to find it. After its picture all fonts are
   looked through once. On Linux a short-lived process of the
   same program does that (`crates/ori-app/src/fonts/own/apart.rs`), so that fontconfig and what it loads do not stay
@@ -1513,13 +1603,54 @@ new window can be typed in ([what they say]).
   own code it is about 1 million instructions. IBM Plex Mono stays as the last
   resort and as a choice.
 - Bold and italic text can each have a list of families of its own, and italic text can be shown upright; by default
-  the main family's own styles are used. Some people ask for each
-  ([findings 4 and 5]). A family that is named is used at the weight that is set, even if that is
+  the main family's own styles are used. Some people ask for each. A family that is named is used at the weight that is set, even if that is
   no heavier than the rest, since a font passed over for not being bold surprised those who had named it. Text that is
   both takes the list for italics, then the one for bold, slanted. A family that is not installed leaves the text to
   the next one, and at last to the main family. The files found are remembered in `chosen-fonts` with those of the
   other fonts, so that a later start looks up no name. At the defaults nothing is loaded for it, and drawing costs the
   same within 0.1 %.
+- Ranges of characters can be given a font of their own (`text.ranges`), which counts even where the main font has
+  them, as people change icons, emoji and Chinese characters so. Where entries
+  overlap, the narrowest wins. How many columns a character takes never follows from this, since programs count on it.
+  The fonts are looked for on the thread that looks for missing signs, and remembered with those; until one is found
+  the text is drawn as usual. A family that is not installed is told once, as a problem of the settings with its line,
+  and leaves its characters as they were. Without an entry nothing is loaded, and drawing costs the same.
+- Bold text keeps its color by default. `colors.bold` turns the first eight colors into their bright ones, and only
+  those: a color by a higher number or by its parts was meant as it is. Text
+  without a color is the case such a switch forgets, so `colors.bold_text` gives it one of its own, which a program
+  may change for its pane.
+- The room between letters is a share of what the font gives (`text.letter_spacing`), since a share holds for every
+  font and size and a number of pixels does not. Letters keep their size and stand
+  in the middle of their columns, also where those are narrower than the letter; only what is wider than the font's own
+  room is made smaller. Boxes and blocks fill the cell as always, and clicks go by the same width. Above 1 signs are not
+  joined: many fonts build a joined sign from one piece for each column, and the pieces come apart. Arabic is joined by
+  other features and stays whole. At the default this adds nothing to what drawing costs.
+- Where the first cell of a pane is, only `Site::corner` says. With `text.centered` it goes by the grid there is room
+  for and not by one that was given, so that text does not move when another grid is given. It is reckoned when asked for and keeps nothing.
+- On a Mac the library that shows what the processor drew leaves its layer in the window for good. `system::taken_over`
+  takes it away once the GPU's second picture is there: it would hide the desktop behind a see-through window and keep a
+  picture of the window in memory.
+- On a Mac an app that draws with Metal costs some 60 MB before it shows anything, and another 42 MB from the first
+  copy its GPU makes, however small. Where both share one memory none is needed: `gpu::Direct` lets the processor write
+  letters and pictures into their textures (`crates/ori-app/src/system/mac/shared.rs`), and each frame's quads go in a
+  new buffer, since the GPU may still read the last one. A window of 800 x 500 takes 90 MB instead of 134, at the same
+  speed. wgpu makes one such copy itself when it starts, so `libraries/wgpu-core` is the published source with that
+  place changed; `Cargo.toml` names it.
+- `libraries/winit` is the published source with one change under X11: libX11 waits for an input method without a limit,
+  and one that ended at the wrong moment stopped the app for good. So the app starts with what is built into libX11, a
+  thread with an X connection of its own asks an input method whether it answers before it is opened, and a call to one
+  takes a second at the most. Without `XMODIFIERS` there is neither the thread nor
+  the connection.
+- macOS keeps large pieces of memory that were given back for the next time they are asked for. So there pieces of 1 MB
+  and more come from the system one by one and go back to it at once (`crates/ori-app/src/system/mac/large.rs`).
+- The thickness of underlines is a factor on what the font says (`text.underline_thickness`), and reaches underlines and
+  links only: one number for these, for the lines between panes and for drawn boxes is what people object to elsewhere. The line grows downwards and stops at the bottom of its row, so it never moves up
+  into the letters. Double and curly lines keep their gap and their wave, so they stop earlier. With the built-in font at
+  15 px there are 3 pixels below the letters: a single line gets 3 of them at the most, a double one stays at 1, 1 and 1.
+- A pane without the focus can go towards its own ground (`panes.fade`), which is reckoned into its quads after they are
+  listed, and only if it is set. It stops where the scheme's own text would have less
+  than 3:1 against the scheme's ground, or less than `colors.contrast` if that is more. Only that pair is reckoned with:
+  coloured text, and programs with a ground of their own, can end lower.
 - A hidden pane can give back its picture (`Screen::rest`), 178 to 957 kB by size and colours; coming
   back costs one new page, 4.5 million instructions at 50 x 100 cells.
 - Lines that leave the screen are packed: a byte for each ASCII character and a
@@ -1534,6 +1665,7 @@ new window can be typed in ([what they say]).
   for a title, a bell or the like, however much it prints.
 - A laptop's second GPU is left asleep. Mesa's Vulkan drivers open every GPU to
   see whether it is theirs, and waking one took 2 to 3 seconds of the first launch.
-  So with Mesa and a second GPU, OpenGL goes first, for about 13 MB more memory;
+  So with Mesa and a second GPU, OpenGL goes first, for about 37 MB more memory: 70 MB
+  instead of 33 on a laptop with Intel and NVIDIA;
   everywhere else it is started only where the system's own interface fails.
   `ORI_TERM_GRAPHICS` names the one to try first, `vulkan` or `opengl`.

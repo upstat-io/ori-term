@@ -13,26 +13,31 @@ mod grab;
 mod icon;
 mod keys;
 mod kinds;
+mod loaded;
+mod mixed;
 mod notices;
 mod play;
 mod ring;
 mod scopes;
 mod selection;
 mod tearoff;
+mod xforward;
 mod xgift;
 
-pub use super::bare::{OWN_FRAME, reveal};
-pub use super::unix::{Folder, containers, drawable, free, is_local, is_minimized, keep_private, leave, let_through, permissions, read_same, settle_file, shells, silence, taken_over};
+pub use super::bare::{OWN_FRAME, direct, reveal};
+pub use super::unix::{Folder, containers, drawable, free, is_local, is_minimized, keep_private, leave, let_through, permissions, read_same, settle_file, shells, silence};
 pub use blur::{Blur, blur};
 pub use board::Board;
 pub use dropdown::{Hung, area, dropping, hung, raise};
 pub use font::{GUESSES_FONTS, font_rules, fonts};
 pub use icon::Native;
 pub use keys::Claim;
+pub use mixed::mixes;
+pub use xforward::has_keyboard;
 pub use notices::Service;
 pub use play::play;
 pub use ring::ring;
-pub use scopes::{has_printed, keep_apart, set_apart, was_drawn};
+pub use scopes::{has_printed, keep_apart, set_apart};
 pub use tearoff::{SurfaceId, TearOff as Carrier};
 
 use super::News;
@@ -87,6 +92,9 @@ pub const FINGERS_STOP: bool = true;
 pub const STRETCHES: bool = false;
 pub const DRAWS_ANYWHERE: bool = true;
 
+/// What the processor drew is gone once the GPU has drawn.
+pub fn taken_over(_: &Window) {}
+
 /// Nobody who starts a program can say it here. Desktops have rules of their own for windows.
 pub fn asked_for() -> crate::workspace::Shown {
     crate::workspace::Shown::default()
@@ -95,13 +103,20 @@ pub fn asked_for() -> crate::workspace::Shown {
 /// Every window is on show from the start.
 pub fn show(_: &Window, _: bool) {}
 
+/// A window had a picture: now is the time for what must not hold up the first ones.
+pub fn was_drawn(window: &Window, native: &Native) {
+    native.was_drawn(window);
+    scopes::was_drawn();
+}
+
 /// The longest that the first window waits to hear whether the desktop is light.
 const FIRST_LIGHT: Duration = Duration::from_millis(20);
 
-/// Has freed memory go back to the system. glibc raises its limits for that each time a
-/// large piece is freed, until every closed tab leaves its lines behind. Limits that are
-/// set stay as they are.
+/// Gives back what only the loader needed, and has freed memory go back to the system. glibc
+/// raises its limits for that each time a large piece is freed, until every closed tab leaves
+/// its lines behind. Limits that are set stay as they are.
 pub fn start() {
+    loaded::give_back();
     #[cfg(target_env = "gnu")]
     // SAFETY: these change numbers in the allocator, before other threads start.
     unsafe {

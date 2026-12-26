@@ -109,6 +109,8 @@ fn what_is_shown_never_types_a_line() {
         format!("\x1b]99;i={bad}:p=?;\x1b\\"), format!("\x1b]99;i=a:p=alive;{bad}\x1b\\"), format!("\x1b]5522;type=read:id={bad};{base}\x1b\\"), format!("\x1b]52;c;?{bad}\x07"), format!("\x1b]52;{bad};?\x07"),
         format!("\x1b]22;?{bad}\x1b\\"), format!("\x1b]72;t=a:x={bad};{base}\x1b\\"), format!("\x1bP@kitty-echo|{base}\x1b\\"), format!("\x1bP@kitty-ssh|{base}\x1b\\"), format!("\x1bP@kitty-cmd{{\"{bad}\"}}\x1b\\"),
         format!("\x1bP@kitty-print|{base}\x1b\\"), format!("\x1bP@kitty-ask|{base}\x1b\\"), format!("\x1bP@kitty-edit|{base}\x1b\\"), format!("\x1bP{bad}\x1b\\"), format!("\x1b[?{bad}$p"), "\x1b[?2026$p".into(), "\x1b[?996n".into(), "\x1b[18t".into(),
+        "\x1b[1$w".into(), "\x1b[2$w".into(), "\x1b[2;1$u".into(), "\x1b[2;2$u".into(), "\x1b[7+p\x1b[1$w".into(), format!("\x1bP$q>4{bad}m\x1b\\"), "\x1b[0x".into(),
+        format!("\x1bP1$t1;1;1;@;@;@;0;2;@;{bad}\x1b\\\x1b[1$w"), format!("\x1bP1$t{bad}\x1b\\\x1b[1$w"), format!("\x1bP2$t9/{bad}/17\x1b\\\x1b[2$w"), format!("\x1bP2$p1;2;{bad}\x1b\\\x1b[2;2$u"),
     ];
     let mut t = Terminal::new(SIZE, 0);
     let mut heard = 0;
@@ -144,6 +146,48 @@ fn a_program_that_asks_for_a_size_changes_nothing_by_itself() {
     for event in t.take_events() {
         if let Event::Wish(Wish::Cells(size)) = event {
             assert!(size.rows <= 65_535 && size.columns <= 65_535, "{size:?}");
+        }
+    }
+}
+
+/// Everything that can be read of a terminal and its lines.
+fn seen(t: &Terminal) -> (Vec<String>, ori_vt::grid::Point, std::ops::Range<u64>) {
+    let grid = t.grid();
+    let lines = grid.numbers().map(|n| format!("{:?} {:?}", grid.line(n).unwrap().cells(), (grid.mark(n), grid.goes_on(n), grid.typed(n)))).collect();
+    (lines, t.cursor(), grid.numbers())
+}
+
+/// Many lines that come together are taken together, and nobody may tell that from what is there
+/// afterwards.
+#[test]
+fn a_flood_leaves_what_the_same_lines_leave_one_by_one() {
+    let short: String = (0..3000).map(|n| format!("{}\r\n", "y ".repeat(n % 7))).collect();
+    let full: String = (0..900).map(|n| format!("{n:080}\r\n")).collect();
+    let mixed: String = (0..3000)
+        .map(|n| match n % 701 {
+            300 => format!("{n:0200}\r\n"),
+            400 => format!("\x1b[31m{n}\x1b[m\r\n"),
+            500 => format!("{n} \u{4e00}e\u{301}\r\n"),
+            600 => format!("{n}\n"),
+            _ => format!("line {n}  \r\n"),
+        })
+        .collect();
+    // The last letter, which can be asked for again, is above what stays on the screen.
+    let empty = "word\r\n".repeat(2000) + "last\r\n" + &"\r\n".repeat(100);
+    let before = [
+        "", "\x1b[42m", "\x1b[1m", "\x1b[3;9r\x1b[9;1H", "\x1b[1;9r\x1b[9;1H", "\x1b[1;23r\x1b[24;1Hbelow\x1b[5;1H", "\x1b[2;24r\x1b[1;78Habove", "\x1b[23;24r", "\x1b[?1049h\x1b[2;20r", "\x1b[?69h\x1b[3;40s", "\x1b[20h", "\x1b[?1049h", "\x1b(0", "\x1b[4h", "\x1b[?7l", "\x1b]133;A\x07$ \x1b]133;C\x07",
+        "\x1b[24;1Hlast\x1b[24;1H", "\x1b[24;1H\x1b]133;A\x07", "\x1b[24;80Hx", "\x1b[24;1H\x1b#6", "\x1b]8;;http://a\x07", "\x1bPq#0;2;0;0;0~~\x1b\\",
+    ];
+    // Each comes with every flood and limit in turn, as all together would take long.
+    let mut afters = ["", "\x1b[3b", "\u{301}", "end\x1b[A\x1b[2Kup", "x\x1b[2b"].into_iter().cycle();
+    for limit in [0, 10, 500, 100_000] {
+        for (flood, begin) in [&short, &full, &mixed, &empty].into_iter().flat_map(|f| before.map(|b| (f, b))) {
+            let after = afters.next().unwrap();
+            let all = format!("{begin}{flood}{after}");
+            let (mut whole, mut parts) = (Terminal::new(SIZE, limit), Terminal::new(SIZE, limit));
+            whole.advance(all.as_bytes());
+            all.as_bytes().chunks(20).for_each(|part| parts.advance(part));
+            assert!(seen(&whole) == seen(&parts), "{limit} lines kept, {begin:?}, {:?}, {after:?}", &flood[..20]);
         }
     }
 }

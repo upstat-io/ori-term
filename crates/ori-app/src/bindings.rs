@@ -164,7 +164,18 @@ const PROMPT: [&str; 3] = if cfg!(target_os = "macos") { ["super+up", "super+dow
 /// Command and H hides every app on a Mac.
 const INSERT: &str = if cfg!(target_os = "macos") { "super+i" } else { "ctrl+shift+h" };
 
+/// Keys, a command and its arguments, and when the keys count.
+type Row = (String, &'static str, Value, When);
+
 pub fn defaults() -> Vec<Binding> {
+    let binding = |(keys, command, arguments, when): Row| {
+        let Value::Object(arguments) = arguments else { return None };
+        Some(Binding { chords: vec![Chord::parse(&keys)?], command: Some(command.into()), arguments, when })
+    };
+    table().into_iter().filter_map(binding).collect()
+}
+
+fn table() -> Vec<Row> {
     let mut table = vec![
         (format!("{APP}+c"), "edit.copy", json!({}), When::Always),
         ("ctrl+c".into(), "edit.copy", json!({}), When::Selected),
@@ -239,11 +250,7 @@ pub fn defaults() -> Vec<Binding> {
         let to = if number == 9 { -1 } else { number };
         table.push((format!("{APP}+{number}"), "tab.select", json!({ "number": to }), When::Always));
     }
-    let binding = |(keys, command, arguments, when): (String, &str, Value, When)| {
-        let Value::Object(arguments) = arguments else { return None };
-        Some(Binding { chords: vec![Chord::parse(&keys)?], command: Some(command.into()), arguments, when })
-    };
-    table.into_iter().filter_map(binding).collect()
+    table
 }
 
 /// The chords of `ctrl+a c`. The space key itself is written `space`. A button of the mouse
@@ -338,7 +345,8 @@ mod tests {
     fn every_default_runs_a_command_with_arguments_it_takes() {
         let (registry, bindings) = (registry(), defaults());
         // One that cannot be read would be missing without a word.
-        assert_eq!(bindings.len(), if cfg!(target_os = "macos") { 67 } else { 63 });
+        let lost: Vec<_> = table().into_iter().filter(|r| Chord::parse(&r.0).is_none() || !r.2.is_object()).map(|r| r.0).collect();
+        assert_eq!((lost, bindings.len()), (vec![], table().len()));
         for (at, binding) in bindings.iter().enumerate() {
             // The first would win, and the other never run.
             let taken = |b: &&Binding| b.chords == binding.chords && b.when == binding.when;

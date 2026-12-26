@@ -40,10 +40,11 @@ impl Drop for Blur {
     }
 }
 
-/// Asks for it. It shows with the next picture of the window.
+/// Asks for it. It shows with the next picture of the window. None if the desktop says that it
+/// does not blur, as KDE does while the person has its effect turned off.
 pub fn blur(window: &Arc<Window>) -> Option<Blur> {
     match window.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Wayland(_) => effect(window).or_else(|| {
+        RawWindowHandle::Wayland(_) => effect(window).unwrap_or_else(|| {
             window.set_blur(true);
             Some(Blur::Older(window.clone()))
         }),
@@ -86,16 +87,18 @@ delegate_noop!(Can: WlCompositor);
 delegate_noop!(Can: WlRegion);
 delegate_noop!(Can: ExtBackgroundEffectSurfaceV1);
 
-fn effect(window: &Window) -> Option<Blur> {
+/// None if the desktop does not know the common protocol, and within that none if it knows it
+/// and does not blur.
+fn effect(window: &Window) -> Option<Option<Blur>> {
     let connection = foreign::connection(window)?;
     let (globals, mut queue) = registry_queue_init::<Can>(&connection).ok()?;
     let handle = queue.handle();
     let manager: ExtBackgroundEffectManagerV1 = globals.bind(&handle, 1..=1, ()).ok()?;
     let compositor: WlCompositor = globals.bind(&handle, 1..=6, ()).ok()?;
     let mut can = Can::default();
-    let answered = queue.roundtrip(&mut can);
+    queue.roundtrip(&mut can).ok()?;
     let surface = foreign::surface(window, &connection)?;
-    let effect = (answered.is_ok() && can.0).then(|| {
+    let effect = can.0.then(|| {
         let effect = manager.get_background_effect(&surface, &handle, ());
         // The desktop cuts it to the size that the window has at the time.
         let all = compositor.create_region(&handle, ());
@@ -106,5 +109,5 @@ fn effect(window: &Window) -> Option<Blur> {
     });
     manager.destroy();
     connection.flush().ok()?;
-    Some(Blur::Effect(effect?, connection))
+    Some(effect.map(|effect| Blur::Effect(effect, connection)))
 }

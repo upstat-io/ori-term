@@ -2,17 +2,17 @@
 //! used is a control of the system that we only draw, so keys and screen readers work.
 
 use super::wide;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontIndirectW, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW, FW_SEMIBOLD, FillRect,
-    GetDC, HBRUSH, HDC, HFONT, InvalidateRect, LOGFONTW, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    GetDC, HBRUSH, HDC, HFONT, InvalidateRect, LOGFONTW, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{BST_CHECKED, CDDS_PREPAINT, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_SKIPDEFAULT, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR};
+use windows_sys::Win32::UI::Controls::{BST_CHECKED, BufferedPaintStopAllAnimations, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_SKIPDEFAULT, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, SystemParametersInfoForDpi};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const GROUND: COLORREF = colour(0x0e0e12);
@@ -21,6 +21,8 @@ const HOVER: COLORREF = colour(0x24242e);
 const BORDER: COLORREF = colour(0x3a3a48);
 const TEXT: COLORREF = colour(0xd4d4dc);
 const BRIGHT: COLORREF = colour(0xeeeeef);
+/// What cannot be used any more.
+const SPENT: COLORREF = colour(0x7a7a88);
 const ACCENT: COLORREF = colour(0x6d9be0);
 const ACCENT_HOVER: COLORREF = colour(0x85ade8);
 
@@ -48,15 +50,38 @@ pub struct Page<'a> {
 #[derive(Default)]
 struct State {
     answer: Option<bool>,
-    ground: HBRUSH,
     title: HWND,
     scale: i32,
     careful: bool,
     boxes: Vec<HWND>,
 }
 
+/// A page that was answered. It stays until the next one is there or the program ends: without
+/// a window the program would lose its place in front, and the next page would open behind
+/// whatever took that.
+struct Answered {
+    window: HWND,
+    fonts: [HFONT; 2],
+}
+
+impl Drop for Answered {
+    fn drop(&mut self) {
+        // SAFETY: all of it was made on this thread and is used by nothing else.
+        unsafe {
+            DestroyWindow(self.window);
+            for font in self.fonts {
+                DeleteObject(font as _);
+            }
+        }
+    }
+}
+
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
+    static ANSWERED: Cell<Option<Answered>> = const { Cell::new(None) };
+    /// All pages have it, and it goes with the program.
+    // SAFETY: takes a number.
+    static BRUSH: HBRUSH = unsafe { CreateSolidBrush(GROUND) };
 }
 
 fn px(value: i32) -> i32 {
@@ -87,6 +112,9 @@ fn is_risky() -> bool {
 fn draw(about: &NMCUSTOMDRAW) {
     let (window, dc, area) = (about.hdr.hwndFrom, about.hdc, about.rc);
     let (hot, pressed, focus) = (about.uItemState & CDIS_HOT != 0, about.uItemState & CDIS_SELECTED != 0, about.uItemState & CDIS_FOCUS != 0);
+    // Of a page that was answered.
+    let spent = about.uItemState & CDIS_DISABLED != 0;
+    let (hot, pressed) = (hot && !spent, pressed && !spent);
     let id = about.hdr.idFrom as i32;
     let mut text = [0u16; 256];
     // SAFETY: the control is alive while it asks to be drawn, and the text has the room given.
@@ -104,8 +132,8 @@ fn draw(about: &NMCUSTOMDRAW) {
         }
         (RECT { left: square.right + px(10), ..area }, DT_LEFT, TEXT)
     } else {
-        let main = id == IDOK;
-        fill(dc, area, if focus { BRIGHT } else if main { ACCENT } else { BORDER });
+        let main = id == IDOK && !spent;
+        fill(dc, area, if focus && !spent { BRIGHT } else if main { ACCENT } else { BORDER });
         let ground = match (main, hot && !pressed) {
             (true, false) => ACCENT,
             (true, true) => ACCENT_HOVER,
@@ -115,6 +143,7 @@ fn draw(about: &NMCUSTOMDRAW) {
         fill(dc, inside(area, px(2)), ground);
         (area, DT_CENTER, if main { GROUND } else { BRIGHT })
     };
+    let ink = if spent { SPENT } else { ink };
     // SAFETY: the text is as long as was told, and the font is that of the control.
     unsafe {
         let old = SelectObject(dc, SendMessageW(window, WM_GETFONT, 0, 0) as _);
@@ -165,7 +194,7 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             0
         }
         WM_CTLCOLORSTATIC => {
-            let (ground, title) = STATE.with_borrow(|s| (s.ground, s.title));
+            let (ground, title) = (BRUSH.with(|b| *b), STATE.with_borrow(|s| s.title));
             // SAFETY: the system gives the place that is drawn on.
             unsafe {
                 SetBkMode(w as HDC, TRANSPARENT as i32);
@@ -215,10 +244,11 @@ pub fn show(page: &mut Page) -> bool {
     // SAFETY: every name ends with a zero and outlives its call, handles are those just made,
     // and all of it happens on this thread.
     unsafe {
-        STATE.with_borrow_mut(|s| *s = State { ground: CreateSolidBrush(GROUND), scale: GetDpiForSystem() as i32, careful: page.careful, ..State::default() });
+        STATE.with_borrow_mut(|s| *s = State { scale: GetDpiForSystem() as i32, careful: page.careful, ..State::default() });
         let own = GetModuleHandleW(std::ptr::null());
         let icon = LoadIconW(own, 1 as _);
-        let kind = WNDCLASSW { lpfnWndProc: Some(hear), hInstance: own, hIcon: icon, hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), hbrBackground: STATE.with_borrow(|s| s.ground), lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        let kind = WNDCLASSW { lpfnWndProc: Some(hear), hInstance: own, hIcon: icon, hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), hbrBackground: BRUSH.with(|b| *b), lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        // For a second page it is there already, and this does nothing.
         RegisterClassW(&kind);
 
         let (large, plain) = (font(true), font(false));
@@ -262,12 +292,12 @@ pub fn show(page: &mut Page) -> bool {
         at += px(16);
         let size = px(150);
         let main = add("BUTTON", &wide(page.yes), WS_TABSTOP | BS_DEFPUSHBUTTON as u32, [px(EDGE) + room - size, at, size, px(36)], IDOK, plain);
-        if let Some(no) = page.no {
-            add("BUTTON", &wide(no), WS_TABSTOP | BS_PUSHBUTTON as u32, [px(EDGE) + room - 2 * size - px(12), at, size, px(36)], IDCANCEL, plain);
-        }
+        let out = page.no.map(|no| add("BUTTON", &wide(no), WS_TABSTOP | BS_PUSHBUTTON as u32, [px(EDGE) + room - 2 * size - px(12), at, size, px(36)], IDCANCEL, plain));
         InvalidateRect(head, std::ptr::null(), 1);
         ShowWindow(window, SW_SHOW);
         SetFocus(main);
+        // Only now that this one is in front.
+        drop(ANSWERED.take());
 
         let mut message: MSG = std::mem::zeroed();
         while STATE.with_borrow(|s| s.answer.is_none()) && GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
@@ -276,14 +306,20 @@ pub fn show(page: &mut Page) -> bool {
                 DispatchMessageW(&message);
             }
         }
-        for (control, (_, on)) in boxes.into_iter().zip(&mut page.choices) {
+        for (&control, (_, on)) in boxes.iter().zip(&mut page.choices) {
             *on = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT;
         }
-        DestroyWindow(window);
-        UnregisterClassW(class.as_ptr(), own);
-        DeleteObject(large as _);
-        DeleteObject(plain as _);
-        STATE.with_borrow(|s| DeleteObject(s.ground as _));
+        // What was asked for begins now, and nothing on the page can be used any more. It is
+        // drawn at once, as nobody hears of anything until the next page.
+        for control in boxes.into_iter().chain(out).chain([main]) {
+            EnableWindow(control, 0);
+            UpdateWindow(control);
+            // The one under the pointer would fade to that, in steps that nobody draws.
+            BufferedPaintStopAllAnimations(control);
+            InvalidateRect(control, std::ptr::null(), 0);
+            UpdateWindow(control);
+        }
+        ANSWERED.set(Some(Answered { window, fonts: [large, plain] }));
     }
     STATE.with_borrow(|s| s.answer == Some(true))
 }

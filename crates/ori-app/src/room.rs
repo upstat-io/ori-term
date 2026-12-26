@@ -223,7 +223,7 @@ pub mod tests {
     use super::*;
 
     pub fn room() -> Room {
-        let cells = Cells { size: 15.0, width: 9, height: 20, baseline: 15, light: 1, underline: 17, strike: 10 };
+        let cells = Cells { size: 15.0, width: 9, height: 20, baseline: 15, light: 1, underline: 17, under: 1, strike: 10 };
         Room { scale: 1.0, size: (1000, 600), edged: true, side: Side::Top, barred: true, titled: true, status: true, hides: false, revealed: None, list: 200.0, sides: [0.0; 2], drop: 0.0, padding: 8, bar: Some(6.0), grips: true, cells }
     }
 

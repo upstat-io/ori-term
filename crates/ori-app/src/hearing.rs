@@ -1,15 +1,21 @@
 //! What programs do in their panes, and what follows from it.
 
+use crate::access::Access;
 use crate::app::App;
+use crate::chrome::News;
 use crate::clipboard::Which;
 use crate::clipboard::asking::Request;
+use crate::closing::STUCK;
 use crate::console::{Console, directory};
 use crate::installed;
 use crate::marks::{self, Announce};
-use crate::pane::Begin;
+use crate::pane::{Begin, regrouped};
 use crate::printed;
-use crate::settings::Restore;
-use ori_mux::{ContentId, Part};
+use crate::screen::Next;
+use crate::settings::{Restore, Stays};
+use crate::sight::{self, Around, Glass};
+use crate::tmux::Tie;
+use ori_mux::{ContentId, Part, Spot, TabId, WindowId};
 use ori_pty::Spec;
 use ori_vt::Event;
 use ori_vt::mode::Mode;
@@ -26,15 +32,15 @@ const KILLED: [u32; 5] = [128 + 1, 128 + 9, 128 + 15, 0xC000_013A, 0x4001_0004];
 
 /// What stands in a pane whose program ended, and what is said if it does not start again.
 const ENDED: &str = "{program} exited with code {code}. Press Enter to run it again or Ctrl+D to close the pane.";
-const STUCK: &str = "Could not start the program again: {why}. Press Enter to try again or Ctrl+D to close the pane.";
-/// How many lines of the last one stay above it.
-const KEPT: usize = 10_000;
+const DONE: &str = "{program} exited. Press Enter to run it again or Ctrl+D to close the pane.";
 
 /// What a batch of events comes to, however many there were.
 #[derive(Default)]
 struct Heard<'a> {
-    /// The title or the folder is another.
-    renamed: bool,
+    /// The title or the name for the tab is another.
+    titled: bool,
+    /// The folder is another.
+    placed: bool,
     /// The title or the folder was told, though it may be the same. Shells that mark no
     /// commands show a prompt by nothing else.
     prompted: bool,
@@ -43,8 +49,10 @@ struct Heard<'a> {
     bell: Option<Option<&'a Note>>,
     /// The program chose another pointer.
     shaped: bool,
-    /// The progress or the colour that its tab shows is another.
+    /// The progress or what a program says that it does is another.
     moved: bool,
+    /// The colour for the tab is another.
+    colored: bool,
     /// A command started or ended, or the folder is another.
     changed: bool,
     /// How long the command took that ended last.
@@ -53,6 +61,32 @@ struct Heard<'a> {
     ended: Option<i32>,
     clipboard: Option<&'a [u8]>,
     primary: Option<&'a [u8]>,
+}
+
+/// Where a pane stands in its tab and window, for what they show of it.
+#[derive(Clone, Copy)]
+struct Stand {
+    /// It has the keyboard in its tab, which then goes by its title, folder and colour.
+    leads: bool,
+    /// The tab has a name that the person gave it.
+    named: bool,
+    /// The tab is the one in front.
+    shown: bool,
+    /// A picture of the tab is shown, with the title and the folder.
+    pictured: bool,
+}
+
+impl Heard<'_> {
+    fn is_renamed(&self) -> bool {
+        self.titled || self.placed
+    }
+
+    /// Whether the bars around the panes say something else now.
+    fn is_told(&self, at: Stand) -> bool {
+        let title = self.titled && (!at.named || at.pictured);
+        let folder = self.placed && (at.shown || at.pictured);
+        self.moved || at.leads && (title || folder || self.colored)
+    }
 }
 
 impl Console {
@@ -64,15 +98,15 @@ impl Console {
         for event in events {
             match event {
                 Event::Title(title) => {
-                    heard.renamed |= self.set_title(title.clone());
+                    heard.titled |= self.set_title(title.clone());
                     heard.prompted = true;
                 }
-                Event::TabTitle(name) => heard.renamed |= self.name_tab(name),
+                Event::TabTitle(name) => heard.titled |= self.name_tab(name),
                 Event::Directory(reported) => {
                     let to = directory(reported).or_else(|| installed::inside(&self.command, reported));
                     let moves = self.directory != to;
                     self.directory = to;
-                    heard.renamed |= moves;
+                    heard.placed |= moves;
                     heard.changed |= moves;
                     heard.prompted = true;
                 }
@@ -112,7 +146,8 @@ impl Console {
         if recolored {
             self.tab = self.pane.with(|t| t.palette().tab());
         }
-        heard.moved = (self.progress, self.tab) != before;
+        heard.moved = self.progress != before.0;
+        heard.colored = self.tab != before.1;
         heard.moved |= doing && self.show_doing(tells);
         heard
     }
@@ -121,36 +156,33 @@ impl Console {
 impl App {
     /// Output that nobody can see wakes the app no more once its tab is marked.
     pub fn quieten(&mut self) {
-        let (mut missed, mut turned, mut resting) = (Vec::new(), Vec::new(), Vec::new());
         let listened = self.plugins.hear(printed::EVENT) || self.plugins.hear(crate::watching::EVENT) || self.plugins.hear(crate::watching::ASKED);
-        // The panes of a tab come one after the other, and are seen alike.
-        let mut last = None;
-        for (pane, spot) in self.session.panes() {
-            let (shown, pictured, visible, kept) = match last {
-                Some((tab, sight)) if tab == spot.tab => sight,
-                _ => {
-                    let front = self.session.window(spot.window).is_some_and(|w| w.active().id() == spot.tab);
-                    // One that dropped down and is hidden has no window.
-                    let shown = front && self.windows.iter().any(|w| w.id == spot.window);
-                    let pictured = self.windows.iter().any(|w| w.pictured == Some(spot.tab));
-                    // People go back and forth between two.
-                    let kept = pictured || self.session.window(spot.window).is_some_and(|w| w.recent().iter().take(2).any(|t| *t == spot.tab));
-                    (shown, pictured, self.may_be_seen(spot.tab, spot.window), kept)
-                }
-            };
-            last = Some((spot.tab, (shown, pictured, visible, kept)));
+        let around = Around { made: Console::made(), regrouped: regrouped(), listened, awaited: self.told.due().is_some() };
+        let glasses = self.windows.iter().map(|w| Glass { id: w.id, covered: w.covered, pictured: w.pictured });
+        let due = self.walked.is_due(&self.session, glasses.clone(), around);
+        // A shown pane that stayed quiet would look frozen, so tests and trials go on to see
+        // that there was nothing to do.
+        if !due && !cfg!(debug_assertions) {
+            return;
+        }
+        let (mut missed, mut turned, mut resting) = (Vec::new(), Vec::new(), Vec::new());
+        for (pane, sight) in sight::walk(&self.session, glasses.clone()) {
             let Some(console) = self.consoles.get(&pane.content) else { continue };
-            let seen = shown || pictured || !console.news || listened || self.told.hears(pane.content);
+            let seen = sight.drawn || !console.news || listened || self.told.hears(pane.content);
             if console.pane.set_seen(seen) {
                 missed.push(pane.content);
             }
-            if !kept && console.pane.is_drawn() {
+            if !sight.kept && console.pane.is_drawn() {
                 resting.push(pane.content);
             }
-            if console.visible != visible {
+            // Of several that show the same one speaks for all, and as long as any is seen it is.
+            let others = console.pane.common().is_some();
+            let visible = sight.visible || others && sight::is_any_visible(&self.session, glasses.clone(), self.showing_same(pane.content).iter().map(|(_, spot)| *spot));
+            if console.visible != visible && console.pane.acts() {
                 turned.push((pane.content, visible));
             }
         }
+        debug_assert!(due || missed.is_empty() && resting.is_empty(), "a pane is shown otherwise, and nothing said so");
         resting.iter().for_each(|content| self.consoles.get_mut(content).into_iter().for_each(|c| c.pane.rest()));
         turned.into_iter().for_each(|(content, visible)| crate::doing::tell_visible(&mut self.consoles, content, visible));
         missed.into_iter().for_each(|content| self.heard(content));
@@ -162,13 +194,27 @@ impl App {
 
     pub fn heard(&mut self, content: ContentId) {
         let Some((pane, spot)) = self.session.showing(content) else { return };
+        if self.consoles.get(&content).is_some_and(Console::is_misplaced) {
+            self.place_again(spot.window, spot.tab);
+        }
+        // The person may be looking at the same program in another window.
+        let beside = self.consoles.get(&content).is_some_and(|c| c.pane.common().is_some()) && self.is_looked_at(content);
         // The one that drops down has none while it is hidden, and its programs go on.
         let mut window = self.windows.iter_mut().find(|w| w.id == spot.window);
-        let Some(console) = self.consoles.get_mut(&content) else { return };
         let shown = window.is_some() && self.session.window(spot.window).is_some_and(|w| w.active().id() == spot.tab);
-        let watched = shown && window.as_ref().is_some_and(|w| w.focused);
+        let tab = self.session.tab(spot.tab);
+        // The tab in front has no mark.
+        let mark = |consoles: &_| tab.filter(|_| !shown).and_then(|t| News::of(t, consoles));
+        let marked_before = mark(&self.consoles);
+        let Some(console) = self.consoles.get_mut(&content) else { return };
+        let watched = beside || shown && window.as_ref().is_some_and(|w| w.focused);
         let events = console.pane.events();
-        let Heard { renamed, prompted, moved, rung, bell, shaped, changed, took, ended, clipboard, primary } = console.gather(&events, shown, watched, self.settings.now.announce, self.settings.now.progress);
+        let heard = console.gather(&events, shown, watched, self.settings.now.announce, self.settings.now.progress);
+        let at = Stand { leads: tab.is_some_and(|t| t.focused() == pane.id), named: tab.is_some_and(|t| t.name().is_some()), shown, pictured: window.as_ref().is_some_and(|w| w.pictured == Some(spot.tab)) };
+        // A screen reader is told the title of every pane in sight.
+        let read = heard.titled && shown && window.as_ref().is_some_and(|w| w.access.as_ref().is_some_and(Access::wanted));
+        let (renamed, told) = (heard.is_renamed(), heard.is_told(at) || read);
+        let Heard { prompted, rung, bell, shaped, changed, took, ended, clipboard, primary, .. } = heard;
         let copied = [(Which::Clipboard, clipboard), (Which::Primary, primary)].map(|(which, data)| data.filter(|d| !d.is_empty()).map(|d| Request::Copied(which, d.to_vec())));
         if rung && let Some(window) = &mut window {
             window.call();
@@ -177,15 +223,16 @@ impl App {
             window.flash(pane.id);
         }
         let bell = bell.map(Option::<&Note>::cloned);
-        if let Some(window) = window.as_mut().filter(|_| renamed && shown) && self.session.tab(spot.tab).is_some_and(|t| t.focused() == pane.id && t.name().is_none()) {
+        if let Some(window) = window.as_mut().filter(|_| renamed && shown && at.leads && !at.named) {
             window.entitle(console.title());
         }
         // Output out of sight is marked once, and costs no more frames.
-        let marked = !shown && !std::mem::replace(&mut console.news, true);
+        self.walked.marked |= !shown && !std::mem::replace(&mut console.news, true);
         console.news &= !shown;
+        let told = told || mark(&self.consoles) != marked_before;
         match &mut window {
-            Some(window) if renamed || marked || moved => window.refresh(),
-            Some(window) if shown || window.pictured == Some(spot.tab) => window.handle.request_redraw(),
+            Some(window) if told => window.refresh(),
+            Some(window) if shown || at.pictured => window.handle.request_redraw(),
             _ => {}
         }
         if shaped && window.is_some_and(|w| w.under == crate::window::Under::Pane(pane.id)) {
@@ -236,11 +283,26 @@ impl App {
             }
         }
         wishes.into_iter().for_each(|wish| self.wished(content, wish));
-        if let Some(exit) = ended {
+        if let Some(exit) = ended.filter(|_| self.consoles.get(&content).is_some_and(|c| c.pane.acts())) {
             self.announce_end(content, exit);
         }
         self.watch(content);
         self.tell_printed(content);
+    }
+
+    /// Puts the panes of a window in their places, as one of them was given another size.
+    fn place_again(&mut self, window: WindowId, tab: TabId) {
+        let shown = self.session.window(window).map(|w| w.active()).filter(|t| t.id() == tab);
+        if let Some((window, tab)) = self.windows.iter_mut().find(|w| w.id == window).zip(shown) {
+            let result = window.arrange(tab, &mut self.consoles, &self.text);
+            self.note(result);
+        }
+    }
+
+    /// Whether any pane with the program of this one is where the person is.
+    fn is_looked_at(&self, content: ContentId) -> bool {
+        let focused = |spot: &Spot| self.windows.iter().any(|w| w.id == spot.window && w.focused) && self.session.window(spot.window).is_some_and(|w| w.active().id() == spot.tab);
+        self.showing_same(content).iter().any(|(_, spot)| focused(spot))
     }
 
     pub fn exited(&mut self, event_loop: &ActiveEventLoop, content: ContentId, code: u32) {
@@ -248,42 +310,94 @@ impl App {
         if self.hosts.is_over(content) {
             return;
         }
-        // One that failed before anyone typed has something to say, and would
-        // take it along.
-        if let Some(console) = self.consoles.get_mut(&content)
-            && code != 0
-            && !console.pane.typed
-        {
-            let line = ENDED.replace("{code}", &code.to_string()).replace("{program}", &console.program);
+        let stays = self.settings.now.stays;
+        let killed = KILLED.contains(&code);
+        let stays = self.consoles.get(&content).is_some_and(|console| {
+            // Nobody knows here what was typed in the others.
+            console.pane.common().is_none() && match stays {
+                // One that failed before anyone typed has something to say, and would
+                // take it along.
+                Stays::Failed => code != 0 && !console.pane.typed,
+                Stays::Always => true,
+                Stays::Never => false,
+            }
+        });
+        if (stays || self.asks_before_last(event_loop, content, killed)) && let Some(console) = self.consoles.get_mut(&content) {
+            let line = if code == 0 { DONE } else { ENDED };
+            let line = line.replace("{code}", &code.to_string()).replace("{program}", &console.program);
             console.pane.end(code, &line);
             return self.heard(content);
         }
         if self.shut.alive().any(|c| c == content) {
             self.consoles.remove(&content);
+            self.host.let_go();
         }
-        self.shell_ends(KILLED.contains(&code));
+        self.shell_ends(killed);
         self.close_ended(event_loop, content);
     }
 
-    /// Runs the program of an ended pane once more, in its place and below what the last one
-    /// printed. It is what the pane was opened with that counts, and not what a profile says by now.
-    pub fn start_again(&mut self, event_loop: &ActiveEventLoop, content: ContentId) {
+    /// Runs the program of a pane once more, in its place and below what the last one printed.
+    /// If that one still runs, it ends. It is what the pane was opened with that counts, and not what
+    /// a profile says by now.
+    pub fn run_again(&mut self, event_loop: &ActiveEventLoop, content: ContentId) -> anyhow::Result<()> {
         let host = self.hosts.of(content).map(String::from);
-        let Some((console, (pane, _))) = self.consoles.get(&content).zip(self.session.showing(content)) else { return };
-        let before = console.pane.with(|t| t.written(KEPT));
+        let Some((console, (pane, _))) = self.consoles.get(&content).zip(self.session.showing(content)) else { return Ok(()) };
+        let before = console.pane.written();
         let (pane, profile, steps) = (pane.id, console.profile.clone(), console.steps);
         let spec = Spec { command: console.command.clone(), directory: console.whereabouts(), host, ..self.options.spec.clone() };
         let spec = self.profiled(spec, profile.as_deref());
-        // It has to be told anew that it has the keyboard.
-        self.keyboard = self.keyboard.filter(|c| *c != content);
-        match self.bring_up(event_loop, content, pane, &Begin { spec: &spec, left: None, before: &before, talks: false }, profile) {
-            Ok(()) => self.consoles.get_mut(&content).into_iter().for_each(|c| c.steps = steps),
-            Err(why) => self.fail(STUCK.replace("{why}", &format!("{why:#}"))),
+        let session = self.session.clone();
+        // Late news of the old one, its end among it, must not reach the new one.
+        self.opened += 1;
+        let new = ContentId(self.opened);
+        let begun = self.session.renew(pane, new).map_err(anyhow::Error::from).and_then(|()| {
+            self.bring_up(event_loop, new, pane, &Begin { spec: &spec, left: None, before: &before, talks: false }, profile)
+        });
+        if begun.is_ok() {
+            self.consoles.get_mut(&new).into_iter().for_each(|c| c.steps = steps);
+            self.edited.passes(content, new);
+            if self.together.remove(&content) {
+                self.together.insert(new);
+            }
+        } else {
+            self.session = session;
         }
         self.settle(event_loop);
+        begun
+    }
+
+    /// The same for one that has ended, as its line offers.
+    pub fn start_again(&mut self, event_loop: &ActiveEventLoop, content: ContentId) {
+        if let Err(why) = self.run_again(event_loop, content) {
+            self.fail(STUCK.replace("{why}", &format!("{why:#}")));
+        }
+    }
+
+    /// Changes to the settings that wait would be lost with the last pane, which nobody closed if
+    /// its program ended by itself. Asks what is to become of them, and says whether the pane has
+    /// to stay until there is an answer.
+    fn asks_before_last(&mut self, event_loop: &ActiveEventLoop, content: ContentId, killed: bool) -> bool {
+        if !self.settings.waits() || !self.are_the_last(|c| c == content) {
+            return false;
+        }
+        // tmux has ended with it, and its panes do not wait for an answer.
+        if matches!(self.consoles.get(&content).and_then(|c| c.tmux.as_ref()), Some(Tie::Gateway { .. })) {
+            self.leave_tmux(content);
+            self.settle(event_loop);
+        }
+        let Some(window) = self.session.showing(content).map(|(_, spot)| spot.window) else { return false };
+        // The quick terminal may be hidden. Then its pane says what happened when it is shown again,
+        // and closing that asks.
+        if let Some(at) = self.windows.iter().position(|w| w.id == window) {
+            self.asks_for_unsaved(at, Next::End(content, killed));
+        }
+        true
     }
 
     pub fn close_ended(&mut self, event_loop: &ActiveEventLoop, content: ContentId) {
+        if self.asks_before_last(event_loop, content, false) {
+            return;
+        }
         let pane = self.session.showing(content).map(|(p, _)| p.id);
         if let Some(pane) = pane {
             let result = self.close(event_loop, Part::Pane(pane));
@@ -296,13 +410,14 @@ impl App {
 mod tests {
     use super::*;
     use crate::console::mouse::console;
+    use ori_vt::terminal::{Progress, ProgressState};
 
     #[test]
     fn what_is_told_again_changes_nothing_but_is_still_a_prompt() {
         let (mut console, _read) = console("");
         let mut hear = |events: &[Event]| {
             let heard = console.gather(events, true, true, Announce { on: false, after: Duration::ZERO }, true);
-            (heard.renamed, heard.changed, heard.prompted)
+            (heard.is_renamed(), heard.changed, heard.prompted)
         };
         let title = |t: &str| Event::Title(t.into());
         assert_eq!(hear(&[title("one")]), (true, false, true));
@@ -313,9 +428,35 @@ mod tests {
         assert_eq!(hear(&[tab("short")]), (false, false, false));
         assert_eq!(hear(&[tab("")]), (true, false, false));
         let folder = |f: &str| Event::Directory(f.into());
-        let first = hear(&[folder("file:///srv")]);
+        // On Windows a path without a drive names no folder.
+        let srv = if cfg!(windows) { "file:///C:/srv" } else { "file:///srv" };
+        let first = hear(&[folder(srv)]);
         assert_eq!(first, (true, true, true));
-        assert_eq!(hear(&[folder("file:///srv")]), (false, false, true));
+        assert_eq!(hear(&[folder(srv)]), (false, false, true));
         assert_eq!(hear(&[]), (false, false, false));
+    }
+
+    #[test]
+    fn the_bars_are_drawn_anew_only_for_what_they_show() {
+        let (mut console, _read) = console("");
+        let mut hear = |event: Event, at: Stand| console.gather(&[event], at.shown, true, Announce { on: false, after: Duration::ZERO }, true).is_told(at);
+        let mut count = 0;
+        let mut title = || {
+            count += 1;
+            Event::Title(count.to_string())
+        };
+        let front = Stand { leads: true, named: false, shown: true, pictured: false };
+        let (beside, named, hidden) = (Stand { leads: false, ..front }, Stand { named: true, ..front }, Stand { shown: false, ..front });
+        let pictured = Stand { pictured: true, named: true, ..hidden };
+        assert!(hear(title(), front) && hear(title(), hidden), "the tab goes by it");
+        assert!(!hear(title(), beside) && !hear(title(), named), "nothing shows it");
+        assert!(hear(title(), pictured), "the picture of a tab shows it even if the tab has a name");
+        let folder = |f: &str| Event::Directory(format!("file:///{}{f}", if cfg!(windows) { "C:/" } else { "" }));
+        assert!(hear(folder("one"), front) && hear(folder("two"), named), "the status bar shows it");
+        assert!(!hear(folder("three"), beside) && !hear(folder("four"), hidden));
+        assert!(hear(folder("five"), pictured));
+        let progress = |percent| Event::Progress(Some(Progress { state: ProgressState::Normal, percent }));
+        let (one, two) = (progress(1), progress(2));
+        assert!(hear(one, Stand { leads: false, ..hidden }) && hear(two, beside), "a tab shows that of any of its panes");
     }
 }

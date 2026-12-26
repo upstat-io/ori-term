@@ -52,6 +52,3 @@ pub fn is_local(_: &Path) -> bool {
 pub fn let_through(window: &Window, on: bool) {
     window.set_transparent(on);
 }
-
-/// What the processor drew is gone once the GPU has drawn.
-pub fn taken_over(_: &Window) {}

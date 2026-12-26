@@ -1,6 +1,8 @@
 //! The daemon as a real process, and windows that are killed.
 #![cfg(unix)]
 
+mod ends;
+
 use ori_daemon::Daemon;
 use ori_pty::{Host, Sink, Size, Source, Spec, State, Writer};
 use std::path::{Path, PathBuf};
@@ -23,6 +25,8 @@ fn another_process() {
     let (Some(role), Some(socket)) = (std::env::var_os(ROLE), std::env::var_os(SOCKET)) else { return };
     let socket = PathBuf::from(socket);
     if role == "daemon" {
+        // What runs one test at a time has begun a line with its name, and the word needs its own.
+        println!();
         ori_daemon::run(&socket).unwrap();
     } else if role == "prompt" {
         let daemon = Daemon::connect(&socket, || again("daemon", &socket)).unwrap();
@@ -93,6 +97,9 @@ impl Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            ends::end_all(self.socket());
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -310,10 +317,11 @@ fn a_shell_has_the_folder_and_the_variables_of_its_window() {
     })
     .unwrap();
     let mut spec = shell("echo [${MARK-none}] [$ADDED] [$PWD] [${PATH+ours}]; exec cat");
-    spec.directory = Some("/etc".into());
+    // Some systems have a link in the place of `/etc`, and a shell says where it leads.
+    spec.directory = Some("/dev".into());
     spec.environment = [("ADDED".into(), Some("yes".into()))].into();
     let (running, heard) = start(&daemon, &spec);
-    until(&heard, &mut String::new(), "[none] [yes] [/etc] [ours]");
+    until(&heard, &mut String::new(), "[none] [yes] [/dev] [ours]");
     drop((running, daemon));
     place.until_over();
 }

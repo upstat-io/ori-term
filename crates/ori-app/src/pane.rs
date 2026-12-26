@@ -14,20 +14,36 @@ use crate::transfer::Transfers;
 use crate::theme::{Found, Theme};
 use crate::tmux::Line;
 use anyhow::Result;
-use ori_pty::{Full, Host, Sink, Source, Spec, Writer};
+use ori_daemon::state_of;
+use ori_pty::{give_back, Clears, Full, HearOn, Host, Sink, Source, Spec, State, Writer};
 use ori_tmux::{Link, Talk};
 use ori_render::folds::Folds;
 use ori_render::screen::{Cursor, CursorLook, Screen, View};
 use crate::outgoing::Outgoing;
+use ori_vt::graphics::MOST_HELD;
 use ori_vt::grid::Size;
 use ori_vt::mode::Mode;
+use ori_vt::palette::{Rgb, Slot, Style};
 use ori_vt::terminal::{CursorShape, UsualCursor};
 use ori_vt::{Event, Terminal};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+static REGROUPED: AtomicU64 = AtomicU64::new(0);
+
+/// How often panes began or ceased to show the program of another, or another came to answer it.
+/// Whoever reads this first and then the panes misses nothing: a later change raises it again.
+pub fn regrouped() -> u64 {
+    REGROUPED.load(Ordering::Acquire)
+}
+
+/// To be called once the new state can be read.
+fn regroup() {
+    REGROUPED.fetch_add(1, Ordering::Release);
+}
 
 /// Tells the main thread to look at a pane. Called from other threads.
 pub trait Wake: Fn(News) + Clone + Send + 'static {}
@@ -51,25 +67,29 @@ struct Shared {
     /// A thread wraps the scrollback at another width.
     rewrapping: AtomicBool,
     tmux: Arc<Line>,
+    /// What programs reported while another who shows the same does what they want.
+    kept: Mutex<Vec<Event>>,
+    /// What its programs send or ask for, as long as the pane is there.
+    files: Weak<Transfers>,
+    /// The size that all have who show it, while others do. Changed with the terminal in hand.
+    common: AtomicU32,
+    /// Programs are answered here, and what they want is done here. With several who show the
+    /// same exactly one does.
+    acts: AtomicBool,
     /// The width and height of a cell, in pixels.
     cell: AtomicU32,
+    /// Whoever keeps its program takes a state of any length.
+    parts: AtomicBool,
     /// How many lines of scrollback it may have.
     history: AtomicUsize,
+    /// A console of Windows leaves all to the terminal, and asks it where the cursor is even while
+    /// tmux speaks.
+    asked: AtomicBool,
     /// Last, so that it goes after the terminal.
     _pages: GiveBack,
 }
 
-/// Returns freed memory to the system. glibc keeps the pages of many small pieces, such as
-/// lines, and closing tabs or clearing the scrollback would seem to leak.
-fn give_back() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: it takes no pointers, and may be called from any thread.
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
-/// Does so when it is dropped.
+/// Returns freed memory to the system when it is dropped, or closing tabs would seem to leak.
 struct GiveBack;
 
 impl Drop for GiveBack {
@@ -107,6 +127,54 @@ impl Shared {
         let both = self.cell.load(Ordering::Relaxed);
         ((both >> 16) as u16, both as u16)
     }
+
+    fn acts(&self) -> bool {
+        self.acts.load(Ordering::Acquire)
+    }
+
+    /// Puts what was reported aside, and leaves out what is for another to do. It is decided
+    /// here and not where it is looked at, as that may be after another took over.
+    fn keep(&self, events: Vec<Event>, acts: bool) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.extend(events.into_iter().filter(|event| acts || !is_deed(event)));
+        let over = kept.len().saturating_sub(MOST_KEPT);
+        kept.drain(..over);
+    }
+
+    /// Says whether it was another.
+    fn set_common(&self, size: Option<Size>) -> bool {
+        let new = size.map_or(0, |s| (s.columns as u32) << 16 | s.rows as u32);
+        let changed = self.common.swap(new, Ordering::AcqRel) != new;
+        if changed {
+            regroup();
+        }
+        changed
+    }
+
+    /// No terminal has no columns.
+    fn common(&self) -> Option<(u16, u16)> {
+        let both = self.common.load(Ordering::Acquire);
+        (both != 0).then_some(((both >> 16) as u16, both as u16))
+    }
+
+    /// Wraps the scrollback at another width, for one who has the time for it.
+    fn rewrap(&self) {
+        loop {
+            let mut terminal = self.terminal.lock();
+            if !terminal.rewrap_more(REWRAPPED) {
+                // Under the lock, so that the next change of size sees it.
+                return self.rewrapping.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// The most reports that are kept for one who does not look.
+const MOST_KEPT: usize = 4096;
+
+/// Whether an event wants something of the desktop or an answer, and not only says how things are.
+fn is_deed(event: &Event) -> bool {
+    matches!(event, Event::Bell(_) | Event::Music(_) | Event::Notify(_) | Event::NoticeClosed(_) | Event::NoticesAsked(_) | Event::ClipboardWrite { .. } | Event::ClipboardRead { .. } | Event::Clip(_) | Event::Drag(_) | Event::Wish(_))
 }
 
 struct Reader<W> {
@@ -155,8 +223,13 @@ impl<W: Wake> Reader<W> {
                 replies.append(&mut terminal.take_replies());
                 work = terminal.take_work();
             }
-            if !replies.is_empty() {
-                self.writer.answer(replies);
+            if self.shared.acts() {
+                if !replies.is_empty() {
+                    self.writer.answer(replies);
+                }
+            } else if *events {
+                let reported = self.shared.terminal.lock().take_events();
+                self.shared.keep(reported, false);
             }
             if handed_over {
                 return Some(bytes.len() - rest.len());
@@ -182,7 +255,8 @@ impl<W: Wake> Sink for Reader<W> {
         self.shared.terminal.lock().begin_read();
         loop {
             if let Some(link) = &self.link {
-                let Some(rest) = link.feed(&now) else { break };
+                let cursor = self.shared.asked.load(Ordering::Relaxed).then(|| self.shared.terminal.lock().cursor());
+                let Some(rest) = link.feed_through(&now, cursor.map(|c| (c.row, c.column))) else { break };
                 self.link = None;
                 self.shared.tmux.end();
                 now = rest.into();
@@ -203,6 +277,75 @@ impl<W: Wake> Sink for Reader<W> {
 
     fn exited(&mut self, code: u32) {
         (self.wake)(News::Exited(code));
+    }
+
+    fn state(&mut self) -> Option<Vec<u8>> {
+        // What tmux says goes to one, who asked for it.
+        if self.link.is_some() {
+            return None;
+        }
+        let mut terminal = self.shared.terminal.lock();
+        let state = state_of(&mut terminal, self.shared.parts.load(Ordering::Relaxed));
+        let changed = self.shared.set_common(Some(terminal.grid().size()));
+        drop(terminal);
+        if changed {
+            self.tell();
+        }
+        Some(state)
+    }
+
+    fn again(&mut self, state: State) {
+        let mut terminal = self.shared.terminal.lock();
+        terminal.resize(grid_size(state.size), self.shared.cell());
+        // What it holds is a part of what comes now, and would stand there twice.
+        terminal.advance(b"\x1bc\x1b[3J");
+        terminal.go_on(state.bytes);
+        self.shared.set_common(Some(terminal.grid().size()));
+        drop(terminal);
+        self.tell();
+    }
+
+    fn resized(&mut self, size: ori_pty::Size) {
+        let mut terminal = self.shared.terminal.lock();
+        terminal.resize(grid_size(size), self.shared.cell());
+        self.shared.set_common(Some(terminal.grid().size()));
+        let waits = terminal.rewrap_more(0) && !self.shared.rewrapping.swap(true, Ordering::AcqRel);
+        drop(terminal);
+        self.tell();
+        if waits {
+            self.shared.rewrap();
+        }
+    }
+
+    fn answers(&mut self, on: bool) {
+        let mut terminal = self.shared.terminal.lock();
+        // What was reported until now is still for the one who did it until now.
+        let reported = terminal.take_events();
+        let did = self.shared.acts.swap(on, Ordering::AcqRel);
+        self.shared.keep(reported, did);
+        terminal.hand_over(on);
+        if let Some(files) = self.shared.files.upgrade() {
+            files.taken(&mut terminal, on);
+        }
+        drop(terminal);
+        if did != on {
+            regroup();
+            // What its program knows of being seen is told by the one that answers.
+            self.tell();
+        }
+    }
+
+    fn alone(&mut self) {
+        self.shared.set_common(None);
+        self.tell();
+    }
+}
+
+impl<W: Wake> Reader<W> {
+    /// Something is other than before that no output says.
+    fn tell(&self) {
+        self.shared.fresh.store(true, Ordering::Release);
+        (self.wake)(News::Output);
     }
 }
 
@@ -225,7 +368,7 @@ fn cursor_look(shape: CursorShape, full: bool) -> CursorLook {
 }
 
 /// What the person settled that a terminal goes by from its first byte on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rules {
     /// How many lines are kept.
     pub scrollback: usize,
@@ -237,15 +380,32 @@ pub struct Rules {
     pub status_lines: bool,
     /// Whether they get sums of the screen, by which they can read all of it.
     pub sums: bool,
+    /// The most bytes that the pictures of all its screens may take.
+    pub pictures: usize,
+    /// Whether bold text in one of the first eight colours has the bright one of it.
+    pub bold_is_bright: bool,
+    /// The colour of bold text that has none of its own.
+    pub bold_text: Option<Rgb>,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self { scrollback: 0, ambiguous_wide: false, key_texts: false, status_lines: false, sums: false, pictures: MOST_HELD, bold_is_bright: false, bold_text: None }
+    }
 }
 
 impl Rules {
+    /// Comes after the theme, since a colour that is set here is wanted with every theme.
     fn apply(self, terminal: &mut Terminal) {
+        if let Some(color) = self.bold_text {
+            terminal.palette_mut().set_theme(Slot::Style(Style::Bold), color);
+        }
         terminal.set_scrollback(self.scrollback);
         terminal.set_ambiguous_wide(self.ambiguous_wide);
         terminal.set_key_texts(self.key_texts);
         terminal.set_status_lines(self.status_lines);
         terminal.give_sums(self.sums);
+        terminal.set_picture_memory(self.pictures);
     }
 }
 
@@ -267,6 +427,8 @@ impl<'a> From<&'a Spec> for Begin<'a> {
 }
 
 pub struct Pane {
+    /// It takes no typing, and only follows what others do.
+    watches: bool,
     /// Before the source, which would wait for a thread that waits for the target of a drag.
     pub outgoing: Outgoing,
     shared: Arc<Shared>,
@@ -283,7 +445,7 @@ pub struct Pane {
     /// The patterns that have colours of their own.
     pub highlights: Highlights,
     /// What its programs send or ask for.
-    pub files: Transfers,
+    pub files: Arc<Transfers>,
     /// Where keys select, while they do.
     pub caret: Option<Caret>,
     /// Letters on what may be picked.
@@ -313,12 +475,8 @@ pub struct Pane {
     led: bool,
     /// How wide it was when it was last given a place.
     columns: usize,
+    bold_is_bright: bool,
 }
-
-/// How many lines above the screen go with a program that is left, and how many bytes all of
-/// it may be. It is held in memory for as long as nobody shows it.
-const LEFT_LINES: usize = 10_000;
-const LEFT_BYTES: usize = 16 << 20;
 
 /// How long tmux may take to let go of a pane that is left. The window waits for it.
 const FAREWELL: Duration = Duration::from_millis(250);
@@ -328,15 +486,25 @@ const HOLD: Duration = Duration::from_millis(150);
 
 impl Pane {
     pub fn spawn(host: &dyn Host, begin: &Begin, size: ori_pty::Size, rules: Rules, theme: &Theme, wake: impl Wake) -> Result<Self> {
+        Self::begun(host, begin, false, size, rules, theme, wake)
+    }
+
+    /// Shows the program that `begin` says is left, which others show and go on with.
+    pub fn join(host: &dyn Host, begin: &Begin, size: ori_pty::Size, rules: Rules, theme: &Theme, wake: impl Wake) -> Result<Self> {
+        Self::begun(host, begin, true, size, rules, theme, wake)
+    }
+
+    fn begun(host: &dyn Host, begin: &Begin, beside: bool, size: ori_pty::Size, rules: Rules, theme: &Theme, wake: impl Wake) -> Result<Self> {
         let mut terminal = Terminal::new(grid_size(size), rules.scrollback);
+        theme.apply(terminal.palette_mut());
         rules.apply(&mut terminal);
         // A program may ask for the size of a cell, or send a picture, before the window
         // ever changes its size.
         terminal.resize(grid_size(size), (size.width / size.columns.max(1), size.height / size.rows.max(1)));
-        theme.apply(terminal.palette_mut());
-        terminal.read_files(Arc::new(given::read));
         terminal.hand_over(true);
-        let files = Transfers::of(&mut terminal);
+        let files = Arc::new(Transfers::of(&mut terminal));
+        // What draws nothing here itself is the newer console of Windows.
+        let consoles = cfg!(windows) && begin.spec.host.is_none();
         if begin.left.is_none() && !begin.before.is_empty() {
             terminal.print_again(begin.before);
             if cfg!(windows) && begin.spec.host.is_none() {
@@ -345,8 +513,12 @@ impl Pane {
             }
         }
         let manner = terminal.manner_key();
-        let shared = Arc::new(Shared { terminal: Fair::new(terminal), fresh: AtomicBool::new(false), unseen: AtomicBool::new(false), rewrapping: AtomicBool::new(false), tmux: Arc::default(), cell: AtomicU32::new(0), history: AtomicUsize::new(rules.scrollback), _pages: GiveBack });
+        let shared = Arc::new(Shared { terminal: Fair::new(terminal), fresh: AtomicBool::new(false), unseen: AtomicBool::new(false), rewrapping: AtomicBool::new(false), tmux: Arc::default(), kept: Mutex::default(), files: Arc::downgrade(&files), common: AtomicU32::new(0), acts: AtomicBool::new(true), cell: AtomicU32::new(0), history: AtomicUsize::new(rules.scrollback), asked: AtomicBool::new(false), parts: AtomicBool::new(false), _pages: GiveBack });
         shared.set_cell((size.width / size.columns.max(1), size.height / size.rows.max(1)));
+        // Some are gone once they were read, and that is for the one who does what programs want.
+        let acts = Arc::downgrade(&shared);
+        let reads = move |named: &ori_vt::terminal::Named| given::read(acts.upgrade().filter(|s| s.acts()).map(|_| named)?);
+        shared.terminal.lock().read_files(Arc::new(reads));
         if begin.talks {
             shared.tmux.expect();
         }
@@ -356,12 +528,14 @@ impl Pane {
             None => host.start(begin.spec, size, Box::new(move |writer| Box::new(reader(writer))))?,
             Some(number) => {
                 let (before, talks) = (begin.before.to_vec(), begin.talks);
-                let source = host.take(number, Box::new(move |state, writer| {
+                let hear: HearOn = Box::new(move |state, writer| {
                     let mut reader = reader(writer);
                     let mut terminal = reader.shared.terminal.lock();
                     // That may be long after it was asked for, and the pane of another size now.
                     let (now, cell) = (terminal.grid().size(), reader.shared.cell());
                     terminal.set_redrawn(state.redraws);
+                    terminal.set_steady(consoles && !state.redraws);
+                    reader.shared.asked.store(consoles && !state.redraws, Ordering::Relaxed);
                     // Its lines stand as they do at the size that it has.
                     terminal.resize(grid_size(state.size), cell);
                     if state.blank {
@@ -370,8 +544,12 @@ impl Pane {
                     if !talks {
                         terminal.go_on(state.bytes);
                     }
-                    terminal.resize(now, cell);
-                    let holds = terminal.has_events();
+                    // It has the size that they have.
+                    let joined = beside && reader.shared.set_common(Some(terminal.grid().size()));
+                    if !beside {
+                        terminal.resize(now, cell);
+                    }
+                    let holds = terminal.has_events() || joined;
                     drop(terminal);
                     if holds {
                         // Its program may be silent, and then nothing else would have anyone look.
@@ -383,13 +561,28 @@ impl Pane {
                         reader.link = Some(reader.talk(Talk::resumed));
                     }
                     Box::new(reader)
-                }))?;
-                source.resize(size)?;
+                });
+                let source = if beside { host.join(number, size, false, hear)? } else { host.take(number, hear)? };
+                if !beside {
+                    source.resize(size)?;
+                }
                 source
             }
         };
-        shared.terminal.lock().set_redrawn(source.redraws());
-        Ok(Self { outgoing: Outgoing::default(), shared, input: source.writer(), source, screen: Screen::default(), selection: None, signs: None, hollow: true, finding: None, found: theme.found, highlights: Highlights::default(), files, caret: None, picking: None, over: None, lost: false, folds: Folds::default(), refold: false, top: None, part: 0.0, held: None, typed: false, ended: None, noted: Cell::new(manner), led: false, columns: size.columns as usize })
+        let redraws = source.redraws();
+        let mut terminal = shared.terminal.lock();
+        terminal.set_redrawn(redraws);
+        terminal.set_steady(consoles && !redraws);
+        drop(terminal);
+        shared.asked.store(consoles && !redraws, Ordering::Relaxed);
+        shared.parts.store(source.takes_parts(), Ordering::Relaxed);
+        source.hold(rules.scrollback);
+        Ok(Self { watches: false, outgoing: Outgoing::default(), shared, input: source.writer(), source, screen: Screen::default(), selection: None, signs: None, hollow: true, finding: None, found: theme.found, highlights: Highlights::default(), files, caret: None, picking: None, over: None, lost: false, folds: Folds::default(), refold: false, top: None, part: 0.0, held: None, typed: false, ended: None, noted: Cell::new(manner), led: false, columns: size.columns as usize, bold_is_bright: rules.bold_is_bright })
+    }
+
+    /// Whether what runs here has the console of the system, on Windows.
+    pub fn has_systems_console(&self) -> bool {
+        cfg!(windows) && self.source.redraws()
     }
 
     /// By what it can be taken up again if the app dies.
@@ -404,16 +597,9 @@ impl Pane {
         let shared = self.shared;
         // What is still to be written goes with whoever reads the line, the word to tmux too.
         shared.tmux.finish(FAREWELL);
+        let parts = self.source.takes_parts();
         self.source.leave(&mut || {
-            let mut terminal = shared.terminal.lock();
-            let mut lines = LEFT_LINES;
-            let mut state = loop {
-                let state = terminal.again(lines);
-                if state.len() <= LEFT_BYTES || lines == 0 {
-                    break state;
-                }
-                lines /= 2;
-            };
+            let mut state = state_of(&mut shared.terminal.lock(), parts);
             if shared.tmux.link().is_some() {
                 // As tmux itself began, so that the rest of what it says is no text there either.
                 state.extend_from_slice(b"\x1bP1000p");
@@ -424,6 +610,11 @@ impl Pane {
 
     pub fn with<T>(&self, look: impl FnOnce(&Terminal) -> T) -> T {
         look(&self.shared.terminal.lock())
+    }
+
+    /// All that it shows, to be printed again above what runs there next.
+    pub fn written(&self) -> Vec<u8> {
+        self.tell(|t| ori_daemon::fitting(t, ori_daemon::WHOLE, |t, most| t.written(most)))
     }
 
     /// The same for a thread of its own, which has it for a moment at a time.
@@ -465,16 +656,55 @@ impl Pane {
         });
     }
 
-    /// While tmux speaks here it would run what is written.
+    /// The columns and rows that all have who show it, if there are others.
+    pub fn common(&self) -> Option<(u16, u16)> {
+        self.shared.common()
+    }
+
+    /// Whether what programs want is done here, and not by another who shows the same.
+    pub fn acts(&self) -> bool {
+        self.shared.acts()
+    }
+
+    pub fn watches(&self) -> bool {
+        self.watches
+    }
+
+    /// Whether it takes no typing and has no say in the size.
+    pub fn watch(&mut self, on: bool) {
+        self.watches = on;
+        self.source.watch(on);
+    }
+
+    /// Has no say in anything while nobody sees it, if others show the same.
+    pub fn set_aside(&self, aside: bool) {
+        self.source.watch(aside || self.watches);
+    }
+
+    /// Whether it has no ear for what is typed: tmux would run what is written while it speaks here.
+    fn is_deaf(&self) -> bool {
+        self.watches || self.shared.tmux.talks()
+    }
+
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
-        if !self.shared.tmux.talks() {
+        if !self.is_deaf() {
             self.input.write(bytes);
+        }
+    }
+
+    /// Writes what is no wish of the person's: with several who show it, the size stays that of
+    /// the one they typed in.
+    pub fn mention(&self, bytes: Vec<u8>) {
+        if self.common().is_none() {
+            self.write(bytes);
+        } else if !self.is_deaf() && !bytes.is_empty() {
+            self.input.answer(bytes);
         }
     }
 
     /// The same for a program that types here, which is refused if too much waits already.
     pub fn offer(&self, bytes: impl Into<Vec<u8>>) -> Result<(), Full> {
-        if self.shared.tmux.talks() { Ok(()) } else { self.input.offer(bytes) }
+        if self.is_deaf() { Ok(()) } else { self.input.offer(bytes) }
     }
 
     /// Writes for a hand, which is never refused, or for a program in its place.
@@ -504,12 +734,12 @@ impl Pane {
 
     /// For what is written from a thread of its own.
     pub fn writer(&self) -> Writer {
-        if self.shared.tmux.talks() { Writer::through(|_, _| ()) } else { self.input.clone() }
+        if self.is_deaf() { Writer::through(|_, _| ()) } else { self.input.clone() }
     }
 
     /// Input the person gave.
     pub fn input(&mut self, bytes: Vec<u8>) {
-        if !bytes.is_empty() {
+        if !bytes.is_empty() && !self.watches {
             self.write(bytes);
             self.typed_into();
         }
@@ -540,7 +770,7 @@ impl Pane {
         let cell = (cell.0 as u16, cell.1 as u16);
         self.shared.set_cell(cell);
         // One that is led may have had another size since that one was put down.
-        let grid = if self.led { terminal.grid().size() } else { grid_size(size) };
+        let grid = if self.led || self.shared.common().is_some() { terminal.grid().size() } else { grid_size(size) };
         let columns = std::mem::replace(&mut self.columns, grid.columns);
         let wider = !self.folds.is_empty() && columns != grid.columns;
         match self.top {
@@ -560,16 +790,7 @@ impl Pane {
         }
         if terminal.rewrap_more(0) && !self.shared.rewrapping.swap(true, Ordering::AcqRel) {
             let shared = self.shared.clone();
-            let rewrap = move || {
-                loop {
-                    let mut terminal = shared.terminal.lock();
-                    if !terminal.rewrap_more(REWRAPPED) {
-                        // Under the lock, so that the next change of size sees it.
-                        return shared.rewrapping.store(false, Ordering::Release);
-                    }
-                }
-            };
-            if std::thread::Builder::new().name("rewrap".into()).spawn(rewrap).is_err() {
+            if std::thread::Builder::new().name("rewrap".into()).spawn(move || shared.rewrap()).is_err() {
                 while terminal.rewrap_more(usize::MAX) {}
                 self.shared.rewrapping.store(false, Ordering::Release);
             }
@@ -582,17 +803,22 @@ impl Pane {
     /// draws every line anew.
     pub fn restyle(&mut self, theme: &Theme, rules: Rules) {
         self.found = theme.found;
+        if self.shared.history.swap(rules.scrollback, Ordering::Relaxed) != rules.scrollback {
+            self.source.hold(rules.scrollback);
+        }
         let mut terminal = self.shared.terminal.lock();
         let was = terminal.palette().is_dark();
         terminal.palette_mut().clear_theme();
         theme.apply(terminal.palette_mut());
         rules.apply(&mut terminal);
-        self.shared.history.store(rules.scrollback, Ordering::Relaxed);
+        self.bold_is_bright = rules.bold_is_bright;
         if terminal.palette().is_dark() != was {
             terminal.color_scheme_changed();
             let told = terminal.take_replies();
             drop(terminal);
-            self.write(told);
+            if self.acts() {
+                self.mention(told);
+            }
         }
     }
 
@@ -614,7 +840,9 @@ impl Pane {
         if self.noted.replace(key) != key {
             self.source.note(&terminal.manner());
         }
-        terminal.take_events()
+        let mut events = std::mem::take(&mut *self.shared.kept.lock().unwrap_or_else(PoisonError::into_inner));
+        events.extend(terminal.take_events());
+        events
     }
 
     pub fn first_line(&self, terminal: &Terminal) -> u64 {
@@ -648,14 +876,37 @@ impl Pane {
         self.folds = marks::folds(&terminal);
     }
 
-    /// Clears the scrollback, and with `screen_too` what stands above the prompt as well. The
-    /// view goes to the end, as there may be nothing left where it was.
-    pub fn clear(&mut self, screen_too: bool) {
+    /// Whether something else than the app holds what the screen shows, and cannot be told to
+    /// clear it. Behind a full-screen program the screen is not cleared anyway.
+    pub fn keeps_screen(&self) -> bool {
+        self.source.clears() == Clears::Nothing && self.with(|t| !t.is_alternate())
+    }
+
+    /// Clears the scrollback, and with `screen_too` as much of the screen as can be. The
+    /// view goes to the end, as there may be nothing left where it was. False if a copy that
+    /// somebody else has may keep the lines.
+    pub fn clear(&mut self, screen_too: bool) -> bool {
+        let clears = self.source.clears();
         let mut terminal = self.shared.terminal.lock();
-        terminal.clear(screen_too);
+        let screen_too = match clears {
+            Clears::Above => {
+                terminal.clear(screen_too);
+                screen_too
+            }
+            // A console would clear the picture of a full-screen program.
+            Clears::Around if screen_too && !terminal.is_alternate() => {
+                terminal.clear_to_row();
+                true
+            }
+            Clears::Around | Clears::Nothing => {
+                terminal.clear(false);
+                false
+            }
+        };
         self.folds = marks::folds(&terminal);
         drop(terminal);
         self.show(None);
+        self.source.clear(screen_too)
     }
 
     /// Shows what a line stands for. Says whether it is one that does.
@@ -815,7 +1066,7 @@ impl Pane {
             Some(caret) => Some(Cursor { line: folds.shown(caret.at.line), column: caret.at.column, look: if look.focused { CursorLook::Block } else { CursorLook::Hollow } }),
             None => cursor.filter(|_| self.picking.is_none()),
         };
-        let view = View { first, part: self.part(), rows, marks: &marks, folds: &folds, labels: &labels, cursor, extra: phase.then_some(own), preedit: look.preedit, blink: look.blink, bold_is_bright: false, contrast: look.contrast };
+        let view = View { first, part: self.part(), rows, marks: &marks, folds: &folds, labels: &labels, cursor, extra: phase.then_some(own), preedit: look.preedit, blink: look.blink, bold_is_bright: self.bold_is_bright, contrast: look.contrast };
         let due = terminal.play(first..runs.last().map_or(first, |lines| lines.end), now);
         let changed = self.screen.copy(&terminal, &view);
         if !terminal.is_alternate() && folds != self.folds {
@@ -886,6 +1137,11 @@ impl Pane {
         self.shared.terminal.lock().set_window(window);
     }
 
+    /// Has the grounds that programs colour cover only so much of what is behind the window.
+    pub fn let_through(&mut self, through: Option<u8>) {
+        self.screen.let_through(through);
+    }
+
     /// How thick the cursor is in pixels, or 0 to go by the size of the text.
     pub fn thicken(&mut self, thick: i32) {
         self.screen.thick = thick;
@@ -924,7 +1180,6 @@ pub fn deaf() -> Pane {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use ori_vt::palette::Slot;
     use ori_render::capture::Shot;
     use ori_render::quad::Rect;
     use ori_render::software;
@@ -932,7 +1187,7 @@ mod tests {
     use std::sync::mpsc::{Receiver, channel};
 
     const SIZE: ori_pty::Size = ori_pty::Size { rows: 5, columns: 20, width: 200, height: 100 };
-    const LINES: Rules = Rules { scrollback: 100, ambiguous_wide: false, key_texts: false, status_lines: true, sums: false };
+    const LINES: Rules = Rules { scrollback: 100, ambiguous_wide: false, key_texts: false, status_lines: true, sums: false, pictures: MOST_HELD, bold_is_bright: false, bold_text: None };
 
     fn pane(script: &str) -> (Pane, Receiver<News>) {
         let (sender, receiver) = channel();
@@ -959,6 +1214,10 @@ mod tests {
         fn resize(&self, size: ori_pty::Size) -> Result<()> {
             self.1.lock().unwrap().push(format!("{}x{}", size.columns, size.rows));
             Ok(())
+        }
+        fn clear(&self, screen_too: bool) -> bool {
+            self.1.lock().unwrap().push(format!("clear {screen_too}"));
+            screen_too
         }
         fn running(&self) -> Option<String> {
             Some("elsewhere".into())
@@ -990,6 +1249,8 @@ mod tests {
         assert_eq!(pane.with(|t| t.grid().row(0).text(0..9)), "from afar");
         pane.resize(ori_pty::Size { columns: 30, ..SIZE }, (10, 20)).unwrap();
         assert_eq!((pane.running().as_deref(), host.1.lock().unwrap().as_slice()), (Some("elsewhere"), &["30x5".to_string()][..]));
+        assert!(pane.clear(true) && !pane.clear(false));
+        assert_eq!(host.1.lock().unwrap()[1..], ["clear true", "clear false"]);
         sink.exited(3);
         assert_eq!(news.recv().unwrap(), News::Exited(3));
     }
@@ -1025,6 +1286,212 @@ mod tests {
             *self.0.0.lock().unwrap() = Some((writer.clone(), sink));
             Ok(Box::new(There(writer, self.2.clone())))
         }
+    }
+
+    /// What was written, and who did.
+    type Typed = (Vec<u8>, ori_pty::Input);
+    type Shows = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A pane, who feeds it, what it told and what it wrote.
+    fn beside() -> (Pane, Box<dyn Sink>, Shows, Receiver<Typed>) {
+        beside_with(|_| ())
+    }
+
+    fn beside_with(wake: impl Wake) -> (Pane, Box<dyn Sink>, Shows, Receiver<Typed>) {
+        struct Joined(Told, std::sync::Mutex<Option<std::sync::mpsc::Sender<Typed>>>);
+        impl Host for Joined {
+            fn start(&self, _: &Spec, _: ori_pty::Size, _: ori_pty::Hear) -> Result<Box<dyn Source>> {
+                anyhow::bail!("it runs already")
+            }
+            fn join(&self, _: u64, _: ori_pty::Size, _: bool, hear: ori_pty::HearOn) -> Result<Box<dyn Source>> {
+                let to = std::sync::Mutex::new(self.1.lock().unwrap().take().unwrap());
+                let writer = Writer::through(move |bytes, from| drop(to.lock().unwrap().send((bytes, from))));
+                let theirs = ori_pty::Size { columns: 40, rows: 8, ..SIZE };
+                let sink = hear(ori_pty::State { bytes: b"there", size: theirs, blank: false, redraws: false }, writer.clone());
+                *self.0.0.lock().unwrap() = Some((writer.clone(), sink));
+                Ok(Box::new(Line(writer, self.0.1.clone())))
+            }
+        }
+        let (to, typed) = channel();
+        let host = Joined(Told(std::sync::Mutex::default(), Arc::default()), std::sync::Mutex::new(Some(to)));
+        let spec = Spec::default();
+        let begin = Begin { left: Some(1), ..Begin::from(&spec) };
+        let pane = Pane::join(&host, &begin, SIZE, LINES, &Theme::built_in(), wake).unwrap();
+        let sink = host.0.0.lock().unwrap().take().unwrap().1;
+        (pane, sink, host.0.1, typed)
+    }
+
+    #[test]
+    fn one_beside_others_has_their_size_and_asks_for_its_own_only_once_it_is_alone() {
+        let (mut pane, mut sink, told, _typed) = beside();
+        let grid = |pane: &Pane| pane.with(|t| (t.grid().size().columns, t.grid().size().rows));
+        assert_eq!((pane.common(), grid(&pane)), (Some((40, 8)), (40, 8)));
+        assert!(told.lock().unwrap().is_empty(), "it was told a size and answered with one");
+        pane.resize(SIZE, (10, 20)).unwrap();
+        // That is a wish, and what comes of it is told.
+        assert_eq!((grid(&pane), told.lock().unwrap().as_slice()), ((40, 8), &[format!("{}x{}", SIZE.columns, SIZE.rows)][..]));
+        sink.resized(ori_pty::Size { columns: 50, rows: 9, ..SIZE });
+        assert_eq!((pane.common(), grid(&pane), told.lock().unwrap().len()), (Some((50, 9)), (50, 9), 1));
+        sink.again(ori_pty::State { bytes: b"anew", size: SIZE, blank: false, redraws: false });
+        assert_eq!(pane.with(|t| (t.grid().row(0).text(0..5), t.grid().scrollback())), ("anew".into(), 0));
+        sink.alone();
+        pane.resize(ori_pty::Size { columns: 33, ..SIZE }, (10, 20)).unwrap();
+        assert_eq!((pane.common(), grid(&pane).0), (None, 33));
+    }
+
+    /// Holds as many lines as it was told last.
+    struct Holds(Writer, Arc<AtomicUsize>);
+
+    impl Source for Holds {
+        fn writer(&self) -> Writer {
+            self.0.clone()
+        }
+        fn resize(&self, _: ori_pty::Size) -> Result<()> {
+            Ok(())
+        }
+        fn running(&self) -> Option<String> {
+            None
+        }
+        fn directory(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn hold(&self, lines: usize) {
+            self.1.store(lines, Ordering::Relaxed);
+        }
+        fn leave(self: Box<Self>, state: &mut dyn FnMut() -> Vec<u8>) -> bool {
+            let mut next = Terminal::new(grid_size(SIZE), usize::MAX);
+            next.go_on(&state());
+            self.1.store(next.grid().scrollback(), Ordering::Relaxed);
+            true
+        }
+    }
+
+    impl Host for Holds {
+        fn start(&self, _: &Spec, _: ori_pty::Size, hear: ori_pty::Hear) -> Result<Box<dyn Source>> {
+            let mut sink = hear(self.0.clone());
+            (0..30_000).for_each(|n| sink.output(format!("{n}\r\n").as_bytes()));
+            Ok(Box::new(Holds(self.0.clone(), self.1.clone())))
+        }
+    }
+
+    #[test]
+    fn a_pane_goes_on_with_as_many_lines_as_it_may_have() {
+        const LONG: Rules = Rules { scrollback: 50_000, ..LINES };
+        let host = Holds(Writer::through(|_, _| ()), Arc::default());
+        let told = || host.1.load(Ordering::Relaxed);
+        let spec = Spec::default();
+        let mut pane = Pane::spawn(&host, &Begin::from(&spec), SIZE, LONG, &Theme::built_in(), |_| ()).unwrap();
+        assert_eq!(told(), 50_000);
+        pane.restyle(&Theme::built_in(), Rules { scrollback: 40_000, ..LONG });
+        assert_eq!(told(), 40_000);
+        // Run again: what it showed stands above what comes.
+        let held = |pane: &Pane| pane.with(|t| t.grid().numbers().filter(|n| t.grid().line(*n).is_some_and(|l| l.text(0..5).trim().parse::<u32>().is_ok())).count());
+        assert_eq!(held(&pane), 30_000);
+        let written = pane.written();
+        let next = Pane::spawn(&host, &Begin { before: &written, ..Begin::from(&spec) }, SIZE, Rules { scrollback: 100_000, ..LINES }, &Theme::built_in(), |_| ()).unwrap();
+        assert_eq!(held(&next), 60_000);
+        // Left: all goes with it.
+        let above = pane.with(|t| t.grid().scrollback());
+        assert!(above > 29_000 && pane.leave());
+        assert_eq!(told(), above);
+    }
+
+    #[test]
+    fn of_several_only_the_one_that_answers_does_what_programs_want() {
+        let asks = |title: &str| format!("\x1b[6n\x07\x1b]52;c;YQ==\x07\x1b]2;{title}\x07").into_bytes();
+        let (pane, mut sink, _, typed) = beside();
+        sink.answers(false);
+        sink.output(&asks("one"));
+        assert_eq!(pane.events(), [Event::Title("one".into())]);
+        assert!(typed.try_recv().is_err() && !pane.acts());
+        // What was printed before the change is still for the other, however late it is looked at.
+        sink.output(&asks("two"));
+        sink.answers(true);
+        assert_eq!(pane.events(), [Event::Title("two".into())]);
+        sink.output(&asks("three"));
+        assert_eq!(typed.try_recv().unwrap().1, ori_pty::Input::Answer);
+        sink.answers(false);
+        assert_eq!(pane.events().len(), 3);
+        assert!(pane.events().is_empty());
+    }
+
+    #[test]
+    fn a_change_among_those_that_show_the_same_is_told_once_and_without_any_output() {
+        let (to, woken) = channel();
+        let (pane, mut sink, _, _typed) = beside_with(move |_| { let _ = to.send(regrouped()); });
+        // Each wakes the main thread with the count raised already.
+        let mut last = 0;
+        let mut told = |what: &str, wanted: usize| {
+            let counts: Vec<u64> = woken.try_iter().collect();
+            assert_eq!(counts.len(), wanted, "{what}");
+            assert!(counts.iter().all(|c| *c > last), "{what}: woken, but the count says that nothing changed");
+            last = counts.last().copied().unwrap_or(last);
+        };
+        told("it joined", 1);
+        sink.answers(false);
+        assert!(!pane.acts());
+        told("another answers", 1);
+        sink.answers(false);
+        told("the same again", 0);
+        sink.answers(true);
+        assert!(pane.acts());
+        told("this one answers", 1);
+        sink.alone();
+        assert!(pane.common().is_none());
+        told("it is alone", 1);
+        sink.state().unwrap();
+        assert!(pane.common().is_some());
+        told("another joins", 1);
+        sink.state().unwrap();
+        told("and one more", 0);
+    }
+
+    #[test]
+    fn the_end_of_a_turn_never_misses_who_answers() {
+        let (pane, mut sink, ..) = beside();
+        let ((ask, asked), (did, done)) = (channel(), channel());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for on in asked {
+                    sink.answers(on);
+                    did.send(()).unwrap();
+                }
+            });
+            let (mut seen, mut acts) = (regrouped(), pane.acts());
+            let mut turn = || {
+                let now = regrouped();
+                if now != seen {
+                    (seen, acts) = (now, pane.acts());
+                }
+                acts
+            };
+            for round in 0..2000 {
+                let on = round % 2 == 1;
+                ask.send(on).unwrap();
+                while done.try_recv().is_err() {
+                    turn();
+                }
+                assert_eq!(turn(), on, "round {round}");
+            }
+            drop(ask);
+        });
+    }
+
+    #[test]
+    fn one_that_watches_sends_nothing_and_a_mention_is_not_typing() {
+        let (mut pane, _sink, _, typed) = beside();
+        pane.mention(b"focus".to_vec());
+        assert_eq!(typed.try_recv().unwrap(), (b"focus".to_vec(), ori_pty::Input::Answer));
+        pane.watch(true);
+        pane.write("a");
+        pane.input(b"b".to_vec());
+        pane.offer("c").unwrap();
+        pane.writer().write("d");
+        pane.mention(b"e".to_vec());
+        assert!(typed.try_recv().is_err());
+        pane.watch(false);
+        pane.input(b"f".to_vec());
+        assert_eq!(typed.try_recv().unwrap(), (b"f".to_vec(), ori_pty::Input::Typed));
     }
 
     #[test]
@@ -1247,6 +1714,60 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_that_something_else_holds_is_cleared_as_far_as_that_can() {
+        type Told = Arc<std::sync::Mutex<Vec<String>>>;
+        struct Holder(Clears, Writer, Told);
+        impl Source for Holder {
+            fn writer(&self) -> Writer {
+                self.1.clone()
+            }
+            fn resize(&self, _: ori_pty::Size) -> Result<()> {
+                Ok(())
+            }
+            fn running(&self) -> Option<String> {
+                None
+            }
+            fn directory(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+            fn clears(&self) -> Clears {
+                self.0
+            }
+            fn clear(&self, screen_too: bool) -> bool {
+                self.2.lock().unwrap().push(format!("clear {screen_too}"));
+                true
+            }
+        }
+        struct From(Clears, Told);
+        impl Host for From {
+            fn start(&self, _: &Spec, _: ori_pty::Size, hear: ori_pty::Hear) -> Result<Box<dyn Source>> {
+                let writer = Writer::to(std::io::sink())?;
+                hear(writer.clone()).output(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n\x1b]133;A\x07~/src\r\n$ \x1b]133;B\x07ls");
+                Ok(Box::new(Holder(self.0, writer, self.1.clone())))
+            }
+        }
+        let shown = |clears, before: &str, screen_too| {
+            let told = Told::default();
+            let mut pane = Pane::spawn(&From(clears, Arc::clone(&told)), &Begin::from(&Spec::default()), SIZE, LINES, &Theme::built_in(), |_| ()).unwrap();
+            pane.shared.terminal.lock().advance(before.as_bytes());
+            let keeps = pane.keeps_screen();
+            assert!(pane.clear(screen_too));
+            let lines = pane.with(|t| t.grid().numbers().map(|n| t.grid().line(n).unwrap().text(0..9).trim_end().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(","));
+            let told = told.lock().unwrap().join(", ");
+            (lines, keeps, told)
+        };
+        assert_eq!(shown(Clears::Above, "", true), ("~/src,$ ls".into(), false, "clear true".into()));
+        assert_eq!(shown(Clears::Around, "", true), ("$ ls".into(), false, "clear true".into()));
+        assert_eq!(shown(Clears::Nothing, "", true), ("4,5,6,~/src,$ ls".into(), true, "clear false".into()));
+        for clears in [Clears::Above, Clears::Around, Clears::Nothing] {
+            assert_eq!(shown(clears, "", false).0, "4,5,6,~/src,$ ls");
+        }
+        // The console would lose the picture of the program.
+        assert_eq!(shown(Clears::Around, "\x1b[?1049h\x1b[Hpicture", true), ("picture".into(), false, "clear false".into()));
+        assert!(!shown(Clears::Nothing, "\x1b[?1049h", true).1);
+    }
+
+    #[test]
     fn a_view_of_lines_that_are_cleared_goes_to_the_end() {
         let (mut pane, news) = pane("seq 50; printf 'left> '; read a");
         while !pane.with(|t| t.grid().row(t.cursor().row).text(0..5) == "left>") {
@@ -1348,6 +1869,38 @@ mod tests {
     }
 
     #[test]
+    fn bold_text_has_the_colours_that_are_settled_for_it_and_a_program_has_the_last_word() {
+        // Full blocks: red and bold, red, bold without a colour, and bold in one above the first eight.
+        let (mut pane, news) = pane("printf '\\033[1;31m█\\033[0;31m█\\033[0;1m█\\033[1;38;5;9m█\\033[0m'; read a; printf '\\033]5;0;#010203\\007.'; read a");
+        let wait = |pane: &mut Pane, place| {
+            while pane.with(|t| (t.cursor().row, t.cursor().column)) != place {
+                assert_eq!(news.recv_timeout(Duration::from_secs(20)).unwrap(), News::Output);
+                pane.listen();
+            }
+        };
+        wait(&mut pane, (0, 4));
+        let mut text = Text::new(TextOptions::default(), 2048);
+        let mut colors = |pane: &mut Pane| {
+            let shot = drawn(pane, &mut text);
+            [0, 1, 2, 3].map(|at| shot.at((at * 2 + 1) * shot.width / 40, shot.height / 10))
+        };
+        let [red, same, plain, bright] = colors(&mut pane);
+        assert!(red == same && red != bright);
+        let settled = Rules { bold_is_bright: true, bold_text: Some([7, 8, 9]), ..LINES };
+        pane.restyle(&Theme::built_in(), settled);
+        assert_eq!(colors(&mut pane), [bright, red, [7, 8, 9, 255], bright]);
+        pane.write(b"\n".to_vec());
+        // What was typed shows as a new line first.
+        wait(&mut pane, (1, 1));
+        assert_eq!(colors(&mut pane), [bright, red, [1, 2, 3, 255], bright]);
+        pane.restyle(&Theme::built_in(), Rules { bold_is_bright: true, ..LINES });
+        assert_eq!(colors(&mut pane)[2], [1, 2, 3, 255]);
+        pane.restyle(&Theme::built_in(), LINES);
+        assert_eq!(colors(&mut pane)[..2], [red, red]);
+        assert_ne!(plain, [7, 8, 9, 255]);
+    }
+
+    #[test]
     fn a_program_gets_a_line_of_its_own_and_sums_of_the_screen_only_as_settled() {
         let mut terminal = Terminal::new(grid_size(SIZE), 0);
         let mut asks = |rules: Rules| {
@@ -1360,6 +1913,33 @@ mod tests {
         // One that is there already goes as well.
         assert_eq!(asks(Rules { status_lines: false, ..LINES }), (false, false));
         assert_eq!(asks(Rules { sums: true, ..LINES }), (true, true));
+    }
+
+    #[test]
+    fn a_program_says_what_function_keys_type_only_as_settled() {
+        for (key_texts, told) in [(true, "\x1b[?20n"), (false, "\x1b[?21n")] {
+            let mut terminal = Terminal::new(grid_size(SIZE), 0);
+            Rules { key_texts, ..LINES }.apply(&mut terminal);
+            // A text for F6 that leaves room for others, and then whether they may come.
+            terminal.advance(b"\x1bP0;1;1|17/6c\x1b\\\x1b[?25n");
+            assert_eq!(String::from_utf8(terminal.take_replies()).unwrap(), told);
+        }
+    }
+
+    #[test]
+    fn the_oldest_pictures_go_where_less_memory_is_settled_for_them() {
+        let mut terminal = Terminal::new(grid_size(SIZE), 0);
+        let mut held = |pictures, add: &str| {
+            Rules { pictures, ..LINES }.apply(&mut terminal);
+            terminal.advance(add.as_bytes());
+            [1, 2, 3].map(|id| terminal.graphics().image(id).is_some())
+        };
+        // 50 by 50 pixels of four bytes, all zero.
+        let add = |id: u32| format!("\x1b_Ga=t,i={id},s=50,v=50;{}\x1b\\", "A".repeat(13_334) + "==");
+        assert_eq!(held(MOST_HELD, &(add(1) + &add(2))), [true, true, false]);
+        assert_eq!(held(25_000, &add(3)), [false, true, true]);
+        assert_eq!(held(15_000, ""), [false, false, true]);
+        assert_eq!(held(0, &add(1)), [false; 3]);
     }
 
     #[test]

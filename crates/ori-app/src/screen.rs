@@ -11,7 +11,8 @@ mod values;
 
 use crate::keys::Chord;
 use crate::picker::{Did, Item, Picker};
-use ori_core::{Kind, Setting, SettingScope};
+use ori_core::{Kind, Setting, SettingScope, Values};
+use ori_mux::ContentId;
 use ori_render::quad::Rgba;
 use ori_ui::{Field, find};
 use ori_vt::input::{Key, Mods, Named};
@@ -22,6 +23,7 @@ use values::{items, read, step, with_item};
 
 pub use keys::{Bound, Row, plain};
 pub use look::SIZE;
+pub use pages::{alike, elsewhere};
 pub use preview::Sample;
 pub use values::written;
 
@@ -32,6 +34,8 @@ pub struct Entry {
     pub value: Value,
     /// The file or an unsaved change says something about it here.
     pub set: bool,
+    /// It is not what it would be without that.
+    pub differs: bool,
     pub unsaved: bool,
     /// What there is to choose from, where that is known.
     pub offers: Vec<Item>,
@@ -39,6 +43,21 @@ pub struct Entry {
     pub swatches: Vec<Rgba>,
     /// What counts as long as nothing is in it, if there is more to say than that.
     pub unset: String,
+    /// Why it does nothing here, in a few words. Empty where it does something.
+    pub idle: String,
+    /// Why one may see nothing of it as things are.
+    pub note: &'static str,
+}
+
+impl Entry {
+    /// Why one may see nothing of a change.
+    fn noted(&self) -> &str {
+        if self.note.is_empty() { self.setting.later.map_or("", pages::later) } else { self.note }
+    }
+
+    fn counts(&self) -> bool {
+        self.idle.is_empty()
+    }
 }
 
 /// All that the screen shows of the app.
@@ -49,6 +68,8 @@ pub struct Facts {
     pub path: String,
     pub problem: Option<String>,
     pub unsaved: usize,
+    /// There is a save to take back, or if true one to do again.
+    pub revert: Option<bool>,
     /// What the text of a pane looks like now.
     pub sample: Option<Sample>,
     /// Every command with its keys.
@@ -62,6 +83,7 @@ pub enum Spot {
     Search,
     Page(usize),
     Profile,
+    Close,
     Value(usize),
     Less(usize),
     More(usize),
@@ -91,6 +113,14 @@ pub enum Spot {
     Command(&'static str),
 }
 
+/// What was asked for, and has to wait until it is said what becomes of changes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Next {
+    Run(String, Values),
+    /// A pane goes whose program has ended. With it, whether the system ended that.
+    End(ContentId, bool),
+}
+
 /// What is to be done about it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Act {
@@ -102,6 +132,8 @@ pub enum Act {
     /// Another profile is looked at.
     Turn,
     Run(&'static str),
+    /// Saves what waits or throws it away, closes the screen, and does this.
+    Leave(bool, Option<Next>),
     /// The file at the place of a setting.
     File(String),
 }
@@ -129,6 +161,8 @@ enum Pick {
     /// The command for a key.
     Named(usize, String),
     Profile,
+    /// What becomes of changes, with what is to be done after that.
+    Leave(Option<Next>),
 }
 
 /// What the next key is for.
@@ -163,6 +197,7 @@ pub struct Screen {
 
 pub const SAVE: &str = "settings.save";
 pub const CANCEL: &str = "settings.cancel";
+pub const REVERT: &str = "settings.revert";
 const MAKE: &str = "theme.make";
 pub const FILE: &str = "settings.edit";
 
@@ -194,7 +229,12 @@ impl Screen {
     /// Takes on what is so now.
     pub fn update(&mut self, facts: Facts) {
         let name = self.pages.get(self.page).map(|p| p.name.clone());
-        self.pages = listed(&facts.entries, self.profile.is_some());
+        // What is on the page of changes when it is looked at stays there until it is left.
+        let kept = match self.pages.get(self.page).filter(|p| p.changed) {
+            Some(page) => self.facts.entries.iter().filter(|e| page.has(e)).map(|e| e.setting.id.clone()).collect(),
+            None => Vec::new(),
+        };
+        self.pages = listed(&facts.entries, self.profile.is_some(), kept);
         self.page = name.and_then(|n| self.pages.iter().position(|p| p.name == n)).unwrap_or(0);
         self.facts = facts;
         if !self.spots().contains(&self.at) {
@@ -253,7 +293,7 @@ impl Screen {
     }
 
     /// The settings on show, by their places: those of the page, or what was searched. One that
-    /// does nothing on this system is there only for who searches it, or to be taken back.
+    /// does nothing here is there only for who searches it, or to be taken back.
     fn shown(&self) -> Vec<usize> {
         let page = self.pages.get(self.page);
         // Of a profile only what can differ in it.
@@ -261,7 +301,7 @@ impl Screen {
         let all = self.facts.entries.iter().enumerate().filter(|(_, e)| there(e));
         if !self.typed() {
             let list = self.part() == Part::List;
-            return all.filter(|(i, e)| page.is_some_and(|p| p.has(e) && (p.changed || e.setting.counts())) && (!list || self.records(*i))).map(|(i, _)| i).collect();
+            return all.filter(|(i, e)| page.is_some_and(|p| p.has(e) && (p.changed || e.counts())) && (!list || self.records(*i))).map(|(i, _)| i).collect();
         }
         // Beginnings of words fit nearly anything in a long text, so there words count.
         let words = self.searched();
@@ -307,7 +347,7 @@ impl Screen {
     fn spots(&self) -> Vec<Spot> {
         let mut out = vec![Spot::Search];
         out.extend((0..self.pages.len()).map(Spot::Page));
-        out.push(Spot::Profile);
+        out.extend([Spot::Profile, Spot::Close]);
         let part = self.part();
         if part == Part::List {
             out.extend([Spot::Find, Spot::Press]);
@@ -350,6 +390,8 @@ impl Screen {
         out.push(Spot::Command(FILE));
         if self.facts.unsaved > 0 {
             out.extend([Spot::Command(CANCEL), Spot::Command(SAVE)]);
+        } else if self.facts.revert.is_some() {
+            out.push(Spot::Command(REVERT));
         }
         out
     }
@@ -422,6 +464,9 @@ impl Screen {
             Spot::Search => {}
             Spot::Page(page) => {
                 (self.page, self.offset) = (page, 0.0);
+                if !self.pages[page].changed {
+                    self.pages = listed(&self.facts.entries, self.profile.is_some(), Vec::new());
+                }
                 (self.search, self.finder) = (Field::default(), Finder::default());
                 if self.part() == Part::List {
                     self.at = Spot::Find;
@@ -508,6 +553,7 @@ impl Screen {
             }
             Spot::Reset(i) => return Act::Set(self.facts.entries[i].setting.id.clone(), None),
             Spot::Command(id) => return Act::Run(id),
+            Spot::Close => return Act::Close,
         }
         Act::Shown
     }
@@ -548,10 +594,25 @@ impl Screen {
             }
             Pick::Profile => {
                 self.profile = value.as_str().map(String::from);
+                // What was changed for one says nothing of another.
+                self.pages.iter_mut().for_each(|p| p.kept.clear());
+                self.facts.entries.iter_mut().for_each(|e| e.differs = false);
                 self.offset = 0.0;
                 Act::Turn
             }
+            Pick::Leave(next) => value.as_bool().map_or(Act::Shown, |save| Act::Leave(save, next)),
         }
+    }
+
+    /// Whether that question is open.
+    pub fn asks_to_leave(&self) -> bool {
+        matches!(self.pick, Some((Pick::Leave(_), _)))
+    }
+
+    /// Asks what is to become of the changes before it closes.
+    pub fn ask_to_leave(&mut self, next: Option<Next>) {
+        (self.recording, self.edit) = (None, None);
+        self.pick = Some((Pick::Leave(next), crate::settings::asks()));
     }
 
     pub fn insert(&mut self, text: &str) {
@@ -653,12 +714,7 @@ impl Screen {
             if self.part() == Part::List && self.finder.is_used() {
                 return self.click(Spot::Clear);
             }
-            // What is not saved yet is not lost by a key that is pressed lightly.
-            if self.facts.unsaved > 0 && self.at != Spot::Command(CANCEL) {
-                self.at = Spot::Command(CANCEL);
-                return Act::Shown;
-            }
-            return if self.facts.unsaved > 0 { Act::Run(CANCEL) } else { Act::Close };
+            return Act::Close;
         }
         let editing = self.edit.is_some();
         match key {
@@ -757,7 +813,8 @@ impl Screen {
                 Spot::Reset(i) => plain(format!("Reset {} to default: {}", title(i), pages::shown(entry(i), &entry(i).setting.default))),
                 Spot::Less(i) => plain(format!("Decrease {}", title(i))),
                 Spot::More(i) => plain(format!("Increase {}", title(i))),
-                Spot::Command(id) => plain(label(id).into()),
+                Spot::Command(id) => plain(self.label(id).into()),
+                Spot::Close => plain("Close settings".into()),
             }
         };
         // The keys go to a choice as a whole, but each part of it can be pressed.
@@ -773,6 +830,10 @@ impl Screen {
             std::iter::once(s).chain((0..parts(s)).map(move |n| Spot::Option(of, n)))
         });
         all.map(|s| (s, tell(s))).map(|(s, (name, more, on))| (s, name, more, on)).collect()
+    }
+
+    fn label(&self, command: &str) -> &'static str {
+        if command == REVERT && self.facts.revert == Some(true) { AGAIN } else { label(command) }
     }
 
     pub fn focus(&self) -> Spot {
@@ -792,7 +853,7 @@ impl Screen {
             "pages": self.pages.iter().map(|p| &p.id).collect::<Vec<_>>(), "page": self.pages.get(self.page).map(|p| &p.id), "profile": self.profile, "search": self.search.text(), "focus": name(self.at),
             "editing": self.edit.as_ref().map(|e| e.field.text()), "problem": self.edit.as_ref().and_then(|e| e.problem.clone()), "recording": self.recording.is_some(), "find": { "text": self.finder.field.text(), "key": self.finder.key.map(|k| k.to_string()), "more": self.finder.more, "said": self.finding() }, "note": self.note.as_ref().map(|n| &n.1),
             "commands": if self.shown().into_iter().any(|i| self.records(i)) { self.keyed() } else { Vec::new() }.into_iter().map(command).collect::<Vec<_>>(),
-            "unsaved": self.facts.unsaved, "offset": self.offset, "rows": self.shown().into_iter().map(row).collect::<Vec<_>>(), "list": self.picker().map(Picker::state),
+            "unsaved": self.facts.unsaved, "revert": self.facts.revert, "offset": self.offset, "rows": self.shown().into_iter().map(row).collect::<Vec<_>>(), "list": self.picker().map(Picker::state),
         })
     }
 }
@@ -802,10 +863,13 @@ fn tool(setting: &str) -> Option<&'static str> {
     (setting == "colors.scheme").then_some(MAKE)
 }
 
+const AGAIN: &str = "Redo last save";
+
 fn label(command: &str) -> &'static str {
     match command {
         SAVE => "Save",
         CANCEL => "Cancel",
+        REVERT => "Undo last save",
         MAKE => "Customize",
         _ => "Settings file",
     }
@@ -817,6 +881,7 @@ pub fn name(spot: Spot) -> String {
         Spot::Search => "setting search".into(),
         Spot::Page(p) => format!("setting page {p}"),
         Spot::Profile => "setting profile".into(),
+        Spot::Close => "setting close".into(),
         Spot::Value(i) => format!("setting {i}"),
         Spot::Less(i) => format!("setting {i} less"),
         Spot::More(i) => format!("setting {i} more"),
@@ -866,13 +931,16 @@ mod tests {
             let offer = |v: &str| Item { title: v.into(), detail: String::new(), keys: String::new(), also: String::new(), choice: Choice::Value(json!(v)) };
             let registry = registry();
             let entries = registry.settings_as_declared().into_iter().map(|s| Entry {
+                idle: pages::elsewhere(s).unwrap_or_default(),
                 setting: s.clone(),
                 value: self.set.get(&s.id).unwrap_or(&s.default).clone(),
                 set: self.set.contains_key(&s.id),
+                differs: self.set.get(&s.id).is_some_and(|v| !alike(v, &s.default)),
                 unsaved: self.set.contains_key(&s.id),
                 offers: if s.id == "input.keys" { vec![offer("tab.new"), offer("tab.close")] } else { vec![] },
                 swatches: vec![],
                 unset: String::new(),
+                note: "",
             });
             self.screen.update(Facts { entries: entries.collect(), unsaved: self.set.len(), ..Facts::default() });
         }
@@ -935,6 +1003,7 @@ mod tests {
             Kind::Choice { options } => options[0].clone(),
             Kind::List { of } => other(of, &Value::Null),
             Kind::Map { of } => format!("abcd = {}", other(of, &Value::Null)),
+            Kind::Color => "#a0b0c0".into(),
             _ => "other".into(),
         }
     }
@@ -992,7 +1061,7 @@ mod tests {
             let mut s = Stage::new();
             let i = s.open(&setting.id);
             assert!(!shown(&s, &setting.id), "{} is on its page", setting.id);
-            s.set.insert(setting.id.clone(), setting.default.clone());
+            s.set.insert(setting.id.clone(), json!("something else"));
             s.update();
             assert!(!shown(&s, &setting.id));
             s.click(Spot::Page(s.screen.pages.iter().position(|p| p.changed).unwrap()));
@@ -1003,6 +1072,21 @@ mod tests {
             assert!(shown(&s, &setting.id), "{} is not found", setting.id);
             assert!(pages::told(&s.screen.facts.entries[i]).contains(" only"));
         }
+    }
+
+    #[test]
+    fn what_this_copy_cannot_do_says_why_to_who_looks_for_it() {
+        let mut s = Stage::new();
+        let i = s.open(crate::updates::SETTING);
+        assert!(s.screen.shown().contains(&i));
+        let mut facts = s.screen.facts.clone();
+        facts.entries[i].idle = "There is a reason".into();
+        s.screen.update(facts);
+        assert!(!s.screen.shown().contains(&i), "it is on its page");
+        s.click(Spot::Search);
+        s.screen.insert(crate::updates::SETTING);
+        assert!(s.screen.shown().contains(&i));
+        assert!(pages::told(&s.screen.facts.entries[i]).starts_with("There is a reason."));
     }
 
     #[test]
@@ -1099,9 +1183,10 @@ mod tests {
             s.screen.insert(typed);
             s.screen.shown().iter().map(|i| s.screen.facts.entries[*i].setting.id.clone()).collect::<Vec<_>>()
         };
-        for (typed, id) in [("font size", "text.size"), ("theme", "colors.scheme"), ("color scheme", "colors.scheme"), ("colour scheme", "colors.scheme"), ("transparency", "window.opacity"), ("quake", "dropdown.key"), ("shortcuts", "input.keys"), ("wallpaper", "window.picture"), ("cursor blink", "cursor.blink"), ("size font", "text.size"), ("scrollback", "scrollback.lines"), ("bold", "text.bold_weight"), ("lh", "text.line_height")] {
+        for (typed, id) in [("font size", "text.size"), ("theme", "colors.scheme"), ("color scheme", "colors.scheme"), ("colour scheme", "colors.scheme"), ("transparency", "window.opacity"), ("quake", "dropdown.key"), ("shortcuts", "input.keys"), ("wallpaper", "window.picture"), ("cursor blink", "cursor.blink"), ("size font", "text.size"), ("scrollback", "scrollback.lines"), ("bold", "colors.bold"), ("lh", "text.line_height")] {
             assert_eq!(first(typed).first().map(String::as_str), Some(id), "{typed}");
         }
+        assert!(first("bold").iter().any(|id| id == "text.bold_weight"));
         assert!(first("zzqx").is_empty());
     }
 
@@ -1123,19 +1208,43 @@ mod tests {
         let mut s = Stage::new();
         s.click(Spot::Page(1));
         s.screen.insert("ligat");
-        assert_eq!(s.screen.shown(), [s.entry("text.ligatures")]);
+        assert_eq!(s.screen.shown(), [s.entry("text.ligatures"), s.entry("text.letter_spacing")]);
         s.keys("enter space");
         assert_eq!(s.set["text.ligatures"], json!(false));
         s.keys("escape");
         assert!(!s.screen.typed() && s.screen.page == 1);
         assert!(s.screen.pages.last().unwrap().changed, "what was changed has no page");
-        // It is not saved yet, so that the next Escape asks and the one after goes.
-        s.keys("escape");
-        assert_eq!(s.screen.focus(), Spot::Command(CANCEL));
-        assert_eq!(s.screen.press(Chord::parse("escape").unwrap()), Act::Run(CANCEL));
-        s.set.clear();
-        s.update();
         assert_eq!(s.screen.press(Chord::parse("escape").unwrap()), Act::Close);
+    }
+
+    #[test]
+    fn who_leaves_with_changes_answers_first_and_escape_goes_on() {
+        let mut s = Stage::new();
+        let next = Some(Next::Run("app.quit".into(), Values::new()));
+        for (keys, meant) in [("enter", Act::Leave(true, next.clone())), ("down enter", Act::Leave(false, next.clone())), ("down down enter", Act::Shown), ("escape", Act::Shown)] {
+            s.screen.ask_to_leave(next.clone());
+            let act = keys.split(' ').map(|k| s.screen.press(Chord::parse(k).unwrap())).last();
+            assert_eq!((act, s.screen.picker().is_none()), (Some(meant), true), "{keys}");
+        }
+    }
+
+    #[test]
+    fn no_button_of_the_footer_takes_the_place_of_another() {
+        let mut s = Stage::new();
+        let place = |s: &Stage, width: i32, id| s.areas(width).areas.iter().find(|a| a.0 == Area::Setting(Spot::Command(id))).map(|a| a.1);
+        for width in [860, 400] {
+            s.set.insert("text.ligatures".into(), json!(false));
+            s.update();
+            let (cancel, save) = (place(&s, width, CANCEL).unwrap(), place(&s, width, SAVE).unwrap());
+            assert!(place(&s, width, REVERT).is_none());
+            s.set.clear();
+            s.update();
+            s.screen.facts.revert = Some(false);
+            let back = place(&s, width, REVERT).unwrap();
+            assert!(place(&s, width, CANCEL).is_none() && place(&s, width, SAVE).is_none());
+            let apart = |r: Rect| back.x + back.width <= r.x || back.y + back.height <= r.y;
+            assert!(apart(cancel) && apart(save), "{width}: {back:?} {cancel:?} {save:?}");
+        }
     }
 
     #[test]
@@ -1322,7 +1431,60 @@ mod tests {
         s.update();
         s.click(Spot::Page(s.screen.pages.len() - 1));
         assert_eq!(s.screen.shown(), [s.entry("text.size"), s.entry("tabs.side")]);
+        // It stays under the pointer, but is no longer counted, and goes with the page.
         s.click(Spot::Reset(s.entry("text.size")));
+        assert_eq!(s.screen.shown(), [s.entry("text.size"), s.entry("tabs.side")]);
+        s.click(Spot::Page(0));
+        let last = s.screen.pages.len() - 1;
+        s.click(Spot::Page(last));
         assert_eq!(s.screen.shown(), [s.entry("tabs.side")]);
+        // The file may say what counts anyway.
+        s.set.insert("tabs.side".into(), registry().setting("tabs.side").unwrap().default.clone());
+        s.set.insert("text.size".into(), json!(registry().setting("text.size").unwrap().default.as_f64()));
+        s.update();
+        assert_eq!(s.screen.shown(), [s.entry("tabs.side")]);
+        s.click(Spot::Page(0));
+        assert!(!s.screen.pages.iter().any(|p| p.changed), "what is as it comes is told as changed");
+    }
+
+    #[test]
+    fn no_row_moves_when_a_setting_is_changed() {
+        let mut s = Stage::new();
+        let rows = |s: &Stage, width: i32| -> BTreeMap<String, i32> {
+            let all = s.areas(width).areas;
+            all.into_iter().filter_map(|(a, r)| match a {
+                Area::Setting(Spot::Reset(_) | Spot::Command(_) | Spot::Page(_)) => None,
+                Area::Setting(spot) => Some((name(spot), r.y)),
+                _ => None,
+            }).collect()
+        };
+        for page in 0..s.screen.pages.len() {
+            s.click(Spot::Page(page));
+            if s.screen.part() == Part::List {
+                s.click(Spot::Half(true));
+            }
+            let before = [860, 400].map(|width| rows(&s, width));
+            for i in s.screen.shown() {
+                let setting = s.screen.facts.entries[i].setting.clone();
+                // A list grows by what is added to it.
+                if s.screen.is_listed(i) || is_filed(&setting) {
+                    continue;
+                }
+                let values = match &setting.kind {
+                    Kind::Choice { options } => options.iter().map(|o| json!(o)).collect(),
+                    Kind::Bool => vec![json!(true), json!(false)],
+                    Kind::Integer { min, max } => vec![json!(min), json!(max)],
+                    Kind::Number { min, max } => vec![json!(min), json!(max)],
+                    _ => vec![json!("other")],
+                };
+                for value in values {
+                    s.set.insert(setting.id.clone(), value.clone());
+                    s.update();
+                    assert_eq!([860, 400].map(|width| rows(&s, width)), before, "{} as {value}", setting.id);
+                }
+                s.set.clear();
+                s.update();
+            }
+        }
     }
 }

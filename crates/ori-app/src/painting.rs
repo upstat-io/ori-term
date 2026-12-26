@@ -115,7 +115,10 @@ pub fn plain(pieces: Vec<Piece>) -> impl Iterator<Item = Quad> {
 
 /// The four sides of an area, drawn within it.
 fn lines(rect: Rect, width: i32, color: Rgba) -> impl Iterator<Item = Piece> {
-    let r = quad_rect(rect);
+    outline(quad_rect(rect), width, color)
+}
+
+pub fn outline(r: quad::Rect, width: i32, color: Rgba) -> impl Iterator<Item = Piece> {
     let sides = [
         quad::Rect { height: width, ..r },
         quad::Rect { y: r.y + r.height - width, height: width, ..r },
@@ -150,6 +153,13 @@ impl Front<'_> {
     }
 
     fn tabs(&self, scene: &Scene) -> Vec<TabLook> {
+        // What the person picked counts most, then what a program says, then the profile.
+        let color = |tab: &Tab| {
+            let named = |color: &str| scene.theme.of_tab(color);
+            let console = || focused(tab).and_then(|c| scene.consoles.get(&c));
+            let profile = || focused(tab).and_then(|c| scene.consoles.get(&c).map(|c| &c.profile).or_else(|| scene.asleep.get(&c).map(|w| &w.profile)));
+            tab.color().and_then(named).or_else(|| console()?.tab).or_else(|| named(scene.tab_colors.get(profile()?)?))
+        };
         let look = |tab: &Tab| {
             let panes = tab.panes();
             let news = News::of(tab, scene.consoles);
@@ -160,7 +170,7 @@ impl Front<'_> {
                 news: news.is_some(),
                 failed: news == Some(News::Failed),
                 progress: panes.iter().find_map(|p| scene.consoles.get(&p.content)?.progress),
-                color: focused(tab).and_then(|c| scene.consoles.get(&c)?.tab),
+                color: color(tab),
                 zoomed: tab.is_zoomed(),
                 flags: flags::shown(panes.iter().filter_map(|p| scene.consoles.get(&p.content))).into_iter().map(|f| f.view(&scene.theme.chrome)).collect(),
                 receives: panes.iter().any(|p| scene.together.contains(&p.content)),
@@ -176,6 +186,7 @@ impl Front<'_> {
         let views = |place| scene.views.at(place, self.window.id().0).map(|s| s.view(colors, self.hover())).collect();
         let panes = active.panes();
         let over = |id| scene.consoles.get(&panes.iter().find(|p| p.id == id)?.content)?.pane.over.as_ref();
+        let link = self.layout.shown().find_map(|(id, _)| over(id));
         let status = Status {
             program: console.program.clone(),
             panes: panes.len(),
@@ -188,7 +199,7 @@ impl Front<'_> {
             directory: console.directory.as_ref().map(|d| d.display().to_string()),
             start: views(Place::StatusStart),
             end: views(Place::StatusEnd),
-            link: self.layout.shown().find_map(|(id, _)| over(id)).map(Over::told),
+            link: link.map(Over::told_in_bar),
         };
         let (inside, top, height) = (room.inside(), room.bars().panes.y, room.pixels(chrome::STATUS));
         let tabs = room.bars().tabs;
@@ -203,7 +214,7 @@ impl Front<'_> {
         }
         // Hidden, it still comes for a problem or while keys mean something else, over the
         // last lines.
-        let needed = status.problem.is_some() || status.mode.is_some() || !status.signs.is_empty() || status.link.is_some();
+        let needed = status.problem.is_some() || status.mode.is_some() || !status.signs.is_empty() || link.is_some_and(Over::is_news);
         // Only where a link leads must not lie over what the pointer is on.
         let above = !room.shows_status() && status.link.is_some() && self.pointer >= low - 2 * height;
         (room.shows_status() || needed).then(|| piece(chrome::status(colors, &status), at(above)))?
@@ -279,6 +290,10 @@ impl Front<'_> {
         // A key that goes to many has to be seen, on each of them.
         for pane in active.panes().iter().filter(|p| scene.together.contains(&p.content)) {
             pieces.extend(place(pane.id).into_iter().flat_map(|r| lines(r, 2 * divider, colors.danger)));
+        }
+        for pane in active.panes() {
+            let edges = scene.consoles.get(&pane.content).zip(place(pane.id)).and_then(|(c, area)| c.edges(area));
+            pieces.extend(edges.into_iter().flatten().map(|r| Piece::Fill(quad_rect(r), colors.border_strong)));
         }
         let held = match (self.hold, self.under) {
             (Some(Hold::Divider(d, _)), _) | (None, Under::Divider(d)) => Some(d.id),
@@ -396,7 +411,7 @@ mod tests {
         let (mut consoles, asleep, together, scrolled) = (HashMap::new(), HashMap::new(), BTreeSet::new(), HashMap::new());
         let controls = crate::buttons::Controls::default();
         let (mut text, registry, views) = (Text::new(TextOptions::default(), 256), Registry::default(), Views::default());
-        let mut scene = Scene { session: &session, consoles: &mut consoles, asleep: &asleep, theme, text: &mut text, registry: &registry, views: &views, together: &together, mode: None, problem: None, moves: crate::effects::Move::Changes, signs: Vec::new(), controls: &controls };
+        let mut scene = Scene { session: &session, consoles: &mut consoles, asleep: &asleep, theme, tab_colors: &Default::default(), text: &mut text, registry: &registry, views: &views, together: &together, mode: None, problem: None, moves: crate::effects::Move::Changes, signs: Vec::new(), controls: &controls };
         let buttons = Buttons::Ours { maximized: false };
         let mut front = Front { window, room: room(), buttons, layout: &layout, under: Under::Nothing, hold: None, mark: None, pointer: 0, preedit: "", covered: false, scrolled: &scrolled };
         change(&mut front, &mut scene);

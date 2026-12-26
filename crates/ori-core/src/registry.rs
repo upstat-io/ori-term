@@ -69,6 +69,16 @@ pub enum SettingScope {
     Hand,
 }
 
+/// What has to be new to go by a changed setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Later {
+    Shells,
+    Windows,
+    /// The app itself.
+    Start,
+}
+
 /// A system that the app runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +149,9 @@ pub struct Setting {
     /// one file can serve several machines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub systems: Vec<System>,
+    /// What a change of it counts for, if nothing that is open goes by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later: Option<Later>,
 }
 
 /// What one of the words that a setting may be stands for.
@@ -427,6 +440,7 @@ mod tests {
             options: Vec::new(),
             also: String::new(),
             systems: Vec::new(),
+            later: None,
         };
         let mut r = Registry::<()>::default();
         assert!(r.add_setting(&Owner::App, setting(json!(2))).is_err());

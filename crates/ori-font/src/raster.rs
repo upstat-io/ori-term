@@ -51,7 +51,9 @@ impl Rasterizer {
         /// How much heavier a synthesized bold is, as a share of the size.
         const BOLD: f32 = 1.0 / 36.0;
         let variations = face.variations.iter().map(|v| (swash::tag_from_bytes(&v.axis), v.value));
-        let mut scaler = self.context.builder(face.swash()?).size(size).hint(hint && face.skew.is_none()).variations(variations).build();
+        let scaler = self.context.builder(face.swash()?).size(size).hint(hint && face.skew.is_none());
+        // An axis that is not set would stay as the font before this one had it.
+        let mut scaler = scaler.normalized_coords(None::<i16>).variations(variations).build();
         let format = match antialias {
             Antialias::Grey => Format::Alpha,
             Antialias::Subpixel => Format::Subpixel,
@@ -182,6 +184,18 @@ mod tests {
         let edge: Vec<_> = image.data.chunks(4).filter(|p| (30..200).contains(&p[3])).collect();
         assert!(edge.len() > 20);
         assert!(edge.iter().all(|p| p[0] > 170 && p[1] < 110), "{edge:?}");
+    }
+
+    #[test]
+    fn a_letter_looks_the_same_whichever_variable_font_was_drawn_before() {
+        let optical = |variations| face(include_bytes!("../tests/fonts/optical.ttf"), variations);
+        let (plain, other) = (optical(Vec::new()), optical(vec![Variation { axis: *b"opsz", value: 72.0 }]));
+        let glyph = plain.font.charmap().map_unicode('a').unwrap().to_u32() as u16;
+        let mut rasterizer = Rasterizer::default();
+        let mut draw = |face| rasterizer.draw(face, glyph, 40.0, 0.0, false, Antialias::Grey).unwrap();
+        let [first, between, last] = [&plain, &other, &plain].map(&mut draw);
+        assert_ne!(first.data, between.data);
+        assert_eq!(first.data, last.data);
     }
 
     #[test]

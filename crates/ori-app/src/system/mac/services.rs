@@ -40,8 +40,9 @@ define_class!(
 /// The paths of what was chosen.
 fn folders(board: &NSPasteboard) -> Vec<String> {
     let kind = NSString::from_str("public.file-url");
-    let items = board.pasteboardItems();
-    let paths = items.iter().flat_map(|all| all.iter()).filter_map(|item| {
+    // The system may change its own list, which ends the app if that is being walked through.
+    let items = board.pasteboardItems().map(|all| all.to_vec()).unwrap_or_default();
+    let paths = items.iter().filter_map(|item| {
         let url = NSURL::URLWithString(&*item.stringForType(&kind)?)?;
         Some(url.path()?.to_string())
     });

@@ -89,6 +89,42 @@ impl Packed {
     /// Takes the content of a row, whose extras go with it. Its cells stay as
     /// they are, to be cleared. The storage held before is used again.
     pub fn take(&mut self, row: &mut Row) {
+        debug_assert!(row.cells[..row.occupied].iter().all(|c| match row.holds {
+            Holds::Anything => true,
+            Holds::Plain => Style::of(c) == PLAIN,
+            Holds::Ascii => Cell { ch: ' ', ..*c }.is_blank() && c.ch.is_ascii(),
+        }));
+        // Nearly every line that was ever printed.
+        if row.holds == Holds::Ascii && row.extras.is_empty() && self.extras.is_empty() && self.runs.capacity() == 0 {
+            let used = if row.wrapped { row.len() } else { row.used() };
+            self.text.clear();
+            self.text.extend(row.cells[..used].iter().map(|c| c.ch as u8));
+            if self.text.capacity() > used * 4 + 64 {
+                self.text.shrink_to_fit();
+            }
+            (self.stamp, self.len, self.held, self.facts) = (row.stamp, used as u32, self.text.capacity(), row.facts);
+        } else {
+            self.take_any(row);
+        }
+    }
+
+    /// Takes a line of printable ASCII that was on no row, as if it had been.
+    #[inline]
+    pub fn take_line(&mut self, line: &[u8], stamp: u64) {
+        let used = line.iter().rposition(|b| *b != b' ').map_or(0, |i| i + 1);
+        if self.runs.capacity() > 0 || !self.extras.is_empty() {
+            *self = Self::default();
+        }
+        self.text.clear();
+        self.text.extend_from_slice(&line[..used]);
+        if self.text.capacity() > used * 4 + 64 {
+            self.text.shrink_to_fit();
+        }
+        (self.stamp, self.len, self.held, self.facts) = (stamp, used as u32, self.text.capacity(), Facts::default());
+    }
+
+    #[inline(never)]
+    fn take_any(&mut self, row: &mut Row) {
         // Blanks at the end of a wrapped row stand in the middle of its line.
         let used = if row.wrapped { row.len() } else { row.used() };
         if !row.extras.is_empty() {
@@ -97,11 +133,6 @@ impl Packed {
         self.text.clear();
         self.runs.clear();
         let mut rest = &row.cells[..used];
-        debug_assert!(rest.iter().all(|c| match row.holds {
-            Holds::Anything => true,
-            Holds::Plain => Style::of(c) == PLAIN,
-            Holds::Ascii => Cell { ch: ' ', ..*c }.is_blank() && c.ch.is_ascii(),
-        }));
         match row.holds {
             Holds::Ascii => self.text.extend(rest.iter().map(|c| c.ch as u8)),
             Holds::Plain => self.write_marked(rest),

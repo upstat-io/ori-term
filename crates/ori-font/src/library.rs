@@ -273,8 +273,9 @@ pub struct Fonts {
     mapped: Vec<Mapped>,
     /// Which face draws a cluster that the primary one cannot, by style.
     fallback: Recent<Fallback, 4, MOST>,
-    /// The faces found for each script, so that its other characters need no search.
-    scripts: HashMap<unicode_script::Script, Vec<FaceId>>,
+    /// The faces found for each script, so that its other characters need no search. A style has
+    /// its own, or a script first seen in slanted text would be slanted wherever it stands.
+    scripts: HashMap<(unicode_script::Script, Style), Vec<FaceId>>,
     /// By `Font`.
     features: [Vec<Feature>; 2],
     /// Which of a face's rules apply to a script and a direction, by `Font`. To find out costs
@@ -308,13 +309,17 @@ impl Fonts {
         let options = [options, interface];
         let apart = self.search.apart();
         let search = std::mem::replace(&mut self.search, Search::new(Finder::new(options[0].clone(), None), None));
-        let known = search.into_system().and_then(|mut system| {
+        let known = search.into_system().and_then(|(mut system, seen)| {
             let mut asked = options.iter().flat_map(|o| [&o.families, &o.bold.families, &o.slanted.families]);
             let there = asked.all(|families| families.iter().take_while(|f| !f.eq_ignore_ascii_case(BUILT_IN)).all(|f| system.collection.family_id(f).is_some()));
             let mut mapped = options[Font::Mono as usize].ranges.iter().map(|r| &r.family).filter(|f| !f.eq_ignore_ascii_case(BUILT_IN));
-            (there && mapped.all(|f| system.collection.family_id(f).is_some())).then_some(system)
+            (there && mapped.all(|f| system.collection.family_id(f).is_some())).then_some((system, seen))
         });
-        *self = Self::with(options, known, apart);
+        let (system, seen) = known.unzip();
+        *self = Self::with(options, system, apart);
+        if let Some(seen) = seen {
+            self.search.finder().seen = seen;
+        }
     }
 
     /// Looks for fallback faces on a thread from now on. The place of what it looks for stays
@@ -332,6 +337,12 @@ impl Fonts {
             self.take(found);
         });
         changed
+    }
+
+    /// The families that ranges name and that turned out not to be there. When that is known
+    /// without a look, the thread's own call comes all the same.
+    pub fn absent(&self) -> impl Iterator<Item = &str> {
+        self.mapped.iter().filter(|m| m.faces.iter().any(|f| matches!(f, Some(Fallback::Nowhere)))).map(|m| &*m.name)
     }
 
     /// Whether the place of something is empty that may yet be found.
@@ -489,6 +500,9 @@ impl Fonts {
     fn open_mapped(&mut self, family: usize, style: Style) -> Fallback {
         let what = Wanted::Family(self.mapped[family].name.clone());
         let known = if self.mapped[family].name.eq_ignore_ascii_case(BUILT_IN) { Some(Some(built_in(style))) } else { self.search.recall(&what, style) };
+        if matches!(known, Some(None)) {
+            self.search.wake();
+        }
         let found = match known {
             Some(face) => Some(Found { what, style, face }),
             None => self.search.ask(&what, style),
@@ -514,13 +528,13 @@ impl Fonts {
             return found;
         }
         // Those in use for a script come first, so that a line of it is not drawn twice.
-        let used = script(cluster).and_then(|s| self.scripts.get(&s)?.iter().copied().find(|f| fits(self.face(*f), cluster)));
+        let used = script(cluster).and_then(|s| self.scripts.get(&(s, style))?.iter().copied().find(|f| fits(self.face(*f), cluster)));
         let found = if let Some(face) = used {
             Fallback::Face(face)
         } else if let Some(Some(face)) = self.search.recall(&Wanted::Text(cluster.into()), style) {
             // What is looked for later has to match it. A thread that is at it looks for what is
             // not remembered, and is not waited for.
-            self.search.use_too(cluster, &face);
+            self.search.use_too(cluster, style, &face);
             return self.take(Found { what: Wanted::Text(cluster.into()), style, face: Some(face) });
         } else if let Some(found) = self.search.ask(&Wanted::Text(cluster.into()), style) {
             return self.take(found);
@@ -545,7 +559,7 @@ impl Fonts {
         let found = face.map_or(Fallback::Nowhere, |face| {
             let face = self.add(face);
             if let Some(script) = script(&cluster) {
-                let faces = self.scripts.entry(script).or_default();
+                let faces = self.scripts.entry((script, style)).or_default();
                 if !faces.contains(&face) {
                     faces.push(face);
                 }
@@ -569,6 +583,7 @@ impl Fonts {
     fn shape_by(&mut self, choose: impl Fn(&mut Self, &str, Font, Style) -> Option<FaceId>, text: &str, (font, style): (Font, Style), leftwards: bool, out: &mut Vec<Glyph>) {
         let mut start = 0;
         let mut current = None;
+        let mut after_flag = false;
         for (at, cluster) in text.grapheme_indices(true) {
             // Spaces join the run around them, so they never split a ligature.
             let face = if cluster == " " { Some(current.unwrap_or_else(|| self.primary(font, style))) } else { choose(self, cluster, font, style) };
@@ -583,11 +598,13 @@ impl Fonts {
                 out[blank..].iter_mut().for_each(|g| g.cluster = at as u32);
                 continue;
             };
-            if let Some(previous) = current.filter(|p| *p != face) {
+            // A font looks for the flags that it knows, and would find one across two others.
+            let flag = cluster.starts_with(is_regional);
+            if let Some(previous) = current.filter(|p| *p != face || flag && after_flag) {
                 self.shape_run(text, start..at, (previous, font, leftwards), out);
                 start = at;
             }
-            current = Some(face);
+            (current, after_flag) = (Some(face), flag);
         }
         if let Some(face) = current {
             self.shape_run(text, start..text.len(), (face, font, leftwards), out);
@@ -685,6 +702,11 @@ fn measured((all, digit): &(swash::Metrics, f32), size: f32) -> Metrics {
 /// handled by shaping and may be missing.
 pub(crate) fn significant(text: &str) -> impl Iterator<Item = char> {
     text.chars().filter(|c| !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0020}'..='\u{e007f}'))
+}
+
+/// Whether it is one of the signs of which two are a flag.
+fn is_regional(c: char) -> bool {
+    matches!(c, '\u{1f1e6}'..='\u{1f1ff}')
 }
 
 /// Whether a cluster asks for its colour form: by a selector, or because one of
@@ -1045,16 +1067,33 @@ mod tests {
         let interface = fonts.primary(Font::Interface, plain);
         assert_eq!(fonts.face_for("a", Font::Interface, plain), Some(interface));
         // The next start knows both without a look at any font but the one.
-        let (mut fonts, _woken) = beside_with(&folder, false, options.clone());
+        let (mut fonts, woken) = beside_with(&folder, false, options.clone());
+        assert_eq!(fonts.absent().count(), 0);
         let own = fonts.face_for("a", Font::Mono, plain).unwrap();
         assert!(own != fonts.primary[0] && fonts.face(own).has('★'));
         assert_eq!(fonts.face_for("x", Font::Mono, plain), Some(fonts.primary[0]));
         assert!(!fonts.is_searching());
+        // Who tells of it hears so again.
+        woken.try_recv().unwrap();
+        assert_eq!(fonts.absent().collect::<Vec<_>>(), ["No Such Font"]);
         // Another font may have come under that name.
-        std::fs::write(folder.0.join("fonts/more.ttf"), with_signs("No Such Font ", &['x'])).unwrap();
+        at_a_later_time(&folder.0.join("fonts"), || std::fs::write(folder.0.join("fonts/more.ttf"), with_signs("No Such Font ", &['x'])).unwrap());
         let (mut fonts, _woken) = beside_with(&folder, false, options);
         fonts.face_for("x", Font::Mono, plain);
         assert!(fonts.is_searching());
+    }
+
+    /// Has a folder changed so that its time shows it. That moves in steps, and what is done within
+    /// one of them leaves it as it was.
+    fn at_a_later_time(folder: &Path, change: impl FnOnce()) {
+        let time = || std::fs::metadata(folder).unwrap().modified().unwrap();
+        let before = time();
+        change();
+        while time() == before {
+            let passing = folder.join("passing");
+            std::fs::write(&passing, "").unwrap();
+            std::fs::remove_file(&passing).unwrap();
+        }
     }
 
     struct Folder(PathBuf);
@@ -1082,15 +1121,40 @@ mod tests {
 
     fn beside_with(folder: &Folder, full: bool, options: Options) -> (Fonts, std::sync::mpsc::Receiver<()>) {
         let (wake, woken) = std::sync::mpsc::channel();
-        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-        if full {
-            collection.load_fonts_from_paths([folder.0.join("fonts")]);
-        }
-        let system = System { collection, sources: SourceCache::default() };
         let apart = Apart { memory: Some(folder.0.join("state/found")), wake: Arc::new(move || _ = wake.send(())) };
-        let mut fonts = Fonts::with([options, Options::default()], Some(system), Some(apart));
-        fonts.search.folders = vec![folder.0.join("fonts")];
+        let fonts = Fonts::with([options, Options::default()], None, Some(apart));
+        goes_by(&fonts, folder);
+        fonts.search.finder().open(|| {
+            let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+            if full {
+                collection.load_fonts_from_paths([folder.0.join("fonts")]);
+                note(folder);
+            }
+            System { collection, sources: SourceCache::default() }
+        });
         (fonts, woken)
+    }
+
+    fn goes_by(fonts: &Fonts, folder: &Folder) {
+        std::fs::create_dir_all(folder.0.join("notes")).unwrap();
+        let mut finder = fonts.search.finder();
+        (finder.folders, finder.notes_from) = (["fonts", "notes"].map(|f| folder.0.join(f)).into(), 1);
+    }
+
+    /// Notes which fonts there are, if they are others than last time, as fontconfig does.
+    fn note(folder: &Folder) {
+        let mut names = Vec::new();
+        let mut left = vec![folder.0.join("fonts")];
+        while let Some(at) = left.pop() {
+            for path in std::fs::read_dir(at).unwrap().map(|e| e.unwrap().path()) {
+                if path.is_dir() { left.push(path) } else { names.push(path.file_name().unwrap().to_str().unwrap().to_string()) }
+            }
+        }
+        names.sort();
+        let note = folder.0.join("notes").join(names.join("+"));
+        if !note.exists() {
+            at_a_later_time(&folder.0.join("notes"), || std::fs::write(note, "").unwrap());
+        }
     }
 
     fn with_icons(name: &str) -> Folder {
@@ -1112,6 +1176,31 @@ mod tests {
             woken.recv().unwrap();
         }
         face.is_some_and(|f| fonts.face(f).has('\u{f120}'))
+    }
+
+    #[test]
+    fn each_style_has_its_own_form_of_a_font_for_a_script_whichever_is_seen_first() {
+        let plain = Style::default();
+        for order in [[SLANTED, plain, BOLD], [BOLD, plain, SLANTED], [plain, BOLD, SLANTED]] {
+            let folder = Folder::new("first-seen");
+            std::fs::create_dir_all(folder.0.join("fonts")).unwrap();
+            // It has neither a bold nor an italic, so they are made of it.
+            std::fs::write(folder.0.join("fonts/han.ttf"), with_signs("BBB OfChinese", &['字', '漢'])).unwrap();
+            let look = |fonts: &mut Fonts, text, style| fonts.face_for(text, Font::Mono, style).map(|f| (fonts.face(f).embolden, fonts.face(f).skew.is_some()));
+            for style in order {
+                // Each start knows what the ones before it found, and takes none of it for this.
+                let (mut fonts, woken) = beside(&folder, true);
+                assert_eq!(look(&mut fonts, "漢", style), None, "{style:?} of {order:?}");
+                woken.recv().unwrap();
+                assert!(fonts.arrived());
+                assert_eq!(look(&mut fonts, "漢", style), Some((style.bold, style.italic)), "{style:?} of {order:?}");
+            }
+            // Without any font of the system, so that all comes from what is remembered.
+            let (mut fonts, _) = beside(&folder, false);
+            for (style, text) in order.into_iter().flat_map(|s| [(s, "漢"), (s, "字")]) {
+                assert_eq!(look(&mut fonts, text, style), Some((style.bold, style.italic)), "{style:?} {text} of {order:?}");
+            }
+        }
     }
 
     #[test]
@@ -1144,11 +1233,11 @@ mod tests {
 
         // Another font may be the better one now.
         let more = with_icons("more");
-        std::fs::write(more.0.join("fonts/other.ttf"), with_signs("ABB Few Icons", &['\u{e0b0}'])).unwrap();
+        at_a_later_time(&more.0.join("fonts"), || std::fs::write(more.0.join("fonts/other.ttf"), with_signs("ABB Few Icons", &['\u{e0b0}'])).unwrap());
         assert!(!is_known(&more));
 
         let less = with_icons("less");
-        std::fs::remove_file(less.0.join("fonts/icons.ttf")).unwrap();
+        at_a_later_time(&less.0.join("fonts"), || std::fs::remove_file(less.0.join("fonts/icons.ttf")).unwrap());
         assert!(!is_known(&less));
 
         // The folder does not show that the file has another content.
@@ -1165,12 +1254,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_font_that_comes_after_the_list_was_read_is_looked_for_at_the_next_start() {
+        // Other settings go on with the same list, and a font below the folder shows in the notes alone.
+        for (changes, place) in [(false, "fonts/other.ttf"), (true, "fonts/other.ttf"), (false, "fonts/sub/other.ttf")] {
+            let folder = with_icons("meanwhile");
+            at_a_later_time(&folder.0.join("fonts"), || std::fs::create_dir_all(folder.0.join("fonts/sub")).unwrap());
+            let (mut fonts, woken) = beside(&folder, true);
+            at_a_later_time(folder.0.join(place).parent().unwrap(), || std::fs::write(folder.0.join(place), with_signs("ABB Few Icons", &['\u{f120}'])).unwrap());
+            note(&folder);
+            if changes {
+                fonts.change(Options::default(), Options::default());
+                goes_by(&fonts, &folder);
+            }
+            assert_eq!(fonts.face_for(ICON, Font::Mono, Style::default()), None);
+            woken.recv().unwrap();
+            assert!(fonts.arrived());
+            assert!(!is_known(&folder), "the new one was never looked at: {changes} {place}");
+        }
+    }
+
+    #[test]
+    fn once_the_fonts_have_changed_one_start_looks_and_the_next_one_knows() {
+        let folder = with_icons("once");
+        let notes = || std::fs::read_dir(folder.0.join("notes")).unwrap().count();
+        for name in ["one.ttf", "two.ttf"] {
+            at_a_later_time(&folder.0.join("fonts"), || std::fs::write(folder.0.join("fonts").join(name), with_signs("ABB Few Icons", &['\u{e0b0}'])).unwrap());
+            assert!(!is_known(&folder));
+            let before = notes();
+            let (mut fonts, woken) = beside(&folder, true);
+            assert_eq!(notes(), before + 1, "to read the list has the system note it");
+            assert_eq!(fonts.face_for(ICON, Font::Mono, Style::default()), None);
+            woken.recv().unwrap();
+            assert!(is_known(&folder), "looked for again after {name}");
+        }
+    }
+
     /// The folder tells nothing of a font that went into one below it.
     #[test]
     fn that_no_font_has_a_sign_is_forgotten_when_the_app_ends() {
         let folder = with_icons("later");
         let sub = folder.0.join("fonts/sub");
-        std::fs::create_dir_all(&sub).unwrap();
+        at_a_later_time(&folder.0.join("fonts"), || std::fs::create_dir_all(&sub).unwrap());
         let ask = |sign: &str| {
             let (mut fonts, woken) = beside(&folder, true);
             assert_eq!(fonts.face_for(sign, Font::Mono, Style::default()), None);
@@ -1212,6 +1337,26 @@ mod tests {
         let mixed = shape(&mut fonts, "1😀1", Style::default());
         let faces: Vec<bool> = mixed.iter().map(|g| fonts.face(g.face).color).collect();
         assert_eq!(faces, [false, true, false]);
+    }
+
+    /// What each letter of a text gives when it is shaped alone.
+    fn apart(fonts: &mut Fonts, text: &str) -> Vec<Glyph> {
+        let alone = |(at, letter): (usize, &str)| {
+            shape(fonts, letter, Style::default()).into_iter().map(move |g| Glyph { cluster: at as u32, ..g }).collect::<Vec<_>>()
+        };
+        text.grapheme_indices(true).flat_map(alone).collect()
+    }
+
+    #[test]
+    fn flags_in_a_row_are_paired_as_unicode_has_it_and_not_as_the_font_would() {
+        let mut fonts = with_emoji();
+        // The font knows DE alone. In ED ED it would find one across the two.
+        for text in ["🇪🇩🇪🇩", "🇩🇩🇪🇪", "a🇪🇩🇪🇩🇩🇪b", "🇩🇪🇪🇩🇪"] {
+            assert_eq!(shape(&mut fonts, text, Style::default()), apart(&mut fonts, text), "{text}");
+        }
+        let flag = shape(&mut fonts, "🇩🇪", Style::default())[0];
+        let row = shape(&mut fonts, "🇩🇪🇩🇪🇩🇪", Style::default());
+        assert_eq!(row, [0, 8, 16].map(|cluster| Glyph { cluster, ..flag }));
     }
 
     #[test]

@@ -68,7 +68,19 @@ pub fn set_apart(_: u32, _: &str, _: bool) {}
 pub fn has_printed(_: impl FnOnce() -> Option<u32>) {}
 
 #[cfg(not(target_os = "linux"))]
-pub fn was_drawn() {}
+pub fn was_drawn(_: &winit::window::Window, _: &Native) {}
+
+/// Where a console stands between a shell and the app, and there are two to choose from.
+pub const CONSOLES: &[System] = &[System::Windows];
+
+crate::choice::words! {
+    /// Which console new shells run in.
+    pub enum Console {
+        /// The one that the app brings along. The system's is taken where it does not start.
+        Newer = "newer",
+        System = "system",
+    }
+}
 
 /// Only a Mac has keys that are Alt for one person and part of the layout for another.
 pub const OPTION: &[System] = &[System::Macos];

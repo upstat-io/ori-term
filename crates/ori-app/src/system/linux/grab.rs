@@ -1,6 +1,7 @@
 //! A key taken from every program under X11.
 
 use super::keys::{Tell, symbol};
+use super::xforward;
 use crate::keys::Chord;
 use anyhow::{Context, Result, bail};
 use ori_vt::input::Mods;
@@ -44,7 +45,7 @@ impl Grab {
         std::thread::Builder::new().name("key".into()).stack_size(1 << 17).spawn(move || {
             loop {
                 match heard.wait_for_event() {
-                    Ok(Event::KeyPress(_)) => tell(Ok(None)),
+                    Ok(Event::KeyPress(key)) => tell(Ok(Some(xforward::token(key.time)))),
                     Ok(Event::ClientMessage(_)) | Err(_) => return,
                     Ok(_) => {}
                 }

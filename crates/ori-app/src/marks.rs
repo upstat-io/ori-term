@@ -392,6 +392,28 @@ fn fold(app: &mut App, at: usize, all: bool) -> Result<Outcome> {
     Ok(Outcome::DONE)
 }
 
+/// What is said of a pane whose lines another machine may still have.
+const KEPT_THERE: &str = "Pane cleared here. The app on the remote host is older and may keep earlier output until the shell ends.";
+/// The same while there is no line to that machine, which then hears nothing of it.
+const COMES_BACK: &str = "Pane cleared locally while {host} is disconnected. Earlier output returns once connected. Clear again then.";
+
+/// What is said of a pane whose screen is held by something that would bring it back.
+const SCREEN_STAYS: &str = "Only scrollback was cleared. To clear the pane on Windows, type `cls` or `clear` at the prompt.";
+
+/// What a person has to know who had the screen cleared as well.
+fn screen_stays(wanted: bool, keeps: bool) -> Option<String> {
+    (wanted && keeps).then(|| SCREEN_STAYS.into())
+}
+
+/// What a person has to know of lines that were cleared here and not on the machine they came from.
+fn left_there(everywhere: bool, host: Option<&str>, connected: bool) -> Option<String> {
+    let host = host?;
+    if !connected {
+        return Some(COMES_BACK.replace("{host}", host));
+    }
+    (!everywhere).then(|| KEPT_THERE.into())
+}
+
 pub fn commands() -> [Declared; 6] {
     let by = Schema::default().with_default("by", Kind::Integer { min: -10_000, max: 10_000 }, -1, "Number of prompts to jump. Negative values move up; positive values move down.");
     let part = || Schema::default().with_default("what", Kind::choice(&WHATS.map(|w| w.0)), "output", "What to include: `output` for what the command printed, `command` for the typed line, or `both` for everything including the prompt.");
@@ -400,7 +422,18 @@ pub fn commands() -> [Declared; 6] {
     let clear = crate::workspace::naming_pane(Schema::default()).with_default("what", Kind::choice(&["all", "history"]), "all", "Use `all` for everything above the prompt, or `history` for scrollback only. In programs that fill the pane, both clear only scrollback. This cannot be undone.");
     [
         act("scrollback.clear", "Clear pane and scrollback", "Edit", Effect::Risks, clear.called(&["Clear pane and scrollback", "Clear scrollback"]), |app, _, at, given| {
-            app.console(at, given)?.pane.clear(given["what"] != "history");
+            let content = app.pane_meant(at, given)?.content;
+            let screen_too = given["what"] != "history";
+            let pane = &mut app.console(at, given)?.pane;
+            let stays = screen_stays(screen_too, pane.keeps_screen());
+            let everywhere = pane.clear(screen_too);
+            // One that only follows clears nothing but what is seen here, and says so all the time.
+            let watches = app.console(at, given)?.pane.watches();
+            // While that machine is joined again there is a line, but not for this pane yet.
+            let connected = !app.hosts.is_cut(content) && !app.hosts.is_over(content);
+            if let Some(what) = left_there(everywhere || watches, app.hosts.of(content), connected).or(stays) {
+                app.fail(what);
+            }
             // What was written down for the next start has the lines still.
             app.changed();
             // The pane may be in another window.
@@ -442,6 +475,23 @@ mod tests {
         terminal(&format!(
             "{A}~ $ {B}seq 3\r\n{C}1\r\n2\r\n3\r\n\r\n\x1b]133;D;0\x07{A}~ $ {B}true\r\n{C}\x1b]133;D;0\x07{A}top\r\n$ {B}echo a line that is cut\r\n{C}a line that is cut by the width\r\nend\r\n\x1b]133;D;1\x07{A}~ $ {B}ls"
         ))
+    }
+
+    #[test]
+    fn a_screen_that_stays_is_spoken_of_only_if_it_was_to_go() {
+        assert_eq!(screen_stays(true, true).as_deref(), Some(SCREEN_STAYS));
+        assert_eq!([screen_stays(false, true), screen_stays(true, false)], [None, None]);
+    }
+
+    #[test]
+    fn clearing_says_what_another_machine_still_has() {
+        assert_eq!(left_there(true, Some("box"), true), None);
+        assert_eq!(left_there(false, Some("box"), true).as_deref(), Some(KEPT_THERE));
+        // Without a line it does not matter what the last answer was.
+        for everywhere in [true, false] {
+            assert!(left_there(everywhere, Some("box"), false).unwrap().contains("while box is disconnected"));
+            assert_eq!(left_there(everywhere, None, true), None);
+        }
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Colours from a theme file, ours or that of another terminal.
 
 use ori_render::quad::{Rgba, opaque};
-use ori_theme::{Format, Scheme};
-use ori_vt::palette::{Palette, Rgb, Slot, legible};
+use ori_theme::{Format, READABLE, Scheme};
+use ori_vt::palette::{Palette, Rgb, Slot, Style, legible};
 use std::path::{Path, PathBuf};
 
 /// Those that come with the app, the usual one first.
@@ -27,9 +27,6 @@ pub struct Found {
     pub here: Rgb,
 }
 
-/// The least contrast of the text on them.
-const READABLE: f64 = 4.5;
-
 /// Colours of everything around the panes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Chrome {
@@ -45,7 +42,33 @@ pub struct Chrome {
     pub danger: Rgba,
 }
 
+/// The colours of tabs that go by a name, with their places in the palette. More of it would be
+/// hard to tell apart, or could not be seen in a dark or in a light theme.
+pub const TAB_COLORS: [(&str, u8); 6] = [("red", 1), ("yellow", 3), ("green", 2), ("cyan", 6), ("blue", 4), ("magenta", 5)];
+/// Such colours by the name of a profile, and that of tabs without one.
+pub type TabColors = std::collections::BTreeMap<Option<String>, String>;
+/// What a thin line needs to be seen (WCAG 2.1, 1.4.11).
+const SEEN: f64 = 3.0;
+
+/// The colour of a tab as it is kept: one of the names, which follow the theme, or `#rrggbb`.
+pub fn tab_color(said: &str) -> Option<String> {
+    let said = said.trim().to_ascii_lowercase();
+    if TAB_COLORS.iter().any(|c| c.0 == said) {
+        return Some(said);
+    }
+    let [r, g, b] = said.starts_with('#').then(|| ori_theme::color::parse(&said))??.rgb;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
 impl Theme {
+    /// What such a colour is in this theme. One by name is moved until it is seen on every
+    /// ground that a tab has. One by number is as it was asked for.
+    pub fn of_tab(&self, said: &str) -> Option<Rgb> {
+        let Some((_, index)) = TAB_COLORS.iter().find(|c| c.0 == said) else { return ori_theme::color::parse(said).map(|c| c.rgb) };
+        let grounds = [self.chrome.base, self.chrome.surface, self.chrome.hover].map(|[r, g, b, _]| [r, g, b]);
+        self.color(Slot::Indexed(*index)).map(|color| grounds.into_iter().fold(color, |color, ground| legible(color, ground, SEEN)))
+    }
+
     pub fn built_in() -> Self {
         Self::from(&built_in(BUILT_IN_NAME).expect("it is in the list"))
     }
@@ -89,6 +112,9 @@ impl From<&Scheme> for Theme {
             (Slot::TabText, c.text_muted),
             (Slot::TabBack, c.surface),
         ];
+        // Only there if the terminal that the scheme is from would show it. What the person sets
+        // comes later and so counts more.
+        let bold = scheme.extras.get("bold_text").map(|c| (Slot::Style(Style::Bold), *c));
         let under = scheme.cursor_text.map(|c| (Slot::CursorText, c));
         let chrome = Chrome {
             base: opaque(c.base),
@@ -104,7 +130,7 @@ impl From<&Scheme> for Theme {
         };
         let back = ori_theme::color::mix(scheme.background, c.accent, 0.35);
         let found = Found { text: legible(scheme.foreground, back, READABLE), back, here_text: legible(scheme.background, c.accent, READABLE), here: c.accent };
-        Self { terminal: slots.into_iter().chain(first).chain(more).chain(selected).chain(under).chain(around).collect(), chrome, found }
+        Self { terminal: slots.into_iter().chain(first).chain(more).chain(selected).chain(under).chain(bold).chain(around).collect(), chrome, found }
     }
 }
 
@@ -250,5 +276,105 @@ mod tests {
     fn a_theme_finds_its_light_half() {
         let all = ["Paper", "Paper Light", "paper light 2", "Ink Dark", "INK LIGHT"].map(String::from);
         assert_eq!(["paper", "Paper Dark", "ink dark", "Ink", "Paper Light", "Stone"].map(|n| light_half(n, &all).map(String::as_str)), [Some("Paper Light"), Some("Paper Light"), Some("INK LIGHT"), Some("INK LIGHT"), None, None]);
+    }
+
+    #[test]
+    fn a_colour_of_a_tab_is_kept_as_one_of_the_names_or_by_its_number() {
+        for (said, kept) in [("red", "red"), (" Blue ", "blue"), ("#3a5", "#33aa55"), ("#33AA55", "#33aa55")] {
+            assert_eq!(tab_color(said).as_deref(), Some(kept), "{said}");
+        }
+        for wrong in ["", "#", "#12345", "pink", "rgb:11/22/33", "33aa55", "\u{202e}red"] {
+            assert_eq!(tab_color(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn tabs_of_every_named_colour_are_seen_and_told_apart_in_the_themes_of_ours() {
+        for (name, _) in BUILT_IN {
+            let theme = Theme::from(&built_in(name).unwrap());
+            let all = TAB_COLORS.map(|c| theme.of_tab(c.0).unwrap());
+            for (at, color) in all.iter().enumerate() {
+                for ground in [theme.chrome.base, theme.chrome.surface, theme.chrome.hover] {
+                    assert!(ori_vt::palette::contrast(*color, [ground[0], ground[1], ground[2]]) >= SEEN - 0.01, "{}", TAB_COLORS[at].0);
+                }
+                for (beside, other) in all.iter().enumerate().skip(at + 1) {
+                    let apart: i32 = color.iter().zip(other).map(|(a, b)| (i32::from(*a) - i32::from(*b)).pow(2)).sum();
+                    assert!(apart > 45 * 45, "{} and {}: {color:?} {other:?}", TAB_COLORS[at].0, TAB_COLORS[beside].0);
+                }
+            }
+        }
+        assert_eq!(Theme::built_in().of_tab("#010203"), Some([1, 2, 3]), "a number is as it was asked for");
+    }
+
+    #[test]
+    fn our_own_schemes_give_bold_text_no_colour() {
+        for name in built_in_names() {
+            assert_eq!(Theme::from(&built_in(name).unwrap()).color(Slot::Style(Style::Bold)), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn bold_text_has_the_colour_of_a_scheme_only_where_its_own_terminal_shows_it() {
+        let alacritty = "[colors.primary]\nforeground = '#c8d0e0'\nbackground = '#101820'\nbright_foreground = '#ffee00'\n";
+        let rio = "[colors]\nforeground = '#c8d0e0'\nbackground = '#101820'\nlight-foreground = '#ffee00'\n";
+        let contour = "color_schemes:\n  mine:\n    default: { foreground: '#c8d0e0', background: '#101820', bright_foreground: '#ffee00' }\n";
+        let termframe = "[theme.colors]\nforeground = '#c8d0e0'\nbackground = '#101820'\nbright-foreground = '#ffee00'\n";
+        let gnome = "[:one]\nforeground-color='#c8d0e0'\nbackground-color='#101820'\nbold-color='#ffee00'\n";
+        let tilix = |more: &str| format!("{{ \"foreground-color\": \"#c8d0e0\", \"background-color\": \"#101820\", \"bold-color\": \"#ffee00\"{more} }}");
+        let xfce = "[Scheme]\nColorForeground=#c8d0e0\nColorBackground=#101820\nColorBold=#ffee00\n";
+        let mintty = "ForegroundColour=200,208,224\nBackgroundColour=16,24,32\nBoldColour=255,238,0\n";
+        let putty = "Windows Registry Editor Version 5.00\n\n[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Mine]\n\"Colour0\"=\"200,208,224\"\n\"Colour1\"=\"255,238,0\"\n\"Colour2\"=\"16,24,32\"\n";
+        let konsole = "[Foreground]\nColor=200,208,224\n[Background]\nColor=16,24,32\n[ForegroundIntense]\nColor=255,238,0\n";
+        let xterm = "XTerm*foreground: #c8d0e0\nXTerm*background: #101820\nXTerm*colorBD: #ffee00\n";
+        let iterm = |more: &str| {
+            let color = |name: &str, [r, g, b]: Rgb| {
+                let part = |n: &str, v: u8| format!("<key>{n} Component</key><real>{}</real>", f64::from(v) / 255.0);
+                format!("<key>{name} Color</key><dict>{}{}{}</dict>", part("Red", r), part("Green", g), part("Blue", b))
+            };
+            format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>{}{}{}{more}</dict></plist>", color("Foreground", [200, 208, 224]), color("Background", [16, 24, 32]), color("Bold", [255, 238, 0]))
+        };
+        let plus = |text: &str, more: &str| format!("{text}{more}");
+        for (format, text, shown) in [
+            (Format::Alacritty, plus(alacritty, ""), false),
+            (Format::Alacritty, plus(alacritty, "[colors]\ndraw_bold_text_with_bright_colors = true\n"), true),
+            (Format::Alacritty, plus(alacritty, "[colors]\ndraw_bold_text_with_bright_colors = false\n"), false),
+            (Format::Rio, plus(rio, ""), false),
+            (Format::Rio, format!("draw-bold-text-with-light-colors = true\n{rio}"), true),
+            (Format::Contour, plus(contour, ""), false),
+            (Format::Contour, plus(contour, "profiles:\n  main:\n    draw_bold_text_with_bright_colors: true\n"), true),
+            (Format::Termframe, plus(termframe, ""), false),
+            (Format::Termframe, plus(termframe, "[rendering]\nbold-is-bright = true\n"), true),
+            (Format::GnomeTerminal, plus(gnome, ""), false),
+            (Format::GnomeTerminal, plus(gnome, "bold-color-same-as-fg=true\n"), false),
+            (Format::GnomeTerminal, plus(gnome, "bold-color-same-as-fg=false\n"), true),
+            (Format::GnomeTerminal, plus(gnome, "[:two]\nbold-color-same-as-fg=false\n"), false),
+            (Format::Tilix, tilix(""), false),
+            (Format::Tilix, tilix(", \"use-bold-color\": false"), false),
+            (Format::Tilix, tilix(", \"use-bold-color\": true"), true),
+            (Format::Xfce, plus(xfce, ""), false),
+            (Format::Xfce, plus(xfce, "ColorBoldUseDefault=FALSE\n"), true),
+            (Format::Mintty, plus(mintty, ""), true),
+            (Format::Mintty, plus(mintty, "BoldAsColour=no\n"), false),
+            (Format::Putty, plus(putty, ""), true),
+            (Format::Putty, plus(putty, "\"BoldAsColour\"=dword:00000000\n"), false),
+            (Format::Putty, plus(putty, "\"BoldAsColour\"=dword:00000002\n"), true),
+            (Format::Konsole, plus(konsole, ""), true),
+            (Format::Ghostty, "foreground = #c8d0e0\nbackground = #101820\nbold-color = #ffee00\n".into(), true),
+            (Format::Ghostty, "foreground = #c8d0e0\nbackground = #101820\nbold-color = bright\n".into(), false),
+            (Format::ITerm2, iterm(""), true),
+            (Format::ITerm2, iterm("<key>Use Bright Bold</key><false/>"), false),
+            (Format::Remmina, "[colors]\nforeground = #c8d0e0\nbackground = #101820\nforeground_bold = #ffee00\n".into(), true),
+            (Format::Xresources, plus(xterm, ""), false),
+            (Format::Xresources, plus(xterm, "XTerm*colorBDMode: true\n"), true),
+            (Format::Xresources, xterm.replace("XTerm", "URxvt"), true),
+        ] {
+            let schemes = ori_theme::import_as(format, None, text.as_bytes()).unwrap_or_else(|e| panic!("{}: {e}", format.label()));
+            let bold = |scheme: &Scheme| Theme::from(scheme).color(Slot::Style(Style::Bold));
+            assert_eq!(schemes[0].foreground, [200, 208, 224], "{}: {text}", format.label());
+            assert_eq!(bold(&schemes[0]), shown.then_some([255, 238, 0]), "{}: {text}", format.label());
+            // It stays so in the file that is made of it.
+            let again = ori_theme::import_as(Format::OriTerm, None, ori_theme::export(&schemes[0]).as_bytes()).unwrap();
+            assert_eq!(bold(&again[0]), bold(&schemes[0]), "{}", format.label());
+        }
     }
 }

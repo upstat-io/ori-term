@@ -31,13 +31,14 @@ use ori_render::quad::{self, Quad};
 use ori_render::software;
 use ori_render::text::{Cells, Text};
 use ori_ui::{Painted, Ruler, paint};
-use ori_vt::input::Button;
+use ori_vt::input::{Button, Mods};
 use ori_vt::palette::Slot;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, UserAttentionType, Window as Handle};
 
 /// How far from a divider or the window's edge it can still be taken. Panes have
@@ -130,6 +131,7 @@ pub struct Scene<'a> {
     pub consoles: &'a mut Consoles,
     pub asleep: &'a std::collections::HashMap<ori_mux::ContentId, crate::restore::Was>,
     pub theme: &'a Theme,
+    pub tab_colors: &'a crate::theme::TabColors,
     pub text: &'a mut Text,
     pub registry: &'a Registry<Handler>,
     /// What others show around the panes.
@@ -164,10 +166,24 @@ pub enum Under {
     Nothing,
 }
 
+impl Under {
+    /// What to light once the bar is laid out anew and `there` lies under a pointer that did not
+    /// move. A pane hears of the pointer when it moves, so none is entered by this.
+    fn settled(self, there: Self) -> Self {
+        match (self, there) {
+            (Self::Area(_), Self::Area(_)) => there,
+            (Self::Area(_), _) => Self::Nothing,
+            _ => self,
+        }
+    }
+}
+
 /// What a pressed button has hold of until it is let go.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Hold {
     Area(Area),
+    /// A part of the bar that the window can be moved by, and where it was pressed.
+    Bar(Area, (f64, f64)),
     /// With the distance from the divider's start to the pointer.
     Divider(Divider, i32),
     /// The edge of the list of tabs, with the same distance.
@@ -247,11 +263,16 @@ pub struct Window {
     pub hold: Option<(Button, Hold)>,
     /// Where something dragged would go. Without width, it is between two tabs.
     pub mark: Option<Rect>,
+    /// The tab that is dragged along this bar. It is already where letting go leaves it, and
+    /// is outlined there.
+    pub held: Option<TabId>,
     /// The last press, to tell a double click.
     pub pressed: Option<(Instant, Under)>,
     /// How many were shown so far.
     frames: u64,
     pub caret: Caret,
+    /// How far down the screen the window begins, on systems that tell.
+    top: Option<i32>,
     /// The hidden tab under the pointer, and since when.
     rests: Option<(TabId, Instant)>,
     /// The tab whose picture is open.
@@ -361,9 +382,11 @@ impl Window {
             under: Under::Nothing,
             hold: None,
             mark: None,
+            held: None,
             pressed: None,
             frames: 0,
             caret: Caret::default(),
+            top: None,
             rests: None,
             pictured: None,
             access: None,
@@ -439,7 +462,17 @@ impl Window {
     /// Has the system move the window with the pointer. It shows a shape of its own meanwhile.
     pub fn drag_away(&mut self) {
         self.shape.forget();
-        let _ = self.handle.drag_window();
+        self.lose_pointer();
+        self.native.drag(&self.handle);
+    }
+
+    /// The window goes from under the pointer, which not every system tells of while the
+    /// pointer lies still. A button would stay lit until it moves.
+    pub fn lose_pointer(&mut self) {
+        if self.hold.is_none() && matches!(self.under, Under::Area(_)) {
+            self.under = Under::Nothing;
+            self.refresh();
+        }
     }
 
     pub fn drag_edge(&mut self, edge: ResizeDirection) {
@@ -520,7 +553,7 @@ impl Window {
     }
 
     pub fn site(&self, area: Rect) -> Site {
-        Site { area, padding: self.room().padding, beside: self.room().beside(), cells: self.cells, given: None }
+        Site { area, padding: self.room().padding, beside: self.room().beside(), centered: self.style.centered, cells: self.cells, given: None, past: (0, 0) }
     }
 
     pub fn entitle(&mut self, title: &str) {
@@ -667,6 +700,20 @@ impl Window {
     }
 
     fn paint_chrome(&mut self, scene: &mut Scene) {
+        self.lay_chrome(scene);
+        // A button may have gone from under a pointer that rests, as the one for a new tab
+        // does with each tab. It would stay lit until the pointer moves.
+        if self.hold.is_none() {
+            let under = self.under.settled(self.at(self.pointer.0 as i32, self.pointer.1 as i32));
+            if under != self.under {
+                self.under = under;
+                // Once only: what is lit does not decide where things are.
+                self.lay_chrome(scene);
+            }
+        }
+    }
+
+    fn lay_chrome(&mut self, scene: &mut Scene) {
         let Some(window) = scene.session.window(self.id) else { return };
         let front = Front {
             window,
@@ -688,6 +735,9 @@ impl Window {
         self.chrome.areas.clear();
         self.chrome.cursor = None;
         painting::draw(&pieces, scale, scene.text, &mut self.scrolled, &mut self.chrome);
+        // Only now is it known how wide the tabs are.
+        let thick = 2 * self.room().frame().divider;
+        outline_held(&mut self.chrome, self.held, thick as i32, scene.theme.chrome.accent);
         self.native.maximizes_at(self.chrome.areas.iter().find(|a| a.0 == Area::Button("window.maximize")).map(|a| a.1));
         self.paint_overlay(scene);
         self.painted = Some(scene.text.generation());
@@ -738,7 +788,8 @@ impl Window {
     /// Says whether that changed, and gives the time to look again.
     fn rest(&mut self, active: TabId, now: Instant) -> (bool, Option<Instant>) {
         let on = match self.under {
-            Under::Area(Area::Tab(id) | Area::CloseTab(id)) if self.preview && id != active && self.hold.is_none() => Some(id),
+            // What is open over the panes, as the menu of that tab, is not to be covered.
+            Under::Area(Area::Tab(id) | Area::CloseTab(id)) if self.preview && id != active && self.hold.is_none() && self.overlay.is_none() => Some(id),
             _ => None,
         };
         self.rests = on.map(|id| self.rests.filter(|r| r.0 == id).unwrap_or((id, now)));
@@ -791,10 +842,11 @@ impl Window {
             }
             let Some(console) = panes.iter().find(|p| p.id == id).and_then(|p| scene.consoles.get_mut(&p.content)) else { continue };
             let clip = quad::Rect { x: x(rect.x), y: y(rect.y), width: x(rect.right()) - x(rect.x), height: y(rect.bottom()) - y(rect.y) };
-            let padding = (console.site.padding as f64 * across) as i32;
+            let (area, corner) = (console.site.area, console.site.corner());
+            let from = |corner: i32, area: i32| ((corner - area) as f64 * across) as i32;
             let own = if console.steps == 0.0 { cells } else { scene.text.cells((crate::panecare::size(self.font_size, console.steps) as f64 * scale * shrunk) as f32, self.style.line_height) };
             console.pane.screen().build(scene.text, &own);
-            console.pane.screen().draw((clip.x + padding, clip.y + padding), clip, 255, &mut self.quads);
+            console.pane.screen().draw((clip.x + from(corner.0, area.x), clip.y + from(corner.1, area.y)), clip, 255, &mut self.quads);
         }
     }
 
@@ -808,6 +860,7 @@ impl Window {
         let shown: Vec<_> = self.layout.shown().filter_map(|(id, rect)| Some((all.iter().find(|p| p.id == id)?, rect))).collect();
         let (mut changed, mut blinks) = (std::mem::take(&mut self.stale) | std::mem::take(&mut self.moving), false);
         self.deadline = None;
+        let through = self.style.through.then(|| self.ground()).filter(|g| *g < u8::MAX);
         for (pane, _) in &shown {
             let Some(console) = scene.consoles.get_mut(&pane.content) else { continue };
             let typed = console.pane.finding.as_ref().is_some_and(|f| f.typing);
@@ -815,11 +868,14 @@ impl Window {
             let blinking = lively && console.pane.blinks(focused);
             blinks |= blinking;
             console.pane.thicken((self.style.cursor_thickness * self.handle.scale_factor()).round() as i32);
+            console.pane.let_through(through);
             let look = Look { focused, preedit: if focused { &self.preedit } else { "" }, blink: !blinking || phase.is_multiple_of(2), contrast: self.style.contrast };
             let glides = console.glide(now);
             self.deadline = self.deadline.into_iter().chain(glides).min();
             let (new, held) = console.pane.copy(look, now);
             changed |= new;
+            // What a program holds back is not on show yet, nor where its cursor is.
+            changed |= held.is_none() && console.go_along();
             if std::mem::take(&mut console.pane.lost) {
                 self.painted = None;
                 changed = true;
@@ -843,6 +899,7 @@ impl Window {
         let pictured = self.pictured.and_then(|id| scene.session.tab(id));
         for pane in pictured.iter().flat_map(|t| t.panes()) {
             let Some(console) = scene.consoles.get_mut(&pane.content) else { continue };
+            console.pane.let_through(through);
             let (new, held) = console.pane.copy(Look { focused: false, preedit: "", blink: true, contrast: self.style.contrast }, now);
             changed |= new;
             self.deadline = self.deadline.into_iter().chain(held).min();
@@ -853,6 +910,8 @@ impl Window {
         if !changed {
             return false;
         }
+        // Whether what is typed goes to other panes too, which are as much in use as the one with the focus.
+        let joined = all.iter().any(|p| p.id == tab.focused() && scene.together.contains(&p.content));
         // An overflowing atlas is emptied, and the frame made once more.
         for _ in 0..2 {
             for (pane, _) in &shown {
@@ -886,7 +945,13 @@ impl Window {
                         let origin = console.site.origin();
                         // Text would show through what floats over it.
                         let ground = if float.is_some() { u8::MAX } else { ground };
-                        console.pane.screen().draw(origin, quad_rect(*rect), ground, &mut self.quads);
+                        let from = self.quads.len();
+                        let whole = quad_rect(*rect);
+                        let part = console.part_of(whole);
+                        console.pane.screen().draw_part(origin, (part, whole), ground, &mut self.quads);
+                        if self.style.fade > 0 && pane.id != tab.focused() && !(joined && scene.together.contains(&pane.content)) {
+                            console.pane.screen().fade(self.style.fade, &mut self.quads[from..]);
+                        }
                         if self.flash.is_some_and(|f| f.0 == pane.id) {
                             let [r, g, b] = console.pane.with(|t| t.palette().get(Slot::VisualBell).or(t.palette().get(Slot::Foreground))).unwrap_or_default();
                             self.quads.push(Quad::solid(quad_rect(*rect), [r, g, b, FLASH_COVERS]));
@@ -937,9 +1002,11 @@ impl Window {
         }
         self.tell_effects(graphics.as_ref().and_then(|g| g.effects.as_ref()), scene.moves, scene.session, scene.consoles);
         let area = self.under_panes();
+        // Only the processor goes by them.
+        let lines = if matches!(self.canvas, Some(Canvas::Cpu(_))) { self.lines(scene) } else { (0, 0) };
         let Some(canvas) = &mut self.canvas else { return };
         let layer = effects::layer(&mut self.motion, area, self.paned);
-        match canvas.show(graphics, &self.handle, scene.text, &self.quads, layer) {
+        match canvas.show(graphics, &self.handle, scene.text, &self.quads, lines, layer) {
             Shown::Yes => {
                 self.sought.shown(self.frames, self.size);
                 self.frames += 1;
@@ -963,10 +1030,26 @@ impl Window {
         }
     }
 
+    /// Where the first line of text begins in the pane that has the keyboard, and how tall each is.
+    fn lines(&self, scene: &Scene) -> (i32, i32) {
+        let focused = scene.session.window(self.id).map(|w| w.active()).and_then(|tab| tab.panes().into_iter().find(|p| p.id == tab.focused()));
+        let site = focused.and_then(|pane| scene.consoles.get(&pane.content)).map(|console| console.site);
+        site.map_or((0, self.cells.height), |site| (site.corner().1, site.cells.height))
+    }
+
     fn tell_caret(&mut self, at: quad::Rect) {
         if self.caret.moved(at) {
-            self.handle.set_ime_cursor_area(PhysicalPosition::new(at.x, at.y), PhysicalSize::new(at.width, at.height));
+            let y = if on_x11(&self.handle) { listed_at(at, self.top, self.handle.current_monitor().map(|m| m.position().y + m.size().height as i32)) } else { at.y };
+            self.handle.set_ime_cursor_area(PhysicalPosition::new(at.x, y), PhysicalSize::new(at.width, at.height));
         }
+    }
+
+    /// The system has put it there.
+    pub fn moved_to(&mut self, at: PhysicalPosition<i32>) {
+        if self.top.replace(at.y) != Some(at.y) {
+            self.caret.forget();
+        }
+        self.lose_pointer();
     }
 
     /// Everything that can be pointed at.
@@ -1023,12 +1106,12 @@ impl Window {
         };
         let tab = |tab: &Tab| {
             json!({
-                "id": tab.id().0, "name": tab.name(), "active": tab.id() == window.active().id(), "zoomed": tab.is_zoomed(), "floats": floats::state(tab),
+                "id": tab.id().0, "name": tab.name(), "color": tab.color(), "active": tab.id() == window.active().id(), "zoomed": tab.is_zoomed(), "floats": floats::state(tab),
                 "panes": tab.panes().iter().map(|p| pane(tab, p)).collect::<Vec<_>>(),
             })
         };
         json!({
-            "id": self.id.0, "title": self.handle.title(), "focused": self.focused, "marked": self.mark.map(|m| [m.x, m.y, m.width as i32, m.height as i32]), "frames": self.frames, "on_gpu": matches!(self.canvas, Some(Canvas::Gpu(_))), "scale": self.handle.scale_factor(), "font_size": self.font_size,
+            "id": self.id.0, "title": self.handle.title(), "focused": self.focused, "marked": self.mark.map(quad_rect).or_else(|| self.area(Area::Tab(self.held?))).map(|m| [m.x, m.y, m.width, m.height]), "frames": self.frames, "on_gpu": matches!(self.canvas, Some(Canvas::Gpu(_))), "scale": self.handle.scale_factor(), "font_size": self.font_size,
             "position": self.handle.outer_position().ok().map(|p| [p.x, p.y]), "width": size.width, "height": size.height, "cell": { "width": self.cells.width, "height": self.cells.height },
             "pointer_hidden": self.vanished,
             "overlay": self.overlay.as_ref().map(Overlay::state),
@@ -1056,6 +1139,22 @@ impl Caret {
     }
 }
 
+fn on_x11(window: &Handle) -> bool {
+    window.window_handle().is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Xlib(_)))
+}
+
+/// How many lines a list of candidates mostly takes at the least.
+const LISTED: i32 = 8;
+
+/// The height at which an input method of X11 is to begin its list. It hears of a point and not of
+/// a line, so below the line is where the list hides nothing. Close to the end of the screen it
+/// puts the list above that point instead, which then has to be the top of the line.
+fn listed_at(line: quad::Rect, top: Option<i32>, screen: Option<i32>) -> i32 {
+    let below = line.y + line.height;
+    let room = top.zip(screen).map(|(top, screen)| screen - top - below);
+    if room.is_some_and(|room| room < LISTED * line.height) { line.y } else { below }
+}
+
 /// What the system was told that the pointer looks like.
 #[derive(Default)]
 pub struct Shape(Option<CursorIcon>);
@@ -1081,9 +1180,43 @@ pub fn composes(preedit: &mut String, text: String) -> bool {
     news
 }
 
+/// Whether this comes from a shortcut and not from an input method. Under X11 a key that is pressed
+/// while text is composed, and that the input method has no use for, comes as finished text without
+/// what was held. Ctrl+Shift+C would end the program instead of copying.
+pub fn is_shortcut(text: &str, mods: Mods) -> bool {
+    let mut letters = text.chars();
+    let control = letters.next().is_some_and(|c| c.is_control()) && letters.next().is_none();
+    control && mods.has(Mods::CTRL) && [Mods::SHIFT, Mods::ALT, Mods::SUPER].iter().any(|&more| mods.has(more))
+}
+
+/// Draws around the tab that is dragged along a bar, if that bar has it in sight.
+fn outline_held(bar: &mut Painted<Area>, held: Option<TabId>, thick: i32, color: quad::Rgba) {
+    let place = held.and_then(|tab| bar.areas.iter().find(|a| a.0 == Area::Tab(tab)).map(|a| a.1));
+    if let Some(place) = place {
+        bar.quads.extend(painting::plain(painting::outline(place, thick, color).collect()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tab_that_is_dragged_is_outlined_where_it_is_and_no_other() {
+        let place = |x| quad::Rect { x, y: 0, width: 100, height: 36 };
+        let color = Theme::built_in().chrome.accent;
+        let sides = |held| {
+            let areas = vec![(Area::Tab(TabId(1)), place(0)), (Area::Tab(TabId(2)), place(100))];
+            let mut bar = Painted { areas, ..Painted::default() };
+            outline_held(&mut bar, held, 2, color);
+            bar.quads
+        };
+        assert!(sides(None).is_empty(), "nothing is dragged");
+        assert!(sides(Some(TabId(3))).is_empty(), "it is in another window or out of sight");
+        let around = sides(Some(TabId(2)));
+        assert_eq!(around.len(), 4);
+        assert!(around.iter().all(|q| q.x as i32 >= 100 && q.color == color));
+    }
 
     const SIZES: [PhysicalSize<u32>; 3] = [PhysicalSize::new(920, 758), PhysicalSize::new(900, 500), PhysicalSize::new(700, 400)];
 
@@ -1093,6 +1226,15 @@ mod tests {
         asked.shown(0, SIZES[0]);
         asked.wanted = Some(SIZES[1]);
         asked
+    }
+
+    #[test]
+    fn a_button_that_went_from_under_a_resting_pointer_is_not_lit() {
+        let (plus, menu) = (Under::Area(Area::Button("tab.new")), Under::Area(Area::Button("tab.menu")));
+        assert_eq!(plus.settled(plus), plus);
+        assert_eq!(plus.settled(menu), menu, "what came there is lit");
+        assert_eq!(plus.settled(Under::ListEdge), Under::Nothing);
+        assert_eq!(Under::Nothing.settled(plus), Under::Nothing, "a pointer that left the window lights nothing");
     }
 
     #[test]
@@ -1154,5 +1296,23 @@ mod tests {
         assert_eq!([1, 1, 2, 2, 1].map(|x| caret.moved(at(x))), [true, false, true, false, true]);
         caret.forget();
         assert_eq!([1, 1].map(|x| caret.moved(at(x))), [true, false]);
+    }
+
+    #[test]
+    fn a_list_of_candidates_under_x11_hides_no_line_that_is_composed() {
+        let line = |y| quad::Rect { x: 0, y, width: 8, height: 20 };
+        assert_eq!(listed_at(line(100), Some(50), Some(900)), 120, "below the line");
+        assert_eq!(listed_at(line(800), Some(50), Some(900)), 800, "above it at the end of the screen");
+        assert_eq!(listed_at(line(800), Some(-600), Some(900)), 820, "the end of the window is not the end of the screen");
+        assert_eq!(listed_at(line(800), None, Some(900)), 820);
+    }
+
+    #[test]
+    fn a_shortcut_while_composing_is_no_text() {
+        let (ctrl, shift, alt) = (Mods::CTRL.0, Mods::SHIFT.0, Mods::ALT.0);
+        assert!(is_shortcut("\x03", Mods(ctrl | shift)) && is_shortcut("\x14", Mods(ctrl | alt)));
+        assert!(!is_shortcut("\x03", Mods(ctrl)), "that interrupts, as it should");
+        assert!(!is_shortcut("C", Mods(ctrl | shift)) && !is_shortcut("\r", Mods(shift)) && !is_shortcut("か", Mods(ctrl | shift)));
+        assert!(!is_shortcut("", Mods(ctrl | shift)) && !is_shortcut("\x03\x03", Mods(ctrl | shift)));
     }
 }

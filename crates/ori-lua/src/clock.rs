@@ -7,7 +7,7 @@ pub fn offset(at: i64) -> i64 {
     // SAFETY: plain numbers and a pointer that is not read, for which zeros are valid.
     let mut parts: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: both pointers are to live values of the right types.
-    if unsafe { libc::localtime_r(&at, &mut parts) }.is_null() { 0 } else { parts.tm_gmtoff as i64 }
+    if unsafe { libc::localtime_r(&at, &mut parts) }.is_null() { 0 } else { parts.tm_gmtoff }
 }
 
 /// The same, by the rule of now: the system tells no other without a zone's name.

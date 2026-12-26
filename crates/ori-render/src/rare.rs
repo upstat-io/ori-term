@@ -46,12 +46,14 @@ pub fn black(letter: char, bold: bool) -> Option<char> {
 /// The marks of an ideogram across its columns, by the number that the cell has for them: a line
 /// below, two, a line above, two, and a dot above for stress. `bar` tells where one goes.
 pub fn beside(kind: u8, cells: &Cells, bar: Rect) -> [Option<Rect>; 2] {
-    let Cells { light, height, underline, .. } = *cells;
+    let light = cells.light;
     let line = |y: i32| Some(Rect { y, height: light, ..bar });
-    let lower = (underline + light).min(height - light);
     match kind {
-        1 => [line(underline), None],
-        2 => [line(lower - 2 * light), line(lower)],
+        1 => [Some(Rect { y: cells.underline, height: cells.under, ..bar }), None],
+        2 => {
+            let (tops, height) = cells.double();
+            tops.map(|y| Some(Rect { y, height, ..bar }))
+        }
         3 => [line(0), None],
         4 => [line(0), line(2 * light)],
         _ => {

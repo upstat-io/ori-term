@@ -76,21 +76,27 @@ impl App {
         Ok(())
     }
 
-    /// Changes a setting that only a hand may change. A program that types and clicks may
-    /// take leave away, never give more.
-    pub fn say_by_hand(&mut self, id: &str, value: Option<Value>) -> Result<()> {
+    /// Whether a setting that only a hand may change can be changed now. A program that types
+    /// and clicks may take leave away, never give more.
+    pub fn may_say_by_hand(&self, id: &str, value: Option<&Value>) -> Result<()> {
         if id != SETTING {
             bail!("Setting {id} cannot be changed this way. Change it in the settings window or settings file.");
         }
-        let new = value.as_ref().map_or(0, level);
-        if self.outside.acting && new > level(self.settings.said(SETTING)) {
+        if self.outside.acting && value.map_or(0, level) > level(self.settings.said(SETTING)) {
             bail!("Scripts cannot give programs more access. Change this permission yourself.");
         }
-        self.follow_settings(|store, registry| {
-            store.say(SETTING, value);
-            store.load(registry);
-        });
-        self.open_door()
+        Ok(())
+    }
+
+    /// Changes what programs outside may do, or leaves it if the way in cannot be opened.
+    pub fn say_by_hand(&mut self, value: Option<Value>) -> Result<()> {
+        let before = Some(self.settings.said(SETTING).clone()).filter(|v| !v.is_null());
+        self.settings.say(SETTING, value);
+        let opened = self.open_door();
+        if opened.is_err() {
+            self.settings.say(SETTING, before);
+        }
+        opened
     }
 
     /// Whether a caller from outside may have this done. If so, the sign comes.

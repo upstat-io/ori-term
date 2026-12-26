@@ -172,6 +172,8 @@ impl App {
         let proxy = self.proxy.clone();
         // The loop is gone only when the app is ending.
         let wake = move |news| drop(proxy.send_event(Signal::Pane(content, news)));
+        // A program that a pane has already is shown beside that one, and not taken from it.
+        let beside = begin.spec.host.is_none() && begin.left.is_some_and(|number| self.has_program(number));
         let settings = &self.settings;
         let rules = settings.rules(&self.registry, profile.as_deref());
         // A shell that cannot be asked to is no worse than one that was not.
@@ -187,7 +189,10 @@ impl App {
             Some(name) => self.hosts.at(name, content, &settings.now.ssh, &self.proxy)?,
             None => &*self.host,
         };
-        let mut console = Console::spawn(host, &Begin { spec: marked.as_ref().unwrap_or(&entered), ..*begin }, site, rules, settings.theme(profile.as_deref()), wake)?;
+        let spec = marked.as_ref().unwrap_or(&entered);
+        let chosen = settings.now.systems_console.then(|| Spec { systems_console: true, ..Spec::clone(spec) });
+        let (begun, theme) = (Begin { spec: chosen.as_ref().unwrap_or(spec), ..*begin }, settings.theme(profile.as_deref()));
+        let mut console = if beside { Console::join(host, &begun, site, rules, theme, wake) } else { Console::spawn(host, &begun, site, rules, theme, wake) }?;
         // On another machine nobody says whether its shell is one that can be asked.
         console.tells = if begin.spec.host.is_some() { marks } else { marked.as_ref().is_some_and(|m| *m != *entered) };
         (console.profile, console.command) = (profile, begin.spec.command.clone());
@@ -198,6 +203,14 @@ impl App {
         if let Some(name) = &begin.spec.host {
             // Which shell it is there is not known, and which machine it is matters more.
             console.program = if begin.spec.command.is_empty() { name.clone() } else { format!("{} on {name}", console.program) };
+        }
+        // One that is taken up has the console that it began with, which says nothing of now.
+        if cfg!(windows) && begin.spec.host.is_none() && begin.left.is_none() && chosen.is_none() {
+            let newer = !console.pane.has_systems_console();
+            // Whoever starts them takes the other one once the newer one has ended by itself.
+            if std::mem::replace(&mut self.newer_console, newer) && !newer {
+                self.fail("Built-in console crashed. Switch to Windows console in Shell settings.".into());
+            }
         }
         Ok(console)
     }
@@ -405,13 +418,28 @@ impl App {
     /// Makes programs and windows match the session. Called after every change
     /// to it.
     pub fn settle(&mut self, event_loop: &ActiveEventLoop) {
+        self.settle_with(event_loop, None);
+    }
+
+    /// The same if nothing changed but which tab or pane has the keyboard. That is all in one
+    /// window, which is the first from then on, and the others are neither arranged nor drawn anew.
+    pub fn settle_chosen(&mut self, event_loop: &ActiveEventLoop) {
+        self.settle_with(event_loop, self.session.windows().first().map(|w| w.id()));
+    }
+
+    fn settle_with(&mut self, event_loop: &ActiveEventLoop, only: Option<WindowId>) {
         self.tidy_tmux();
         let live: HashSet<ContentId> = self.session.panes().map(|(p, _)| p.content).chain(self.shut.alive()).collect();
         self.consoles.retain(|id, _| live.contains(id));
+        // Nobody is told of the windows further on if all that is left runs without a daemon.
+        self.host.let_go();
         self.edited.tidy(|id| live.contains(&id));
         self.hosts.keep_only(|id| live.contains(&id));
         self.asleep.retain(|id, _| live.contains(id));
+        let made = Console::made();
         self.wake_shown(event_loop);
+        // Shells that began just now may be in any window.
+        let only = only.filter(|_| Console::made() == made);
         self.changed();
         self.tell_where();
         self.together.retain(|c| self.session.panes().any(|(p, _)| p.content == *c));
@@ -429,6 +457,11 @@ impl App {
         let mut result = Ok(());
         for window in &mut self.windows {
             if let Some(shown) = self.session.window(window.id) {
+                // One that shows a program of the changed window has to follow its size.
+                let shares = || shown.active().panes().iter().any(|p| self.consoles.get(&p.content).is_some_and(|c| c.pane.common().is_some()));
+                if only.is_some_and(|id| id != window.id) && !shares() {
+                    continue;
+                }
                 window.barred = window.shows_bar(shown.tabs().len());
                 result = result.and(window.arrange(shown.active(), &mut self.consoles, &self.text));
             }
@@ -440,7 +473,8 @@ impl App {
         self.look_for_waiting();
         self.dropdown.window = self.dropdown.window.filter(|id| self.session.window(*id).is_some());
         if self.windows.is_empty() && !self.dropdown.holds() {
-            event_loop.exit();
+            // A quick terminal that no key reaches, as another app has the key, may be left hidden.
+            if self.dropdown.window.is_some() && !self.shut.quits { self.quit_unseen(event_loop) } else { event_loop.exit() }
         }
     }
 
@@ -485,7 +519,7 @@ impl App {
         let theirs = system.is_some() && given.get("directory").and_then(Value::as_str).is_some_and(|d| d.starts_with(['/', '~']));
         let beside = beside.filter(|b| b.system.is_none() || b.system.as_deref() == system);
         let directory = folder(given, host.is_some() || theirs)?.or(beside.and_then(there));
-        let spec = Spec { command, directory, environment: self.options.spec.environment.clone(), host, marks: false };
+        let spec = Spec { command, directory, environment: self.options.spec.environment.clone(), host, marks: false, systems_console: false };
         Ok((self.profiled(spec, name.as_deref()), name))
     }
 
@@ -709,7 +743,7 @@ pub fn commands() -> Vec<Declared> {
         ),
         act("tab.show", "Switch to specific tab", "Tabs", Effect::Arranges, tab(), |app, event_loop, at, given| {
             app.session.focus_tab(app.tab_meant(at, given)?)?;
-            app.settle(event_loop);
+            app.settle_chosen(event_loop);
             Ok(Outcome::DONE)
         }).unlisted(),
         act(
@@ -725,7 +759,7 @@ pub fn commands() -> Vec<Declared> {
                 // A key for a tab that is not there does nothing.
                 if let Some(id) = usize::try_from(index).ok().and_then(|i| tabs.get(i)).map(|t| t.id()) {
                     app.session.focus_tab(id)?;
-                    app.settle(event_loop);
+                    app.settle_chosen(event_loop);
                 }
                 Ok(Outcome::DONE)
             },
@@ -733,7 +767,7 @@ pub fn commands() -> Vec<Declared> {
         act("tab.go", "Switch to next tab", "Tabs", Effect::Arranges, by("Number of tabs to step right. Negative values step left."), |app, event_loop, at, given| {
             if let Some(tab) = app.tab_after(at, given["by"].as_i64().unwrap_or(1)) {
                 app.session.focus_tab(tab)?;
-                app.settle(event_loop);
+                app.settle_chosen(event_loop);
             }
             Ok(Outcome::DONE)
         }),
@@ -808,7 +842,7 @@ pub fn commands() -> Vec<Declared> {
         ),
         act("pane.show", "Switch to pane", "Panes", Effect::Arranges, pane(none()), |app, event_loop, at, given| {
             app.session.focus_pane(app.meant(at, given)?)?;
-            app.settle(event_loop);
+            app.settle_chosen(event_loop);
             Ok(Outcome::DONE)
         }).unlisted(),
         act("pane.go", "Focus neighboring pane", "Panes", Effect::Arranges, toward(none(), "right").called(&["Focus pane to the left", "Focus pane to the right", "Focus pane above", "Focus pane below"]), |app, event_loop, at, given| {
@@ -816,7 +850,7 @@ pub fn commands() -> Vec<Declared> {
             let tab = app.session.window(window.id).context("The window was not found. It may have been closed.")?.active();
             if let Some(pane) = tab.neighbour(side(given), &window.frame()) {
                 app.session.focus_pane(pane)?;
-                app.settle(event_loop);
+                app.settle_chosen(event_loop);
             }
             Ok(Outcome::DONE)
         }),

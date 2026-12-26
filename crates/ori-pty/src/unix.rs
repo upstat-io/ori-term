@@ -1,5 +1,6 @@
 //! Terminals of Linux and macOS.
 
+pub mod peer;
 mod start;
 
 pub use start::{Command, First};

@@ -13,10 +13,10 @@ use crate::chrome::Area;
 use crate::overlay::Open;
 use crate::picker::{Choice, Item, Picker};
 use crate::settings::{expanded, home};
-use crate::theme::{self, Theme};
-use crate::window::Window;
+use crate::theme;
 use live::Making;
 use anyhow::{Context, Result, bail};
+use ori_config::Change;
 use ori_config::file::{How, replace};
 use ori_core::{Effect, Kind, Right, Schema, Values};
 use ori_theme::{Format, Scheme, Shade};
@@ -24,7 +24,6 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// Files looked at in a folder, and how deep it is walked.
 const MOST_FILES: usize = 20_000;
@@ -327,7 +326,6 @@ impl crate::app::App {
     fn make_theme(&mut self, at: usize, from: Option<&str>) -> Result<()> {
         if let (None, Some(making)) = (from, self.settings.unfinished.take()) {
             self.open_overlay(at, Open::Theme(making), None);
-            self.change_clothes();
             return Ok(());
         }
         let profile = self.console(at, &Values::new()).ok().and_then(|c| c.profile.clone());
@@ -351,25 +349,7 @@ impl crate::app::App {
         let mut making = Making::new(&name, &worn, scheme, other.map(|o| o.1));
         making.mine = mine;
         self.open_overlay(at, Open::Theme(Box::new(making)), None);
-        self.change_clothes();
         Ok(())
-    }
-
-    /// Has all that is open take on the colours that count now, with the next picture.
-    pub fn change_clothes(&mut self) {
-        self.settings.wears_anew = true;
-        self.windows.iter_mut().for_each(Window::refresh);
-    }
-
-    /// Takes on the colours that are being picked, or those of the files again. However
-    /// often they changed since the last picture, this happens once for the next.
-    pub fn wear(&mut self) {
-        if !std::mem::take(&mut self.settings.wears_anew) {
-            return;
-        }
-        let making = self.windows.iter().find_map(|w| w.overlay.as_ref()?.making());
-        self.settings.worn = making.map(|m| (m.from.clone(), Arc::new(Theme::from(m.maker.scheme()))));
-        self.restyle();
     }
 
     /// Has all that is open wear the colours that count now.
@@ -392,7 +372,6 @@ impl crate::app::App {
         match act {
             live::Act::Nothing => {}
             live::Act::Shown => self.windows[at].refresh(),
-            live::Act::Wear => self.change_clothes(),
             live::Act::Cancel => {
                 self.close_overlay(at);
                 self.settings.unfinished = None;
@@ -431,7 +410,7 @@ impl crate::app::App {
         }
     }
 
-    /// Writes the theme, and has what wore it before wear it from the file.
+    /// Writes the theme and puts it on. If that fails the panel stays as it is.
     fn save_theme(&mut self, at: usize) -> Result<()> {
         let folder = self.settings.themes_folder();
         let Some(making) = self.making(at) else { return Ok(()) };
@@ -439,21 +418,20 @@ impl crate::app::App {
         let names = files::save(&folder, making.name.text(), &halves.iter().collect::<Vec<_>>(), &making.mine).map_err(anyhow::Error::msg)?;
         let profile = self.console(at, &Values::new()).ok().and_then(|c| c.profile.clone());
         let (id, profile, now) = self.settings.scheme_of(profile.as_deref());
-        self.close_overlay(at);
-        self.settings.unfinished = None;
+        // The files are its own from here on, should the settings refuse it.
+        if let Some(making) = self.making(at) {
+            making.mine.extend(names.iter().cloned());
+        }
         // The light half is found by its name, unless another was set for the light.
         let named: Vec<(&str, &String)> = match (names.as_slice(), id) {
             ([dark, light], "colors.light_scheme") => vec![("colors.scheme", dark), (id, light)],
             ([name, ..], _) => vec![(id, name)],
             _ => Vec::new(),
         };
-        for (id, name) in named {
-            if *name != now {
-                let given = Values::from_iter([("id".to_string(), json!(id)), ("profile".to_string(), json!(profile))]);
-                self.set(&given, Some(json!(name)))?;
-            }
-        }
-        self.reload_settings();
+        let changes: Vec<_> = named.into_iter().filter(|(_, name)| **name != now).map(|(id, name)| Change { id: id.into(), profile: profile.clone(), value: Some(json!(name)) }).collect();
+        self.write_settings(&changes)?;
+        self.close_overlay(at);
+        self.settings.unfinished = None;
         Ok(())
     }
 
@@ -541,7 +519,7 @@ pub fn commands() -> Vec<Declared> {
             let value = given.get("value").and_then(Value::as_str).map(|v| ori_theme::color::parse(v).map(|c| c.rgb).with_context(|| format!("Cannot read `{v}` as a color. Use a format like `#ff8800`."))).transpose()?;
             let making = app.making(at).context("The color scheme editor is not open. Run `theme.make` to open it.")?;
             making.give(part, value);
-            app.change_clothes();
+            app.windows[at].refresh();
             Ok(Outcome::DONE)
         }).keeps_overlay(),
         act("theme.rename", "Rename custom color scheme", "View", Effect::Risks, Schema::default().with_default("name", Kind::Text.optional(), Value::Null, "Name of the custom color scheme to rename. If left out, a list opens so you can pick one.").with_default("to", Kind::Text.optional(), Value::Null, "New name for the color scheme. If left out, a dialog asks for it."), |app, _, at, given| {

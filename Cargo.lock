@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "ori-api"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "ori-pty",
  "serde",
@@ -2039,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "ori-app"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2052,6 +2052,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-user-notifications 0.3.2",
  "ori-api",
@@ -2089,13 +2090,16 @@ dependencies = [
 
 [[package]]
 name = "ori-com"
-version = "0.9.1"
+version = "0.10.0"
 
 [[package]]
 name = "ori-config"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
+ "dispatch2",
  "notify",
+ "objc2-core-foundation",
+ "objc2-core-services",
  "ori-core",
  "serde_json",
  "toml_edit",
@@ -2103,7 +2107,7 @@ dependencies = [
 
 [[package]]
 name = "ori-core"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2111,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "ori-daemon"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "ori-pty",
@@ -2123,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "ori-font"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "fontique",
  "harfrust",
@@ -2136,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "ori-lua"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "libc",
  "omnilua",
@@ -2150,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "ori-mcp"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "ori-core",
  "serde",
@@ -2159,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "ori-mux"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2167,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "ori-pty"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "filedescriptor",
@@ -2181,7 +2185,7 @@ dependencies = [
 
 [[package]]
 name = "ori-render"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "bytemuck",
  "etagere",
@@ -2198,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "ori-setup"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "libc",
  "lzma-rust2",
@@ -2210,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "ori-theme"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "base64",
  "omnilua",
@@ -2222,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "ori-tmux"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "ori-pty",
@@ -2232,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "ori-ui"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "ori-font",
  "ori-render",
@@ -2241,7 +2245,7 @@ dependencies = [
 
 [[package]]
 name = "ori-vt"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "base64",
  "miniz_oxide 0.9.1",
@@ -3544,8 +3548,6 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6db6d9be1e22e62742c9471baaa551f6a24accc60ae49deb1c57e43555072827"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -3963,8 +3965,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
 dependencies = [
  "ahash",
  "android-activity",

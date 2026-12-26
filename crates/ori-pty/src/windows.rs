@@ -1,13 +1,14 @@
 //! Terminals of Windows, by ConPTY, and what processes there pass on to each other.
 
 mod console;
+mod host;
 pub mod pipe;
 pub mod shared;
 
 use crate::{Master, Session, Sink, Size, Variables, Writer};
 use anyhow::{Result, bail};
 use console::{Console, Process};
-pub use console::until_closed;
+pub use console::{has_only_cmd, until_closed};
 use portable_pty::Child;
 pub(crate) use portable_pty::CommandBuilder as Command;
 use std::ffi::OsStr;
@@ -130,6 +131,8 @@ pub struct Terminal {
     console: Option<Arc<Console>>,
     /// Nobody can be asked for it.
     size: Arc<Mutex<Size>>,
+    redraws: bool,
+    clears: bool,
 }
 
 /// The first program on a terminal, which goes on when this is dropped.
@@ -146,10 +149,11 @@ impl First {
 }
 
 /// Starts a program on a new one.
-pub(crate) fn start(command: Command, size: Size) -> Result<(First, Terminal)> {
-    let (console, [output, input]) = Console::start(&command, size)?;
+pub(crate) fn start(command: Command, size: Size, systems: bool) -> Result<(First, Terminal)> {
+    let (console, [output, input]) = Console::start(&command, size, systems)?;
     let first = First(console.first.copy()?);
-    Ok((first, Terminal { output: Arc::new(output), input: Arc::new(input), console: Some(Arc::new(console)), size: Arc::new(Mutex::new(size)) }))
+    let (redraws, clears) = (console.redraws(), console.clears());
+    Ok((first, Terminal { output: Arc::new(output), input: Arc::new(input), console: Some(Arc::new(console)), size: Arc::new(Mutex::new(size)), redraws, clears }))
 }
 
 impl Terminal {
@@ -161,11 +165,38 @@ impl Terminal {
                 bail!("what was handed over is no terminal");
             }
         }
-        Ok(Self { output: Arc::new(output), input: Arc::new(input), console: None, size: Arc::new(Mutex::new(size)) })
+        Ok(Self { output: Arc::new(output), input: Arc::new(input), console: None, size: Arc::new(Mutex::new(size)), redraws: true, clears: false })
     }
 
     pub fn copy(&self) -> Result<Self> {
-        Ok(Self { output: self.output.clone(), input: self.input.clone(), console: self.console.clone(), size: self.size.clone() })
+        Ok(Self { output: self.output.clone(), input: self.input.clone(), console: self.console.clone(), size: self.size.clone(), redraws: self.redraws, clears: self.clears })
+    }
+
+    /// Whether its console draws the screen again whenever it is told of a size.
+    pub fn redraws(&self) -> bool {
+        self.redraws
+    }
+
+    /// What the process that has the console says of that.
+    pub fn that_redraws(self, redraws: bool) -> Self {
+        Self { redraws, ..self }
+    }
+
+    /// Whether its console can drop its copy of the screen.
+    pub fn clears(&self) -> bool {
+        self.clears
+    }
+
+    /// What the process that has the console says of that.
+    pub fn that_clears(self, clears: bool) -> Self {
+        Self { clears, ..self }
+    }
+
+    /// Has its console drop its copy of the screen, but for the row with the cursor, where nothing
+    /// but `cmd` runs. Without its console it does nothing.
+    pub fn clear(&self) -> Result<()> {
+        let size = self.size()?;
+        self.console.as_ref().map_or(Ok(()), |c| c.clear(size))
     }
 
     /// What another process needs to read and write it.
@@ -311,9 +342,12 @@ mod tests {
 
     impl Sink for Forward {
         fn output(&mut self, bytes: &[u8]) {
-            // The console begins with asking where the cursor is, and waits for that.
-            if bytes.windows(4).any(|w| w == b"\x1b[6n") {
-                self.1.answer(b"\x1b[1;1R".to_vec());
+            // The console begins with asking where the cursor is, and waits for that. The newer one
+            // asks what this is as well.
+            for (asked, answer) in [(&b"\x1b[6n"[..], &b"\x1b[1;1R"[..]), (b"\x1b[c", b"\x1b[?62c")] {
+                if bytes.windows(asked.len()).any(|w| w == asked) {
+                    self.1.answer(answer.to_vec());
+                }
             }
             let _ = self.0.send(Got::Output(bytes.into()));
         }
@@ -347,14 +381,17 @@ mod tests {
 
     #[test]
     fn a_console_passes_output_environment_directory_and_exit_code() {
-        let mut spec = cmd("echo [%TERM%] [%ADDED%]& cd & exit 7");
-        spec.environment = [("ADDED".into(), Some("yes".into()))].into();
-        spec.directory = Some(r"C:\Windows".into());
-        let (sender, heard) = channel();
-        let _session = Session::spawn(&spec, SIZE, |w| Forward(sender, w)).unwrap();
-        let (seen, code) = finish(&heard);
-        assert!(seen.contains("[xterm-256color] [yes]") && seen.contains("C:\\Windows\r\n"), "{seen:?}");
-        assert_eq!(code, 7);
+        for systems_console in host::to_try() {
+            let mut spec = Spec { systems_console, ..cmd("echo [%TERM%] [%ADDED%]& cd & exit 7") };
+            spec.environment = [("ADDED".into(), Some("yes".into()))].into();
+            spec.directory = Some(r"C:\Windows".into());
+            let (sender, heard) = channel();
+            let session = Session::spawn(&spec, SIZE, |w| Forward(sender, w)).unwrap();
+            assert_eq!(crate::Source::redraws(&session), systems_console, "it is not the console that was asked for");
+            let (seen, code) = finish(&heard);
+            assert!(seen.contains("[xterm-256color] [yes]") && seen.contains("C:\\Windows\r\n"), "{seen:?}");
+            assert_eq!(code, 7);
+        }
     }
 
     #[test]
@@ -377,15 +414,52 @@ mod tests {
 
     #[test]
     fn closing_a_session_ends_its_program() {
-        for (just_begun, code) in [(true, ENDED), (false, CLOSED)] {
+        for (just_begun, code, systems_console) in [(true, ENDED, true), (false, CLOSED, true), (true, ENDED, false), (false, CLOSED, false)] {
             let (sender, heard) = channel();
-            let session = Session::spawn(&cmd("echo ready& pause"), SIZE, |w| Forward(sender, w)).unwrap();
+            let session = Session::spawn(&Spec { systems_console, ..cmd("echo ready& pause") }, SIZE, |w| Forward(sender, w)).unwrap();
             until(&heard, &mut String::new(), "ready");
             let console = console_of(&session);
             console.close_as(just_begun);
             drop(session);
             assert_eq!(console.first.ended(MOST).unwrap().unwrap().exit_code(), code);
         }
+    }
+
+    const SAYS: &str = "ORI_TEST_SAYS";
+    /// A Sixel, a picture of kitty and the beginning of tmux in control mode, with text around.
+    const PICTURES: &str = "one\x1bPq#0;2;0;0;0#0~~-\x1b\\two\x1b_Gf=24,s=1,v=1,a=T;AAAA\x1b\\three\x1bP1000p%begin 1 1 0\r\n%end 1 1 0\r\n%exit\r\n\x1b\\four";
+
+    /// Not a test by itself, as the next one.
+    #[test]
+    fn says() {
+        use std::io::Write;
+        use windows_sys::Win32::System::Console::{ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, SetConsoleMode};
+        if std::env::var_os(SAYS).is_some() {
+            // SAFETY: the mode is written to where it says, and is there for the second.
+            unsafe {
+                let (to, mut mode) = (GetStdHandle(STD_OUTPUT_HANDLE), 0);
+                assert_ne!(GetConsoleMode(to, &mut mode), 0);
+                assert_ne!(SetConsoleMode(to, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING), 0);
+            }
+            let mut to = std::io::stdout().lock();
+            to.write_all(PICTURES.as_bytes()).unwrap();
+            to.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn pictures_and_tmux_arrive_as_they_were_printed() {
+        if !host::to_try().contains(&false) {
+            return;
+        }
+        let own = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let command = [&own, "--exact", "windows::tests::says", "--nocapture"].map(String::from).into();
+        let spec = Spec { command, environment: [(SAYS.into(), Some("yes".into()))].into(), ..Spec::default() };
+        let (sender, heard) = channel();
+        let _session = Session::spawn(&spec, SIZE, |w| Forward(sender, w)).unwrap();
+        let (seen, code) = finish(&heard);
+        assert!(seen.contains(PICTURES), "{seen:?}");
+        assert_eq!(code, 0);
     }
 
     const DEAF: &str = "ORI_TEST_DEAF";
@@ -426,9 +500,9 @@ mod tests {
     /// The system promises this nowhere. If it fails, a window that takes up a shell after a
     /// crash stays empty until something is printed.
     #[test]
-    fn a_console_that_is_told_the_size_it_has_draws_its_screen_again() {
+    fn the_console_of_the_system_that_is_told_the_size_it_has_draws_its_screen_again() {
         let (sender, heard) = channel();
-        let session = Session::spawn(&cmd("echo shown& set /p x="), SIZE, |w| Forward(sender, w)).unwrap();
+        let session = Session::spawn(&Spec { systems_console: true, ..cmd("echo shown& set /p x=") }, SIZE, |w| Forward(sender, w)).unwrap();
         until(&heard, &mut String::new(), "shown");
         crate::Source::resize(&session, SIZE).unwrap();
         let mut again = String::new();
@@ -453,6 +527,8 @@ mod tests {
         assert_eq!(numbers, (1..=3000).collect::<Vec<_>>());
         terminal.resize(Size { rows: 30, columns: 100, ..SIZE }).unwrap();
         assert_eq!(terminal.size().unwrap().columns, 100);
+        // As one that has been there for long, however quick it was.
+        terminal.console.as_ref().unwrap().close_as(false);
         drop(terminal);
         assert_eq!(program.wait(), CLOSED);
     }

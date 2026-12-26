@@ -19,6 +19,7 @@ pub struct Sample {
     pub line: f64,
     pub shape: String,
     pub contrast: f64,
+    pub bold_is_bright: bool,
 }
 
 const PAGES: [&str; 2] = ["colors", "text"];
@@ -43,7 +44,7 @@ pub fn is_for(page: &str) -> bool {
 }
 
 impl Sample {
-    pub fn new(theme: &Theme, size: f64, line: f64, shape: &str, contrast: f64) -> Self {
+    pub fn new(theme: &Theme, size: f64, line: f64, shape: &str, contrast: f64, bold_is_bright: bool) -> Self {
         let color = |slot, or| theme.color(slot).unwrap_or(or);
         let ground = theme.ground();
         let ink = color(Slot::Foreground, [255 - ground[0]; 3]);
@@ -58,6 +59,7 @@ impl Sample {
             line,
             shape: shape.into(),
             contrast,
+            bold_is_bright,
         }
     }
 
@@ -70,7 +72,7 @@ impl Sample {
     fn lines(&self) -> [Vec<Part>; LINES] {
         let say = |text| Part { text, color: self.ink, bold: false, under: None };
         let hue = |text, i: usize| Part { color: self.palette[i], ..say(text) };
-        let bold = |text, i: usize| Part { bold: true, ..hue(text, i) };
+        let bold = |text, i: usize| Part { bold: true, ..hue(text, if self.bold_is_bright { i + 8 } else { i }) };
         let prompt = || [bold("you@here", 2), say(":"), bold("~/orchard", 4), say("$ ")];
         [
             prompt().into_iter().chain([say("ls; make test")]).collect(),
@@ -138,7 +140,7 @@ mod tests {
         let theme = Theme::built_in();
         let mut text = Text::new(TextOptions::default(), 2048);
         for (size, line) in [(12.0, 1.0), (15.0, 1.0), (15.0, 1.4), (17.0, 1.0), (22.0, 1.0)] {
-            let sample = Sample::new(&theme, size, line, "block", 1.0);
+            let sample = Sample::new(&theme, size, line, "block", 1.0, false);
             // As wide as they are in windows of 480 and 920, and in the widest screen.
             for room in [258.0, 532.0, 708.0] {
                 let view = sample.view(&theme.chrome, room, &Ruler { text: &mut text, scale: 1.0 });

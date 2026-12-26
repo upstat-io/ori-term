@@ -17,7 +17,8 @@ const MOST_COPIED: usize = 16 << 20;
 /// What this terminal does, as the letters of iTerm2 say it: colours of 24 bits in both ways of
 /// writing, writing to the clipboard, side margins, the mouse, all cursor styles, Unicode and
 /// the version its widths are of, a stack of titles, pastes in brackets, focus, lines through
-/// and over text, synchronized output, links, notifications, Sixel and progress.
+/// and over text, synchronized output, links, notifications, Sixel and progress. That letters of
+/// ambiguous width are wide is only known once a terminal is there.
 pub const FEATURES: &str = "T3CwLrMSc7UUw18Ts3BFGsGoSyHNoSxP";
 
 const COLORS: [(&str, Slot); 26] = [
@@ -90,7 +91,10 @@ impl Machine {
                     self.events.push(Event::ClipboardWrite { selection: "c".into(), data: text.into_bytes() });
                 }
             }
-            "Capabilities" if value.is_empty() => self.reply(format!("\x1b]1337;Capabilities={FEATURES}\x1b\\")),
+            "Capabilities" if value.is_empty() => {
+                let wide = if self.ambiguous_wide { "Aw" } else { "" };
+                self.reply(format!("\x1b]1337;Capabilities={FEATURES}{wide}\x1b\\"));
+            },
             "ReportCellSize" if value.is_empty() => {
                 let (width, height) = self.cell_size();
                 self.reply(format!("\x1b]1337;ReportCellSize={height}.0;{width}.0\x1b\\"));

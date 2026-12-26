@@ -54,6 +54,9 @@ const TURNED: &str = "void mainImage(out vec4 c, in vec2 at) {\n vec4 p = textur
 
 #[test]
 fn an_effect_changes_what_is_in_the_panes_and_nothing_else() {
+    if alone::is_missing() {
+        return;
+    }
     let mut bench = Bench::new();
     let effects = bench.effects(&[TURNED]);
     let shot = bench.shoot(&effects, &given());
@@ -73,6 +76,9 @@ fn an_effect_changes_what_is_in_the_panes_and_nothing_else() {
 
 #[test]
 fn each_effect_gets_what_the_one_before_made() {
+    if alone::is_missing() {
+        return;
+    }
     let mut bench = Bench::new();
     let half = "void mainImage(out vec4 c, in vec2 at) { c = texture2D(iChannel0, at / iResolution.xy) * 0.5; }";
     let effects = bench.effects(&[TURNED, half, TURNED]);
@@ -84,6 +90,9 @@ fn each_effect_gets_what_the_one_before_made() {
 
 #[test]
 fn an_effect_is_told_what_it_asks_for() {
+    if alone::is_missing() {
+        return;
+    }
     let mut bench = Bench::new();
     let source = "void mainImage(out vec4 c, in vec2 at) {
         if (at.x < 1.0) { c = vec4(iCurrentCursor.x / 255.0, iTimeCursorChange, iPalette[255].b, 1.0); }
@@ -101,6 +110,9 @@ fn an_effect_is_told_what_it_asks_for() {
 
 #[test]
 fn what_is_wrong_is_told_with_its_line_and_harms_nothing() {
+    if alone::is_missing() {
+        return;
+    }
     let bench = Bench::new();
     let maker = Maker::new(&bench.gpu, &bench.renderer);
     let wrong = |source: &str| maker.effect(source).err().unwrap();
@@ -114,6 +126,9 @@ fn what_is_wrong_is_told_with_its_line_and_harms_nothing() {
 #[test]
 #[ignore = "they are not ours, and so not here"]
 fn effects_that_people_share_work() {
+    if alone::is_missing() {
+        return;
+    }
     let bench = Bench::new();
     let maker = Maker::new(&bench.gpu, &bench.renderer);
     let mut paths = vec![std::path::PathBuf::from(std::env::var("SHARED").unwrap())];

@@ -8,16 +8,23 @@
 
 use crate::system::{self, Line, Note, head, put};
 use crate::views::Counts;
+use crate::{PART, WHOLE};
 use anyhow::{Context, Result, bail};
 use ori_pty::{Size, Spec, Terminal, Variables};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::io::Read;
+use std::io::{Read, Write};
 
-/// Goes up when an older side could take a message for something else than it is.
-pub const PROTOCOL: u32 = 4;
+/// Goes up when an older side could take a message for something else than it is, and when new
+/// shells are to have what an older daemon cannot do. An update ends no daemon, and with the same
+/// number the old one would be asked for new shells too, for as long as one of its own is open.
+pub const PROTOCOL: u32 = 5;
 
 /// The longest message, in bytes, and the longest that is passed on with it.
 const LONGEST: usize = 64 << 20;
+
+/// Set in the length of what is passed on if another part follows it: its length and so many
+/// bytes. Only to one that said in its greeting that it takes parts.
+const MORE: u32 = 1 << 31;
 
 /// Room for so much of a message is made at once. More is made as it comes, and not for what is
 /// only promised.
@@ -40,6 +47,9 @@ pub enum Ask {
         /// The line of the same window that came first, by the number that it was told.
         #[serde(default)]
         beside: Option<u64>,
+        /// It takes what comes in parts.
+        #[serde(default)]
+        parts: bool,
     },
     /// With the folder and, as [`pack`] writes them, all variables of who asks: those of the
     /// daemon are of the time when it was started.
@@ -80,6 +90,14 @@ pub enum Ask {
     Choose,
     /// Whose size counts.
     Count { counts: Counts },
+    /// The person cleared the terminal there, and the copy of what all show is to be as that.
+    Clear { screen_too: bool },
+    /// Has the console of one drop its copy of the screen but for the row with the cursor. Only to
+    /// who said that it can. Not answered.
+    ClearAround { shell: ShellId },
+    /// How many lines above the screen a copy of it is to hold. Only to one that said that it
+    /// knows this, as each refusal is taken for the answer to a question. Not answered.
+    Hold { shell: ShellId, lines: usize },
 }
 
 /// From the daemon.
@@ -92,11 +110,39 @@ pub enum Tell {
         /// The number of this line.
         #[serde(default)]
         line: Option<u64>,
+        /// It knows [`Ask::Clear`].
+        #[serde(default)]
+        clears: bool,
+        /// One of several that show a shell may go while much is printed. With one of before the
+        /// program could stand still for good on a Mac.
+        #[serde(default)]
+        shares: bool,
+        /// It knows [`Ask::Hold`], and takes what comes in parts.
+        #[serde(default)]
+        holds: bool,
     },
     /// Its terminal comes with it, and a note to be kept while the window has it.
-    Started { shell: ShellId, pid: Option<u32> },
+    Started {
+        shell: ShellId,
+        pid: Option<u32>,
+        #[serde(default = "redraws")]
+        redraws: bool,
+        /// It passes [`Ask::ClearAround`] on to a console that can do that.
+        #[serde(default)]
+        clears: bool,
+    },
     /// The same, with its state.
-    Taken { shell: ShellId, pid: Option<u32>, size: Size, blank: bool },
+    Taken {
+        shell: ShellId,
+        pid: Option<u32>,
+        size: Size,
+        blank: bool,
+        #[serde(default = "redraws")]
+        redraws: bool,
+        /// It passes [`Ask::ClearAround`] on to a console that can do that.
+        #[serde(default)]
+        clears: bool,
+    },
     Exited { shell: ShellId, code: u32 },
     /// To one that yields: somebody else asks for it.
     Wanted { shell: ShellId },
@@ -119,6 +165,12 @@ pub enum Tell {
     /// With what windows kept that are gone and left shells.
     Listed { shells: Vec<Listed>, kept: Vec<String> },
     Refused { why: String },
+}
+
+/// Whether a terminal draws its screen again itself, from a daemon that does not say: it has only
+/// the console of the system.
+fn redraws() -> bool {
+    cfg!(windows)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -148,23 +200,32 @@ pub struct Received<T> {
 
 pub fn send<T: Serialize>(stream: &Line, message: &T, with: With) -> Result<()> {
     let body = serde_json::to_vec(message)?;
-    if body.len().max(with.rest.len()) > LONGEST {
+    if body.len() > LONGEST || with.rest.len() > WHOLE {
         bail!("a message of {} and {} bytes is too long", body.len(), with.rest.len());
     }
-    let mut frame = Vec::with_capacity(8 + body.len() + with.rest.len());
+    let mut parts = with.rest.chunks(PART).peekable();
+    let first = parts.next().unwrap_or_default();
+    let length = |part: &[u8], more: bool| (part.len() as u32 | if more { MORE } else { 0 }).to_le_bytes();
+    let mut frame = Vec::with_capacity(8 + body.len() + first.len());
     frame.extend((body.len() as u32).to_le_bytes());
-    frame.extend((with.rest.len() as u32).to_le_bytes());
+    frame.extend(length(first, parts.peek().is_some()));
     frame.extend(body);
-    frame.extend(with.rest);
-    put(stream, &frame, with.handed)
+    frame.extend(first);
+    put(stream, &frame, with.handed)?;
+    while let Some(part) = parts.next() {
+        let mut to = stream;
+        to.write_all(&length(part, parts.peek().is_some()))?;
+        to.write_all(part)?;
+    }
+    Ok(())
 }
 
 /// `None` once the other side has left.
 pub fn receive<T: DeserializeOwned>(stream: &Line) -> Result<Option<Received<T>>> {
     let mut lengths = [0; 8];
     let Some(handed) = head(stream, &mut lengths)? else { return Ok(None) };
-    let part = |four: &[u8]| -> Result<Vec<u8>> {
-        let length = u32::from_le_bytes(four.try_into()?) as usize;
+    let part = |length: u32| -> Result<Vec<u8>> {
+        let length = length as usize;
         if length > LONGEST {
             bail!("a message of {length} bytes is too long");
         }
@@ -175,7 +236,17 @@ pub fn receive<T: DeserializeOwned>(stream: &Line) -> Result<Option<Received<T>>
         }
         Ok(bytes)
     };
-    let (body, rest) = (part(&lengths[..4])?, part(&lengths[4..])?);
+    let [body, mut length] = [&lengths[..4], &lengths[4..]].map(|four| u32::from_le_bytes(four.try_into().unwrap_or_default()));
+    let (body, mut rest) = (part(body)?, part(length & !MORE)?);
+    while length & MORE != 0 {
+        let (mut four, mut from) = ([0; 4], stream);
+        from.read_exact(&mut four)?;
+        length = u32::from_le_bytes(four);
+        rest.extend(part(length & !MORE)?);
+        if rest.len() > WHOLE {
+            bail!("what comes in parts is too long");
+        }
+    }
     Ok(Some(Received { message: serde_json::from_slice(&body), rest, handed }))
 }
 

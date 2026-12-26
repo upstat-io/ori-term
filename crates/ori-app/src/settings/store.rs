@@ -1,6 +1,7 @@
 //! The file the settings are kept in, what is wrong with it, and what follows from it.
 
-use super::now::{Columns, Half, Now, Profile, feature, resolve, value};
+use super::draft::{Saved, is_written};
+use super::now::{Bold, Columns, Half, MOST_RANGES, Now, Profile, characters, feature, resolve, value};
 use crate::bindings::{self, Binding};
 use crate::commands::Handler;
 use crate::features;
@@ -63,18 +64,19 @@ pub struct Store {
     pub(super) problems: Vec<Problem>,
     /// What was changed by hand and is never in the file.
     said: BTreeMap<String, Value>,
-    /// Changes that count already but are not in the file yet.
+    /// Changes that wait to be saved, and do not count before.
     pub(super) draft: Vec<Change>,
+    /// What the last save did, for as long as the app runs.
+    pub(super) saved: Option<Saved>,
+    /// The value that is selected in a list which has each count while it is.
+    pub tried: Option<Change>,
     /// Whether the desktop is set to light.
     pub light: bool,
     /// Its fonts, and by `Font` whether the person chose another.
     pub fonts: crate::fonts::own::Own,
     pub chosen_fonts: [bool; 2],
-    /// Colours that are being picked and are in no file, for all that has the scheme of
-    /// this name.
-    pub worn: Option<(String, Arc<Theme>)>,
-    /// Whether those are other ones than what is open shows.
-    pub wears_anew: bool,
+    /// Those named for ranges of characters that were needed and are not there.
+    missing_fonts: Vec<String>,
     /// A theme that was not saved when something else took its place.
     pub unfinished: Option<Box<crate::themes::live::Making>>,
     watch: Option<Watch>,
@@ -121,19 +123,48 @@ pub fn usual_path() -> PathBuf {
 
 impl Store {
     pub fn open(path: PathBuf, registry: &Registry<Handler>) -> Self {
-        let file = Settings::default();
-        let now = resolve(registry, &file);
-        let mut store = Self { path, text: String::new(), file, now, bindings: Vec::new(), modes: BTreeMap::new(), highlights: Arc::default(), keys: Kept(None), moded: Kept(None), themes: BTreeMap::new(), chosen: BTreeMap::new(), sources: Vec::new(), included: Vec::new(), known: false, problems: Vec::new(), said: BTreeMap::new(), draft: Vec::new(), light: false, fonts: Default::default(), chosen_fonts: [false; 2], worn: None, wears_anew: false, unfinished: None, watch: None, code: Vec::new(), absent: Vec::new(), settled: false };
+        let mut store = Self::unread(path, registry);
         store.load(registry);
         store
+    }
+
+    fn unread(path: PathBuf, registry: &Registry<Handler>) -> Self {
+        let file = Settings::default();
+        let now = resolve(registry, &file);
+        Self { path, text: String::new(), file, now, bindings: Vec::new(), modes: BTreeMap::new(), highlights: Arc::default(), keys: Kept(None), moded: Kept(None), themes: BTreeMap::new(), chosen: BTreeMap::new(), sources: Vec::new(), included: Vec::new(), known: false, problems: Vec::new(), said: BTreeMap::new(), draft: Vec::new(), saved: None, tried: None, light: false, fonts: Default::default(), chosen_fonts: [false; 2], missing_fonts: Vec::new(), unfinished: None, watch: None, code: Vec::new(), absent: Vec::new(), settled: false }
+    }
+
+    /// What would count if all that waits were saved, for the settings screen alone. The fonts
+    /// are left out, as it draws with those that are in use.
+    pub fn drafted(&self, registry: &Registry<Handler>) -> Result<Self, Problem> {
+        let (written, by_hand): (Vec<Change>, Vec<Change>) = self.draft.iter().cloned().partition(|c| is_written(registry, c));
+        let text = ori_config::change(&self.text, &written)?;
+        let Gathered { settings, problems, files, .. } = ori_config::gather(&self.path, &text, registry, &self.absent, home().as_deref())?;
+        let mut said = self.said.clone();
+        for change in by_hand {
+            match change.value {
+                Some(value) => drop(said.insert(change.id, value)),
+                None => drop(said.remove(&change.id)),
+            }
+        }
+        let mut drafted = Self { text, file: settings, problems, included: files, known: true, said, themes: self.themes.clone(), missing_fonts: self.missing_fonts.clone(), light: self.light, absent: self.absent.clone(), settled: self.settled, ..Self::unread(self.path.clone(), registry) };
+        drafted.settle(registry);
+        Ok(drafted)
+    }
+
+    /// The text that counts: that of the file, and what is being tried.
+    fn counting(&self, text: &str) -> Result<String, Problem> {
+        if self.tried.is_none() { Ok(text.into()) } else { ori_config::change(text, self.tried.as_slice()) }
     }
 
     /// Reads the file. One that is broken changes nothing but what is told of it.
     pub fn load(&mut self, registry: &Registry<Handler>) {
         self.absent = manifest::installed(&self.plugins()).into_iter().map(|p| p.0).chain(features::NAMES.map(String::from)).collect();
         let read = ori_config::load(&self.path).and_then(|text| {
-            self.text = ori_config::change(&text.unwrap_or_default(), &self.draft)?;
-            ori_config::gather(&self.path, &self.text, registry, &self.absent, home().as_deref())
+            let text = text.unwrap_or_default();
+            let gathered = ori_config::gather(&self.path, &self.counting(&text)?, registry, &self.absent, home().as_deref())?;
+            self.text = text;
+            Ok(gathered)
         });
         match read {
             Ok(Gathered { settings, problems, files, whole }) => {
@@ -154,6 +185,7 @@ impl Store {
                 self.problems = vec![problem];
             }
         }
+        self.dress(registry);
         self.follow();
     }
 
@@ -173,12 +205,8 @@ impl Store {
         self.said.get(id).unwrap_or(&Value::Null)
     }
 
-    /// Works out everything that follows from the file.
-    fn settle(&mut self, registry: &Registry<Handler>) {
-        for (id, value) in &self.said {
-            self.file.lay(id, value.clone());
-        }
-        self.now = resolve(registry, &self.file);
+    /// Gives the text the fonts that the file and the system name.
+    fn dress(&mut self, registry: &Registry<Handler>) {
         self.chosen_fonts = ["text.family", "window.interface_font"].map(|id| !value::<Vec<String>>(registry, &self.file, id, None).is_empty());
         let styles = &self.now.text.font;
         if self.chosen_fonts != [false; 2] || !styles.bold.families.is_empty() || !styles.slanted.families.is_empty() {
@@ -186,6 +214,14 @@ impl Store {
         }
         self.fonts.named.dress(&mut self.now.text);
         self.fonts.dress(&mut self.now.text, self.chosen_fonts);
+    }
+
+    /// Works out everything that follows from the file, but for the fonts.
+    fn settle(&mut self, registry: &Registry<Handler>) {
+        for (id, value) in &self.said {
+            self.file.lay(id, value.clone());
+        }
+        self.now = resolve(registry, &self.file);
         let mut wrong: Vec<(Vec<String>, String)> = Vec::new();
         let path = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
         if let Some(name) = self.now.profile.take_if(|name| !self.file.profiles().any(|p| p == name)) {
@@ -198,6 +234,22 @@ impl Store {
         let features: BTreeMap<String, u32> = value(registry, &self.file, "text.features", None);
         for name in features.keys().filter(|name| feature(name).is_none()) {
             wrong.push((path(&["text", "features", name]), format!("Font feature `{name}` has the wrong format. Use exactly four characters, with letters and digits only.")));
+        }
+        let ranges: BTreeMap<String, String> = value(registry, &self.file, "text.ranges", None);
+        let mut parts = 0;
+        for (range, family) in &ranges {
+            let family = family.trim();
+            match characters(range) {
+                None => wrong.push((path(&["text", "ranges", range]), format!("Could not read `{range}` in the per-character fonts table. Use a hexadecimal code point like `U+E0A0`, a range like `U+E0A0-U+E0D4` with the lower code point first, or a single character."))),
+                Some(_) if self.missing_fonts.iter().any(|f| f == family) => {
+                    wrong.push((path(&["text", "ranges", range]), format!("Font `{family}` is not installed on this computer, so the characters assigned to it are drawn as usual. Install it or choose another font.")));
+                }
+                Some(own) => parts += own.len(),
+            }
+        }
+        if parts > MOST_RANGES {
+            let most = MOST_RANGES;
+            wrong.push((path(&["text", "ranges"]), format!("The per-character fonts table has more than {most} parts, so the rest are ignored. Combine neighboring parts into one range.")));
         }
         let own: Values = value(registry, &self.file, "input.keys", None);
         let (ours, unbound): (bool, Vec<String>) = (value(registry, &self.file, "input.default_keys", None), value(registry, &self.file, "input.unbound", None));
@@ -255,9 +307,11 @@ impl Store {
 
     /// Settles again after commands or settings came or went with a plugin.
     pub fn refresh(&mut self, registry: &Registry<Handler>) {
-        if let Ok(Gathered { settings, problems, whole: true, .. }) = ori_config::gather(&self.path, &self.text, registry, &self.absent, home().as_deref()) {
+        let gathered = self.counting(&self.text).and_then(|text| ori_config::gather(&self.path, &text, registry, &self.absent, home().as_deref()));
+        if let Ok(Gathered { settings, problems, whole: true, .. }) = gathered {
             (self.file, self.problems) = (settings, problems);
             self.settle(registry);
+            self.dress(registry);
         }
     }
 
@@ -269,6 +323,14 @@ impl Store {
             Err(error) => eprintln!("ori-term: Changes to the settings file will not be detected: {error}. Reload settings manually after editing."),
         }
         self.follow();
+    }
+
+    /// Takes over which fonts for ranges of characters turned out not to be there. Says whether
+    /// that is news, which is told once the settings are settled again.
+    pub fn misses_fonts(&mut self, names: Vec<String>) -> bool {
+        let news = self.missing_fonts != names;
+        self.missing_fonts = names;
+        news
     }
 
     /// The folder that plugins are put in.
@@ -325,13 +387,10 @@ impl Store {
             key_texts: value(registry, &self.file, "input.key_overrides", None),
             status_lines: value(registry, &self.file, "panes.status_line", None),
             sums: value(registry, &self.file, "panes.checksums", None),
+            pictures: value::<usize>(registry, &self.file, "panes.picture_memory", None) << 20,
+            bold_is_bright: value::<Bold>(registry, &self.file, "colors.bold", None) == Bold::Bright,
+            bold_text: value::<Option<String>>(registry, &self.file, "colors.bold_text", None).and_then(|c| ori_theme::color::parse(&c)).map(|c| c.rgb),
         }
-    }
-
-    /// Has a change count that is not to be written yet.
-    pub fn propose(&mut self, change: Change) {
-        self.draft.retain(|c| (&c.id, &c.profile) != (&change.id, &change.profile));
-        self.draft.push(change);
     }
 
     /// The text that the file itself gives a setting there.
@@ -369,8 +428,7 @@ impl Store {
 
     /// The theme of a profile, or of the app without one.
     pub fn theme(&self, profile: Option<&str>) -> &Arc<Theme> {
-        let name = self.scheme_of(profile).2;
-        self.worn.as_ref().filter(|w| w.0 == name).map_or_else(|| &self.themes[&name], |w| &w.1)
+        &self.themes[&self.scheme_of(profile).2]
     }
 
     /// Where a profile has its scheme from, and its name. One that is not in the file has
@@ -404,16 +462,6 @@ impl Store {
         }
     }
 
-    /// Takes back a change that is not to be written, for the one there was before.
-    pub fn take_back(&mut self, id: &str, profile: Option<&str>, before: Option<Change>) {
-        self.draft.retain(|c| (c.id.as_str(), c.profile.as_deref()) != (id, profile));
-        self.draft.extend(before);
-    }
-
-    pub fn drafted(&self, id: &str, profile: Option<&str>) -> Option<&Change> {
-        self.draft.iter().find(|c| (c.id.as_str(), c.profile.as_deref()) == (id, profile))
-    }
-
     /// The first thing wrong with the file, for the status bar.
     pub fn problem(&self) -> Option<String> {
         // Before the plugins were looked at, what is of one of them looks wrong.
@@ -429,6 +477,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ori_render::ori_font::Range;
     use ori_render::text::TextOptions;
     use std::path::Path;
     use crate::commands::registry;
@@ -480,19 +529,106 @@ mod tests {
         let mut store = scratch.store("include = 'other.toml'\nwindow.columns = 80\n");
         assert_eq!((store.now.opening, store.problem()), ((80, 20), None));
         assert_eq!(store.included, std::slice::from_ref(&other));
+        // The same place, which Windows has two ways to write.
+        let named = store.included[0].display().to_string();
         // What was fine a moment ago stays while the file is written.
         std::fs::write(&other, "window.rows = 21\nwindow.").unwrap();
         store.load(&registry);
         assert_eq!(store.now.opening, (80, 20));
-        assert!(store.problem().is_some_and(|p| p.starts_with(other.to_str().unwrap())), "{:?}", store.problem());
+        assert!(store.problem().is_some_and(|p| p.starts_with(&named)), "{:?}", store.problem());
         std::fs::write(&other, "window.rows = 22\nwindow.place = 'nowhere'\n").unwrap();
         store.load(&registry);
         assert_eq!(store.now.opening, (80, 22));
         assert_eq!(store.problems.iter().map(|p| (p.file.as_deref(), p.line)).collect::<Vec<_>>(), [(Some(other.as_path()), 2)]);
         // What the person sets goes into their own file and counts more.
-        store.draft = vec![Change { id: "window.rows".into(), profile: None, value: Some(json!(30)) }];
+        store.tried = Some(Change { id: "window.rows".into(), profile: None, value: Some(json!(30)) });
         store.load(&registry);
         assert_eq!(store.now.opening, (80, 30));
+        store.tried = None;
+        store.load(&registry);
+        assert_eq!(store.now.opening, (80, 22));
+    }
+
+    /// Goes through all that is declared, so that no setting can come that counts by itself.
+    #[test]
+    fn no_setting_counts_before_it_is_saved_and_none_after_it_is_cancelled() {
+        let (registry, scratch) = (registry(), Scratch::new("draft"));
+        let text = "# mine\ntext.size = 20 # large\n[profiles.work.colors]\nscheme = \"Brutal Light\"\n";
+        let mut store = scratch.store(text);
+        let all = |store: &Store| {
+            let values: Vec<Value> = registry.settings().flat_map(|(_, s)| [None, Some("work")].map(|p| store.file.get(s, p).clone())).collect();
+            let panes = [None, Some("work")].map(|p| (format!("{:?}", store.profile(&registry, p)), format!("{:?}", store.rules(&registry, p))));
+            (values, panes, store.said.clone(), store.text.clone(), store.highlights.len())
+        };
+        let (start, before) = (whole(&store), all(&store));
+        let unmoved = |store: &Store, id: &str| {
+            assert!(whole(store) == start && all(store) == before, "{id} counts already");
+            assert_eq!(std::fs::read_to_string(&store.path).unwrap(), text, "{id} is in the file already");
+        };
+        for setting in registry.settings_as_declared() {
+            let profiles: &[Option<&str>] = if setting.scope == ori_core::SettingScope::Profile { &[None, Some("work")] } else { &[None] };
+            for (value, profile) in others(setting).iter().flat_map(|v| profiles.iter().map(move |p| (v, p))) {
+                let change = Change { id: setting.id.clone(), profile: profile.map(String::from), value: Some(value.clone()) };
+                if store.propose(&registry, change).is_err() {
+                    unmoved(&store, &setting.id);
+                    continue;
+                }
+                if store.draft.is_empty() {
+                    continue;
+                }
+                let shown = store.drafted(&registry).unwrap();
+                assert!(shown.file.is_set(&setting.id, *profile) || shown.problem_beside(&store).is_some(), "{} is not shown as changed", setting.id);
+                // What a file that is read again has, and a plugin that comes or goes.
+                store.load(&registry);
+                store.refresh(&registry);
+                unmoved(&store, &setting.id);
+                match store.text_to_save(&registry) {
+                    Ok(changed) => assert_eq!(changed == text, setting.scope == ori_core::SettingScope::Hand, "{}", setting.id),
+                    Err(_) => assert!(shown.problem_beside(&store).is_some(), "{} cannot be saved", setting.id),
+                }
+                unmoved(&store, &setting.id);
+                store.draft.clear();
+                store.load(&registry);
+                unmoved(&store, &setting.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_back_to_what_counts_leaves_nothing_to_save() {
+        let (registry, scratch) = (registry(), Scratch::new("back"));
+        let mut store = scratch.store("text.size = 20\n[profiles.work]\n");
+        let mut left = |id: &str, profile: Option<&str>, value: Option<Value>| {
+            store.propose(&registry, Change { id: id.into(), profile: profile.map(String::from), value }).unwrap();
+            store.draft.len()
+        };
+        assert_eq!((left("text.size", None, Some(json!(21))), left("text.size", None, Some(json!(20)))), (1, 0));
+        assert_eq!((left("text.size", None, None), left("text.size", None, Some(json!(20.0)))), (1, 0));
+        assert_eq!((left("text.ligatures", None, Some(json!(false))), left("text.ligatures", None, Some(json!(true)))), (1, 0));
+        assert_eq!(left("text.ligatures", None, None), 0);
+        // A profile that says the same as all others holds on to it.
+        assert_eq!((left("scrollback.lines", Some("work"), Some(json!(10_000))), left("scrollback.lines", Some("work"), None)), (1, 0));
+    }
+
+    #[test]
+    fn what_cannot_be_saved_whole_is_not_saved_at_all() {
+        let (registry, scratch) = (registry(), Scratch::new("refused"));
+        let mut store = scratch.store("text.size = 20\n");
+        let change = |id: &str, value| Change { id: id.into(), profile: None, value: Some(value) };
+        assert!(store.propose(&registry, change("text.size", json!(9000))).is_err() && store.draft.is_empty());
+        store.propose(&registry, change("text.size", json!(21))).unwrap();
+        assert_eq!(store.text_to_save(&registry).unwrap(), "text.size = 21\n");
+        store.propose(&registry, change("colors.scheme", json!("gone"))).unwrap();
+        assert!(store.text_to_save(&registry).unwrap_err().to_string().contains("gone"));
+        store.withdraw("colors.scheme", None);
+        // Somebody else was at the file: that comes first, and then all can be saved.
+        std::fs::write(&store.path, "text.size = 20\nwindow.rows = 30\n").unwrap();
+        assert!(store.text_to_save(&registry).is_err());
+        store.load(&registry);
+        assert_eq!(store.text_to_save(&registry).unwrap(), "text.size = 21\nwindow.rows = 30\n");
+        std::fs::write(&store.path, "text.size = \n").unwrap();
+        store.load(&registry);
+        assert!(store.text_to_save(&registry).is_err() && store.draft.len() == 1);
     }
 
     #[test]
@@ -529,6 +665,8 @@ mod tests {
             "colors.scheme" | "colors.light_scheme" => vec![json!("Brutal Light"), json!("mine"), json!("none")],
             "app.profile" => vec![json!("work"), json!("none")],
             "text.features" => vec![json!({ "zero": 1 }), json!({ "wrong name": 1 })],
+            "colors.bold_text" => vec![json!("#0a0b0c")],
+            "text.ranges" => vec![json!({ "U+41-U+5A, U+2665": "Hack" }), json!({ "U+5A-U+41": "Hack" })],
             "text.highlights" => vec![json!({ "e": { "pattern": "error", "text": "red" } }), json!({ "e": { "pattern": "(" } })],
             "input.keys" => vec![json!({ "f5": "tab.new" }), json!({ "f5": "no.command" })],
             "input.unbound" => vec![json!(["tab.new"]), json!(["no.command"])],
@@ -603,6 +741,18 @@ mod tests {
     }
 
     #[test]
+    fn the_colours_of_bold_text_reach_the_panes() {
+        let (registry, scratch) = (registry(), Scratch::new("bold"));
+        let of = |text| {
+            let rules = scratch.store(text).rules(&registry, None);
+            (rules.bold_is_bright, rules.bold_text)
+        };
+        assert_eq!(of(""), (false, None));
+        assert_eq!(of("[colors]\nbold = 'bright'\nbold_text = '#0a0B0c'\n"), (true, Some([10, 11, 12])));
+        assert_eq!(of("[colors]\nbold = 'loud'\nbold_text = 'red'\n"), (false, None));
+    }
+
+    #[test]
     fn profiles_and_their_colours() {
         let (registry, scratch) = (registry(), Scratch::new("profiles"));
         let sample: String = (0..16).map(|i| format!("color{i} #{i:x}0{i:x}040\n")).chain(["foreground #202020\nbackground #f0f0e8\n".into()]).collect();
@@ -622,6 +772,27 @@ mod tests {
         let store = scratch.store("app.profile = 'nobody'\n[text.features]\nss01 = 1\nlong_name = 1\n[input]\nunbound = ['tab.nwe']\nkeys.f1 = 'nothing.here'\n");
         assert_eq!(store.problems.iter().map(|p| p.line).collect::<Vec<_>>(), [1, 4, 6, 7]);
         assert_eq!((store.now.profile.clone(), store.now.text.font.features.clone()), (None, vec![(*b"ss01", 1)]));
+    }
+
+    #[test]
+    fn a_font_for_some_characters_that_is_missing_is_told_where_it_is_named() {
+        let (registry, scratch) = (registry(), Scratch::new("ranges"));
+        let mut store = scratch.store("[text.ranges]\n'U+E0A0-U+E0D4, x' = ' Gone '\n'z-a' = 'Hack'\n'-' = ''\n");
+        let lines = |store: &Store| store.problems.iter().map(|p| p.line).collect::<Vec<_>>();
+        assert_eq!(lines(&store), [3]);
+        let range = |from, to| Range { from, to, family: "Gone".into() };
+        assert_eq!(store.now.text.font.ranges, [range('\u{e0a0}', '\u{e0d4}'), range('x', 'x')]);
+        assert!(store.misses_fonts(vec!["Gone".into()]) && !store.misses_fonts(vec!["Gone".into()]));
+        store.load(&registry);
+        assert_eq!(lines(&store), [2, 3]);
+        assert!(store.problem().is_some_and(|p| p.contains("`Gone`")), "{:?}", store.problem());
+        assert!(store.misses_fonts(Vec::new()));
+        store.load(&registry);
+        assert_eq!(lines(&store), [3]);
+        // Too many are told, and as many as there may be count.
+        let many = (0..300).map(|n| format!("U+{:X}", 0x4e00 + n * 2)).collect::<Vec<_>>().join(",");
+        let store = scratch.store(&format!("text.ranges = {{ \"{many}\" = 'Hack' }}\n"));
+        assert_eq!((lines(&store), store.now.text.font.ranges.len()), (vec![1], MOST_RANGES));
     }
 
     #[test]

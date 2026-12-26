@@ -258,6 +258,13 @@ impl Host for Owner {
         self.found().take(number, hear)
     }
 
+    fn join(&self, number: u64, size: Size, watches: bool, hear: HearOn) -> Result<Box<dyn Source>> {
+        if let Some(daemon) = self.older.with(number) {
+            return daemon.join(number, size, watches, hear);
+        }
+        self.found().join(number, size, watches, hear)
+    }
+
     fn yields(&self, wanted: Box<dyn Fn(u64) + Send>) {
         *lock(&self.wanted) = Some(wanted);
         self.found().yields(self.asked());
@@ -272,6 +279,11 @@ impl Host for Owner {
         // Each takes no notice of those it does not have.
         self.found().set_down(windows, programs);
         self.older.set_down(windows, programs);
+    }
+
+    fn let_go(&self) {
+        // Its own daemon stays, as the next program begins there.
+        self.older.let_go();
     }
 
     fn kept(&self) -> Vec<String> {
@@ -311,6 +323,8 @@ mod tests {
         #[test]
         fn another_process() {
             if let Some(socket) = std::env::var_os(SOCKET) {
+                // What runs one test at a time has begun a line with its name, and the word needs its own.
+                println!();
                 ori_daemon::run(Path::new(&socket)).unwrap();
             }
         }

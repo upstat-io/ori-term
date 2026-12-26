@@ -86,7 +86,7 @@ impl Machine {
             machine.put_block(&Arc::new(block), rows, columns, false);
         };
         let usual = keys.s.unwrap_or(1) == 1 && keys.n == 0;
-        if keys.w > 0 && !(usual && takes(&text, self.ambiguous_wide) == Some(keys.w)) {
+        if keys.w > 0 && !(usual && takes(&text, self.ambiguous_wide) == Some(keys.w) && !may_change(&text)) {
             return whole(self, keys.block(&text, keys.w));
         }
         for letter in text.graphemes(true) {
@@ -99,6 +99,8 @@ impl Machine {
                 },
             }
         }
+        // Nor does what comes after it make a letter wider whose width the program gave.
+        self.joinable &= keys.w == 0;
     }
 
     /// Writes a block or a part of one at the cursor. A part goes just there, whatever there
@@ -194,6 +196,12 @@ fn takes(text: &str, wide: bool) -> Option<u8> {
     let mut chars = text.chars();
     let first = columns_of_letter(chars.next()?.encode_utf8(&mut [0; 4]), wide);
     (first > 0 && columns_of_letter(text, wide) == first && chars.all(|c| columns(c) == 0)).then_some(first as u8)
+}
+
+/// Whether a selector that comes later would make a letter wider or narrower.
+fn may_change(letter: &str) -> bool {
+    let columns = |end: &str| columns_of_letter(&format!("{letter}{end}"), false);
+    ["\u{fe0e}", "\u{fe0f}"].iter().any(|selector| columns(selector) != columns(""))
 }
 
 #[cfg(test)]

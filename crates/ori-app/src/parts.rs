@@ -4,7 +4,7 @@
 use crate::app::App;
 use crate::commands::{self, Part};
 use crate::timers::Timer;
-use crate::{closing, control, dropdown, dropping, events, files, finding, flags, floats, fonts, highlights, hosts, installed, layouts, marks, menu, modes, notices, offering, opening, overlay, panecare, picking, plugins, restore, scrolledit, selecting, sending, settings, themes, tmux, views, workspace};
+use crate::{closing, control, dropdown, dropping, events, files, finding, flags, floats, fonts, highlights, hosts, installed, layouts, marks, menu, modes, notices, offering, opening, overlay, panecare, picking, plugins, restore, scrolledit, selecting, sending, settings, several, tabcolor, themes, tmux, views, workspace};
 use crate::{clipboard, transfer, updates};
 
 /// Signs stand in the status bar in this order.
@@ -18,6 +18,7 @@ pub static PARTS: &[Part] = &[
         ..Part::NONE
     },
     Part { commands: workspace::commands, ..Part::NONE },
+    Part { commands: tabcolor::commands, ..Part::NONE },
     Part {
         commands: control::commands,
         timers: &[Timer { due: |app| app.outside.until, act: App::end_sign }],
@@ -33,6 +34,7 @@ pub static PARTS: &[Part] = &[
     Part { commands: fonts::commands, ..Part::NONE },
     Part { commands: closing::commands, timers: &[Timer { due: |app| app.shut.due(), act: App::end_closed }], ..Part::NONE },
     Part { commands: sending::commands, ..Part::NONE },
+    Part { commands: several::commands, sign: Some(App::several_sign), ..Part::NONE },
     Part { commands: clipboard::asking::commands, sign: Some(App::clipboard_sign), ..Part::NONE },
     Part {
         commands: transfer::asking::commands,

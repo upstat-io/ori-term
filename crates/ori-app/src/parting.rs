@@ -24,9 +24,18 @@ pub struct Parting {
     held: Vec<Happened>,
 }
 
+/// Takes a window from the screen while its picture is still there. Windows fades it out, and
+/// a window whose picture went first is black until then. The last ones would even stay until
+/// the app is gone, as nobody hears any more that they are to be destroyed.
+pub fn fade(window: &Window) {
+    if cfg!(windows) {
+        window.handle.set_visible(false);
+    }
+}
+
 impl Parting {
     pub fn close(&mut self, windows: impl Iterator<Item = Window>) {
-        self.leaving.extend(windows);
+        self.leaving.extend(windows.inspect(fade));
     }
 
     /// What can be seen to now, or nothing if it has to wait.

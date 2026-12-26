@@ -1,9 +1,11 @@
 //! The daemon of Windows as a real process, and windows that are killed.
 #![cfg(windows)]
 
+mod ends;
+
 use ori_daemon::Daemon;
 use ori_pty::windows::pipe;
-use ori_pty::{Host, Sink, Size, Source, Spec, State, Writer};
+use ori_pty::{Clears, Host, Sink, Size, Source, Spec, State, Writer};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,18 +31,33 @@ fn another_process() {
         let mut all = std::fs::OpenOptions::new().create(true).append(true).open(socket.with_file_name(NUMBERS)).unwrap();
         writeln!(all, "{}", std::process::id()).unwrap();
         drop(all);
+        // What runs one test at a time has begun a line with its name, and the word needs its own.
+        println!();
         ori_daemon::run(&socket).unwrap();
+    } else if role == "filling" {
+        fill();
     } else {
         // Reads a little of a job, and then nothing more until it is killed.
         let daemon = Daemon::connect(&socket, || again("daemon", &socket)).unwrap();
         let (job, enough) = match role.to_str() {
             Some("quiet") => ("echo on show& set /p x=".to_string(), "on show"),
+            Some("fills") => (String::new(), "drawn at 24"),
             _ => (format!("(for /L %i in (1,1,{LAST}) do @echo n%i.)& echo end& more"), "n50."),
         };
         let seen = socket.with_file_name("seen");
         let (told, enough_seen) = channel();
         daemon.keep("two tabs");
-        let shell = daemon.start(&cmd(&job), SIZE, Box::new(move |writer| Box::new(Once { seen, enough, all: Vec::new(), writer, told }))).unwrap();
+        let mut spec = cmd(&job);
+        match role.to_str() {
+            Some("quiet") => spec.systems_console = true,
+            Some("fills") => {
+                let own = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+                spec.command = [&own, "--exact", "another_process", "--nocapture"].map(String::from).into();
+                spec.environment = [(ROLE.into(), Some("filling".into()))].into();
+            }
+            _ => {}
+        }
+        let shell = daemon.start(&spec, SIZE, Box::new(move |writer| Box::new(Once { seen, enough, all: Vec::new(), writer, told }))).unwrap();
         let mut set = screen(&[]);
         set.advance(b"\x1b[?1002h\x1b[>1u");
         shell.note(&set.manner());
@@ -48,6 +65,33 @@ fn another_process() {
         println!("seen");
         loop {
             std::thread::park();
+        }
+    }
+}
+
+/// A program that fills the screen, and draws it whenever its console says that it has another size.
+fn fill() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        fn SetConsoleMode(console: *mut std::ffi::c_void, mode: u32) -> i32;
+        fn ReadConsoleInputW(console: *mut std::ffi::c_void, records: *mut [u16; 10], room: u32, read: *mut u32) -> i32;
+    }
+    const INPUT: u32 = -10_i32 as u32;
+    const TELL_OF_SIZES: u32 = 8;
+    const SIZE: u16 = 4;
+    // SAFETY: the console is there for as long as this runs. A record has 20 bytes, and there is
+    // room for the one.
+    unsafe {
+        let from = GetStdHandle(INPUT);
+        assert_ne!(SetConsoleMode(from, TELL_OF_SIZES), 0);
+        println!("drawn at 24");
+        let (mut record, mut read) = ([0; 10], 0);
+        while ReadConsoleInputW(from, &mut record, 1, &mut read) != 0 {
+            // What it is, and for a size the columns and rows.
+            if let [SIZE, _, _, rows, ..] = record {
+                println!("drawn again at {rows}");
+            }
         }
     }
 }
@@ -77,10 +121,13 @@ impl Sink for Once {
     fn exited(&mut self, _: u32) {}
 }
 
-/// The console begins with asking where the cursor is, and waits for that.
+/// The console begins with asking where the cursor is and, if it is the newer one, what this is.
+/// It waits for that.
 fn greet(bytes: &[u8], writer: &Writer) {
-    if bytes.windows(4).any(|w| w == b"\x1b[6n") {
-        writer.answer(b"\x1b[1;1R".to_vec());
+    for (asked, answer) in [(&b"\x1b[6n"[..], &b"\x1b[1;1R"[..]), (b"\x1b[c", b"\x1b[?62c")] {
+        if bytes.windows(asked.len()).any(|w| w == asked) {
+            writer.answer(answer.to_vec());
+        }
     }
 }
 
@@ -88,6 +135,18 @@ fn again(role: &str, socket: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(["--exact", "another_process", "--nocapture"]).env(ROLE, role).env(SOCKET, socket);
     command
+}
+
+/// Whether the newer console lies beside this program. Its files are not among the sources, so
+/// whoever only has those has none. With `ORI_TEST_NEWER_CONSOLE` set it has to be there.
+fn has_newer_console() -> bool {
+    let there = std::env::current_exe().unwrap().with_file_name("console").is_dir();
+    if !there {
+        assert!(std::env::var_os("ORI_TEST_NEWER_CONSOLE").is_none(), "the newer console does not lie beside this program");
+        // Straight to it, or it is only shown where a test fails.
+        let _ = writeln!(std::io::stderr(), "no newer console beside this program; only that of the system is tried");
+    }
+    there
 }
 
 /// A folder that goes with the test, beside this program, as it runs where nothing else of the
@@ -146,6 +205,9 @@ impl Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            ends::end_all(self.socket());
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -276,8 +338,11 @@ fn how_a_shell_ended_is_told_and_the_daemon_goes_with_the_last() {
         assert!(seen.contains("last words"), "{seen:?}");
         assert_eq!(ended, code);
     }
+    for systems_console in [true, false].into_iter().filter(|systems| *systems || has_newer_console()) {
+        let (one, _heard) = start(&daemon, &Spec { systems_console, ..cmd("more") });
+        assert_eq!(one.redraws(), systems_console, "the window is not told which console it is");
+    }
     let (two, _heard) = start(&daemon, &cmd("more"));
-    assert!(two.redraws(), "lines that left the screen would be painted over once it grows");
     assert_eq!(daemon.list().unwrap().0.iter().map(|s| s.held).collect::<Vec<_>>(), [true]);
     drop(two);
     assert_eq!(daemon.list().unwrap().0, []);
@@ -376,6 +441,183 @@ fn how_a_terminal_was_set_and_what_it_showed_is_known_after_its_window_died() {
     // The console has it still, and shows it once more.
     until_shown(&mut next, &heard, "on show");
     drop((kept, daemon));
+    place.until_over();
+}
+
+/// The newer console draws nothing by itself, so the program is told of a size, as elsewhere.
+#[test]
+fn a_program_that_fills_the_screen_draws_it_for_the_next_window() {
+    if !has_newer_console() {
+        return;
+    }
+    let place = Place::new("fills");
+    let daemon = place.connect();
+    place.killed("fills");
+    while daemon.left().is_empty() {
+        std::thread::yield_now();
+    }
+    let (kept, before, heard) = take_up(&daemon);
+    assert!(!kept.redraws());
+    let mut next = screen(&before);
+    until_shown(&mut next, &heard, "drawn again at 24");
+    drop((kept, daemon));
+    place.until_over();
+}
+
+/// Everything is sent on, and questions are answered by the terminal of the test.
+struct Hears(Sender<Vec<u8>>);
+
+impl Sink for Hears {
+    fn output(&mut self, bytes: &[u8]) {
+        let _ = self.0.send(bytes.into());
+    }
+    fn exited(&mut self, _: u32) {}
+}
+
+/// A shell with the terminal that shows it.
+struct Shown {
+    running: Box<dyn Source>,
+    heard: Receiver<Vec<u8>>,
+    screen: ori_vt::Terminal,
+}
+
+impl Shown {
+    fn new(daemon: &Daemon, command: &str) -> Self {
+        let (sender, heard) = channel();
+        let spec = Spec { command: command.split(' ').map(String::from).collect(), ..Spec::default() };
+        let running = daemon.start(&spec, SIZE, Box::new(|_| Box::new(Hears(sender)))).unwrap();
+        Self { running, heard, screen: screen(&[]) }
+    }
+
+    /// Reads on until that is there. Before each piece is shown, `first` may do something.
+    fn until(&mut self, what: &str, first: &mut dyn FnMut(&mut Self), done: &dyn Fn(&str) -> bool) {
+        while !done(&text(&self.screen)) {
+            let bytes = self.heard.recv_timeout(LIMIT).unwrap_or_else(|_| panic!("no {what}: {}", text(&self.screen)));
+            first(self);
+            self.screen.advance(&bytes);
+            let replies = self.screen.take_replies();
+            if !replies.is_empty() {
+                self.running.writer().answer(replies);
+            }
+        }
+    }
+
+    fn until_prompt(&mut self) {
+        self.until("prompt", &mut |_| (), &at_prompt);
+    }
+
+    /// As the app does it.
+    fn clear(&mut self) {
+        assert_eq!(self.running.clears(), Clears::Around);
+        self.screen.clear_to_row();
+        assert!(self.running.clear(true));
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let all = text(&self.screen);
+        let all: Vec<_> = all.lines().map(|l| l.trim_end().to_string()).collect();
+        all[..all.iter().rposition(|l| !l.is_empty()).map_or(0, |n| n + 1)].to_vec()
+    }
+}
+
+fn at_prompt(text: &str) -> bool {
+    text.trim_end().ends_with('>')
+}
+
+/// Clears again and again while `cmd` prints without a pause, and then goes on at its prompt.
+/// Where the output is ahead of the terminal, console and terminal clear at different places in it.
+#[test]
+fn what_is_printed_while_a_screen_is_cleared_is_there_once() {
+    if !has_newer_console() {
+        return;
+    }
+    let place = Place::new("cleared-flood");
+    let daemon = place.connect();
+    let mut shell = Shown::new(&daemon, "cmd.exe /d /k prompt $G");
+    shell.until_prompt();
+    shell.running.writer().write(format!("for /L %i in (1,1,{LAST}) do @echo n%i.\r"));
+    // What was cleared is seen before that.
+    let (mut before, mut cleared) = (Vec::new(), 0);
+    let mut clear = |shell: &mut Shown| {
+        if cleared < 20 && text(&shell.screen).contains("n3.") | (cleared > 0) {
+            cleared += 1;
+            before.extend(numbers(&text(&shell.screen)));
+            let row = shell.screen.cursor().row;
+            let kept = numbers(&(shell.screen.grid().row(row).text(0..80) + "\n"));
+            before.retain(|n| !kept.contains(n));
+            shell.clear();
+        }
+    };
+    shell.until("end", &mut clear, &|text| text.contains(&format!("n{LAST}.")) && at_prompt(text));
+    shell.running.writer().write("echo behind\r");
+    shell.until("answer", &mut |_| (), &|text| text.lines().any(|l| l.trim() == "behind") && at_prompt(text));
+    assert_eq!(cleared, 20);
+    before.extend(numbers(&text(&shell.screen)));
+    assert_eq!(before, (1..=LAST).collect::<Vec<_>>());
+    let end: Vec<_> = shell.lines().into_iter().filter(|l| !l.is_empty()).rev().take(4).collect();
+    assert_eq!(end, [">", "behind", ">echo behind", &format!("n{LAST}.")]);
+    drop((shell, daemon));
+    place.until_over();
+}
+
+/// The editor of lines remembers the row where the line began.
+#[test]
+fn a_line_that_is_being_typed_goes_on_in_the_first_row() {
+    if !has_newer_console() {
+        return;
+    }
+    let place = Place::new("cleared-line");
+    let daemon = place.connect();
+    for begun in ["", "echo be"] {
+        let mut shell = Shown::new(&daemon, "cmd.exe /d /k prompt $G");
+        shell.until_prompt();
+        shell.running.writer().write("echo first\r");
+        shell.until("answer", &mut |_| (), &|text| text.lines().any(|l| l.trim() == "first") && at_prompt(text));
+        shell.running.writer().write(begun);
+        shell.until("line", &mut |_| (), &|text| text.trim_end().ends_with(&format!(">{begun}")));
+        shell.clear();
+        // What is typed goes to the console by another way than this, and could come first.
+        daemon.list().unwrap();
+        shell.running.writer().write("echo behind".strip_prefix(begun).unwrap());
+        shell.until("rest", &mut |_| (), &|text| text.contains("hind"));
+        shell.running.writer().write("\r");
+        shell.until("answer", &mut |_| (), &|text| text.lines().any(|l| l.trim() == "behind") && at_prompt(text));
+        assert_eq!(shell.lines(), [">echo behind", "behind", "", ">"], "{begun:?}");
+    }
+    drop(daemon);
+    place.until_over();
+}
+
+/// Its programs put the cursor where they think that they are, and fail if that place is gone.
+#[test]
+fn a_console_in_which_something_else_than_cmd_runs_is_not_cleared() {
+    let place = Place::new("not-cleared");
+    let daemon = place.connect();
+    let mut shell = Shown::new(&daemon, "powershell.exe -NoLogo -NoProfile");
+    shell.until_prompt();
+    shell.running.writer().write("echo be");
+    shell.until("line", &mut |_| (), &|text| text.trim_end().ends_with("echo be"));
+    assert_eq!(shell.running.clears(), Clears::Nothing);
+    assert!(!shell.running.clear(true) && shell.running.clear(false));
+    daemon.list().unwrap();
+    shell.running.writer().write("hind\r");
+    shell.until("answer", &mut |_| (), &|text| text.lines().any(|l| l.trim() == "behind") && at_prompt(text));
+    let lines = shell.lines();
+    assert!(lines.len() == 3 && lines[0].ends_with("> echo behind") && lines[1] == "behind", "{lines:?}");
+    drop(shell);
+    // It counts as well what was started from there.
+    let mut shell = Shown::new(&daemon, "cmd.exe /d /k prompt $G");
+    shell.until_prompt();
+    if has_newer_console() {
+        assert_eq!(shell.running.clears(), Clears::Around);
+    }
+    shell.running.writer().write("powershell -NoLogo -NoProfile\r");
+    shell.until("other prompt", &mut |_| (), &|text| text.lines().any(|l| l.starts_with("PS ")) && at_prompt(text));
+    assert_eq!(shell.running.clears(), Clears::Nothing);
+    let (systems, _heard) = start(&daemon, &Spec { systems_console: true, ..cmd("more") });
+    assert_eq!(systems.clears(), Clears::Nothing);
+    assert!(!systems.clear(true) && systems.clear(false));
+    drop((shell, systems, daemon));
     place.until_over();
 }
 

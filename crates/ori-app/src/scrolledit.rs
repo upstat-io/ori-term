@@ -249,6 +249,11 @@ impl Edited {
         }
     }
 
+    /// The program that runs in place of another one gets its file.
+    pub fn passes(&mut self, from: ContentId, to: ContentId) {
+        self.panes.iter_mut().filter(|p| p.0 == from).for_each(|p| p.0 = to);
+    }
+
     /// The program of a pane runs on without us, and needs its file.
     pub fn let_go(&mut self, content: ContentId) {
         self.panes.retain(|p| p.0 != content);
@@ -506,6 +511,12 @@ mod tests {
             forget(&path);
         }
         assert!(paths[3].exists());
+        // One that starts anew in its pane finds it, and has it alone.
+        edited.panes.push((ContentId(5), paths[3].clone(), None));
+        edited.passes(ContentId(5), ContentId(6));
+        edited.tidy(|c| c == ContentId(6));
+        assert!(paths[3].exists() && edited.is_in(ContentId(6)) && !edited.is_in(ContentId(5)));
+        edited.let_go(ContentId(6));
         // What the editor put beside it goes too.
         edited.panes.push((ContentId(7), paths[3].clone(), None));
         std::fs::write(paths[3].with_file_name(".scrollback.txt.swp"), "text").unwrap();

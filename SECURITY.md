@@ -1,12 +1,12 @@
 # Security
 
-## Vulnerability reports
+## Vulnerability reporting
 
-Report a vulnerability privately through GitHub's form below, not in a public issue. Only the project maintainers can read the report. It helps to include the version from `ori-term --version`, the system, and what a program has to print or do.
+Report a vulnerability through GitHub's private form below, not in a public issue. Only the maintainers of ori-term can read the report. It helps to include the version from `ori-term --version`, the operating system, and what a program must print or do.
 
-[Report a vulnerability on GitHub](https://github.com/upstat-io/ori-term/security/advisories/new)
+[Private vulnerability report form](https://github.com/upstat-io/ori-term/security/advisories/new)
 
-## Rules the code keeps
+## Security rules
 
 Everything a program prints is untrusted: it may be a remote host, a log file or
 a file name. These rules come from the security holes other terminals had, from

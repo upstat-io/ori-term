@@ -195,6 +195,7 @@ impl Talk {
                     self.lines = lines;
                     return None;
                 }
+                Found::Aside(taken) => rest = &rest[taken..],
                 Found::Line(line, taken) => {
                     rest = &rest[taken..];
                     self.line(line, hear);
@@ -208,6 +209,17 @@ impl Talk {
         // It said that it ends, and that is all that is still to come of it.
         let whole = [lines.rest(), rest.to_vec()].concat();
         Some(whole.strip_prefix(b"\x1b\\").map_or(whole.clone(), <[u8]>::to_vec))
+    }
+
+    /// Tells that a console stands between tmux and us that asks where the cursor is, and where
+    /// it stands. See [`Talk::take_answer`].
+    pub fn between(&mut self, cursor: (usize, usize)) {
+        self.lines.between(cursor);
+    }
+
+    /// What that console is to be told now, whether tmux is there or not.
+    pub fn take_answer(&mut self) -> Vec<u8> {
+        self.lines.answer()
     }
 
     /// What is to be sent now.

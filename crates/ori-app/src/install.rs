@@ -35,6 +35,8 @@ pub fn origin(directory: &Path) -> Option<Origin> {
     serde_json::from_value(ori_config::table(&text, &schema()).ok()?.into()).ok()
 }
 
+const MISSING: &str = "Could not find git, which is needed to download plugins. Install git and try again.";
+
 fn git(arguments: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
     // Files stay as they were written, a link is a file that names its goal, and what
@@ -49,13 +51,17 @@ fn git(arguments: &[&str]) -> Result<String, String> {
     ori_pty::as_before(&mut command);
     system::silence(&mut command);
     let done = command.output().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "Could not find git, which is needed to download plugins. Install git and try again.".to_string(),
+        std::io::ErrorKind::NotFound => MISSING.to_string(),
         _ => format!("git: {e}"),
     })?;
     if done.status.success() {
         return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
     }
     let said = String::from_utf8_lossy(&done.stderr);
+    // A Mac without git has a program of that name, which offers to fetch it.
+    if cfg!(target_os = "macos") && said.contains("xcode-select") {
+        return Err(MISSING.into());
+    }
     let why = said.lines().rev().find(|l| l.starts_with("fatal:") || l.starts_with("error:")).or_else(|| said.lines().last());
     Err(format!("git: {}", why.unwrap_or("Git failed without giving a reason. Try again.").trim_start_matches("fatal: ")))
 }
@@ -302,10 +308,22 @@ mod tests {
         }
     }
 
+    /// A new Mac has none, and says so. Elsewhere a test without it fails.
+    fn lacks_git() -> bool {
+        let lacks = cfg!(target_os = "macos") && git(&["--version"]).is_err_and(|why| why == MISSING);
+        if lacks {
+            eprintln!("skipped: this Mac has no git");
+        }
+        lacks
+    }
+
     const GOOD: &str = "version = \"1\"\napi = 1\n";
 
     #[test]
     fn a_trial_whose_repository_is_gone_touches_none_around_it() {
+        if lacks_git() {
+            return;
+        }
         let s = Stage::new("gone");
         std::fs::remove_dir_all(Path::new(&s.repository).join(".git")).unwrap();
         // Only asked, so that nothing is written should it reach one after all.
@@ -314,6 +332,9 @@ mod tests {
 
     #[test]
     fn a_plugin_is_fetched_updated_when_asked_and_removed() {
+        if lacks_git() {
+            return;
+        }
         let s = Stage::new("whole");
         s.release(GOOD, "v1.9.0");
         assert_eq!(install(&s.folder, &s.repository).unwrap(), "clock");
@@ -332,6 +353,9 @@ mod tests {
 
     #[test]
     fn what_someone_changed_or_made_is_left_alone() {
+        if lacks_git() {
+            return;
+        }
         let s = Stage::new("changed");
         s.release(GOOD, "v1.0.0");
         install(&s.folder, &s.repository).unwrap();
@@ -347,6 +371,9 @@ mod tests {
 
     #[test]
     fn a_version_that_is_no_plugin_changes_nothing() {
+        if lacks_git() {
+            return;
+        }
         let s = Stage::new("broken");
         s.release("version = \"1\"\napi = 999\n", "");
         assert!(install(&s.folder, &s.repository).unwrap_err().contains("newer version of the app"));

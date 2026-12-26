@@ -17,6 +17,7 @@ use crate::offering::Offer;
 use crate::pane::Begin;
 use crate::settings::Restore;
 use crate::system;
+use crate::theme::tab_color;
 use crate::tmux::Tie;
 use crate::window::Window;
 use crate::workspace::clean;
@@ -80,6 +81,16 @@ pub struct Was {
     /// How much larger its text was than that of its window.
     #[serde(skip_serializing_if = "is_none")]
     pub text_steps: f32,
+    /// Others showed the same program. Without this, one that is written down twice is a mistake.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub beside: bool,
+    /// The colour that the person gave its tab, if it is the first there. It is kept here since
+    /// versions that do not know it pass over it, while one in the tab would cost them all tabs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_color: Option<String>,
+    /// It took no typing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub watches: bool,
     /// It talked with tmux, whose windows were shown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub tmux: bool,
@@ -364,7 +375,7 @@ fn with_all(kept: Option<Kept>, left: &[u64]) -> Option<Kept> {
             if was.host.is_some() {
                 return was;
             }
-            let shell = was.shell.filter(|s| left.contains(s) && !known.contains(s));
+            let shell = was.shell.filter(|s| left.contains(s) && (was.beside || !known.contains(s)));
             known.extend(shell);
             Was { shell, ..was }
         });
@@ -427,7 +438,7 @@ impl App {
             return was.clone();
         }
         let Some(console) = self.consoles.get(&content) else { return Was::default() };
-        Was { tmux: matches!(console.tmux, Some(Tie::Gateway { .. })), directory: console.whereabouts(), profile: console.profile.clone(), title: console.title().into(), command: self.work_of(console), text_steps: console.steps, with: self.chosen_shell(console), run: false, text: None, shell: console.pane.number(), host: self.hosts.of(content).map(String::from), typed: Vec::new() }
+        Was { tab_color: None, beside: console.pane.common().is_some(), watches: console.pane.watches(), tmux: matches!(console.tmux, Some(Tie::Gateway { .. })), directory: console.whereabouts(), profile: console.profile.clone(), title: console.title().into(), command: self.work_of(console), text_steps: console.steps, with: self.chosen_shell(console), run: false, text: None, shell: console.pane.number(), host: self.hosts.of(content).map(String::from), typed: Vec::new() }
     }
 
     /// What was opened with a pane instead of a shell, or runs at its prompt.
@@ -455,8 +466,10 @@ impl App {
         let mut session = SavedSession::from(&own);
         let mut all = own.windows().iter();
         session.windows.retain(|_| all.next().is_some_and(|w| meant(w.id())));
+        let colored = |t: &ori_mux::Tab| Some((t.panes().first()?.content, t.color()?.to_string()));
+        let colors: HashMap<_, _> = windows.iter().flat_map(|w| w.tabs()).filter_map(colored).collect();
         // What ran once because a file said so does not do so again by itself.
-        Kept { ended: None, session: session.map(|content| Was { run: false, text: self.keeper.texts.of(content), ..self.was(content) }), looks: windows.into_iter().map(look).collect() }
+        Kept { ended: None, session: session.map(|content| Was { run: false, text: self.keeper.texts.of(content), tab_color: colors.get(&content).cloned(), ..self.was(content) }), looks: windows.into_iter().map(look).collect() }
     }
 
     /// How all are that a start brings back. The one that drops down waits for its key.
@@ -649,11 +662,24 @@ impl App {
         Ok(new)
     }
 
+    /// Gives tabs that were opened from a file the colours that it has for them.
+    fn color_again(&mut self) {
+        let said: Vec<_> = self.asleep.iter_mut().filter_map(|(content, was)| Some((*content, was.tab_color.take()?))).collect();
+        for (content, color) in said {
+            let tab = self.session.panes().find(|(p, _)| p.content == content).map(|(_, spot)| spot.tab);
+            // The file may be someone else's.
+            if let Some((tab, color)) = tab.zip(tab_color(&color)) {
+                let _ = self.session.color_tab(tab, Some(color));
+            }
+        }
+    }
+
     /// Starts the shells of panes that have come into sight.
     pub fn wake_shown(&mut self, event_loop: &ActiveEventLoop) {
         if self.asleep.is_empty() {
             return;
         }
+        self.color_again();
         let mut shown = Vec::new();
         for window in self.session.windows() {
             let Some(own) = self.windows.iter().find(|w| w.id == window.id()) else { continue };
@@ -684,6 +710,7 @@ impl App {
                     if let Some(console) = self.consoles.get_mut(&content) {
                         console.taken_up(was.title);
                         console.steps = was.text_steps;
+                        console.pane.watch(was.watches);
                     }
                     if let Some(command) = edits {
                         self.edited.take_up(content, &command, self.settings.state());
@@ -775,6 +802,13 @@ impl App {
         self.keeper.folders.extend(heard.into_iter().map(|(folder, answer)| (folder, Some(answer))));
         self.settle(event_loop);
         self.keeper.folders.retain(|_, answer| answer.is_none());
+    }
+
+    /// Has a window that is about to be made look like another, but for its place.
+    pub fn looks_like(&mut self, new: WindowId, other: WindowId) {
+        let Some(other) = self.windows.iter().find(|w| w.id == other) else { return };
+        let look = Look { place: None, full_screen: false, ..Look::of(other, self.settings.now.text_size) };
+        self.keeper.looks.insert(new, look);
     }
 
     /// The look a window is opened with, if it had one before.
@@ -920,6 +954,10 @@ mod tests {
             all
         };
         assert_eq!(places(Some(twice), &[1, 3]), [Some(1), None, None, Some(3)]);
+        // Two that showed the same do so again.
+        let beside = |shell| SavedTab { root: SavedNode::Pane(Was { beside: true, ..was(shell) }), ..tab(None) };
+        let both = Kept { ended: None, session: SavedSession { windows: vec![SavedWindow { tabs: vec![beside(Some(1)), beside(Some(1)), beside(Some(2))], recent: vec![] }] }, looks: vec![] };
+        assert_eq!(places(Some(both), &[1]), [Some(1), Some(1), None]);
         assert_eq!(places(None, &[3, 4]), [Some(3), Some(4)]);
         assert!(places(None, &[]).is_empty());
     }
@@ -1152,5 +1190,35 @@ mod tests {
     fn a_command_is_typed_as_one_would() {
         let words = |w: &[&str]| typed(&w.iter().map(|w| w.to_string()).collect::<Vec<_>>());
         assert_eq!(words(&["vim", "src/a.rs", "it's $HOME", ""]), r"vim src/a.rs 'it'\''s $HOME' ''");
+    }
+
+    /// What versions up to 0.9.1 knew of a tab and a pane, and how strict they were with each.
+    mod before_colors {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct Tab {
+            pub pane: Pane,
+            pub recent: Vec<usize>,
+            pub zoomed: bool,
+        }
+
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        pub struct Pane {
+            pub title: String,
+        }
+    }
+
+    #[test]
+    fn a_version_that_knows_no_colours_of_tabs_still_reads_the_tabs() {
+        let was = Was { title: "a".into(), tab_color: Some("red".into()), ..Was::default() };
+        let tab = SavedTab { root: SavedNode::Pane(was.clone()), floats: vec![], recent: vec![0], zoomed: false, name: None, names: vec![] };
+        let text = serde_json::to_string(&tab).unwrap();
+        assert!(text.contains(r#""tab_color":"red""#), "{text}");
+        let old: before_colors::Tab = serde_json::from_str(&text).unwrap();
+        assert_eq!((old.pane.title.as_str(), old.recent.len(), old.zoomed), ("a", 1, false));
+        assert_eq!(serde_json::from_str::<SavedTab<Was>>(&text).unwrap(), tab);
+        // Without a colour nothing is written of it.
+        assert!(!serde_json::to_string(&Was { tab_color: None, ..was }).unwrap().contains("color"));
     }
 }

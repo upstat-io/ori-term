@@ -285,7 +285,7 @@ impl Session {
             let place = Room::new((float.width, float.height), (float.x, float.y));
             floats.push(Float { id: FloatId(self.fresh_id()), root, room: place, hidden: float.hidden, full: float.zoomed, name: float.name });
         }
-        let mut tab = Tab { id: TabId(self.fresh_id()), root, floats, zoomed: saved.zoomed, recent: Vec::new(), name: saved.name.map(Name::Given), names: Vec::new(), sizes: None };
+        let mut tab = Tab { id: TabId(self.fresh_id()), root, floats, zoomed: saved.zoomed, recent: Vec::new(), name: saved.name.map(Name::Given), color: None, names: Vec::new(), sizes: None };
         let panes: Vec<_> = tab.panes().iter().map(|p| p.id).collect();
         // A name too many is no reason to refuse the rest.
         for (at, name) in saved.names {

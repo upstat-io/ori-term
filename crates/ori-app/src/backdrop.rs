@@ -163,8 +163,13 @@ impl App {
 }
 
 impl Window {
-    fn wants_through(&self) -> bool {
+    pub fn wants_through(&self) -> bool {
         !self.solid && self.style.opacity < u8::MAX
+    }
+
+    /// Whether the desktop has said that it does not blur, which is wanted here.
+    pub fn is_refused_blur(&self) -> bool {
+        self.wants_through() && self.style.blur && self.blur.is_none()
     }
 
     /// How much the plain ground of a pane covers, of 255. Without the GPU, and on desktops

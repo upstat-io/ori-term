@@ -95,6 +95,9 @@ impl Stage {
 
 #[test]
 fn a_soft_font_fills_its_cells_as_a_full_block_does() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         let mut soft = Stage::new(size, (2, 8), &format!("{FONT}a{SOFT}!!!{PLAIN}b\r\n\x1b[31m{SOFT}!!"));
         let mut blocks = Stage::new(size, (2, 8), "a███b\r\n\x1b[31m██");
@@ -108,6 +111,9 @@ fn a_soft_font_fills_its_cells_as_a_full_block_does() {
 
 #[test]
 fn colours_follow_the_text_or_are_its_own() {
+    if alone::is_missing() {
+        return;
+    }
     let output = [full(0x100000, "", "fg"), full(0x100001, "", "#ff0000"), "\x1b[34m\u{100000}\u{100001}\x1b[7m\u{100000}\u{100001}\x1b[m\u{100000} \x1b[8m\u{100000}".to_owned()].concat();
     let mut stage = Stage::new(16.0, (1, 8), &output);
     let shot = stage.plain();
@@ -125,6 +131,9 @@ fn colours_follow_the_text_or_are_its_own() {
 
 #[test]
 fn what_was_printed_stays_when_another_is_loaded() {
+    if alone::is_missing() {
+        return;
+    }
     let mut stage = Stage::new(16.0, (4, 4), &format!("{}{FONT}$ \u{100000}{SOFT}!{PLAIN}\r\n", full(0x100000, "", "#ff0000")));
     let before = stage.plain();
     assert_eq!(stage.row(&before, 0)[2..], [RED, INK]);
@@ -139,6 +148,9 @@ fn what_was_printed_stays_when_another_is_loaded() {
 
 #[test]
 fn one_made_for_two_cells_never_covers_what_stands_there() {
+    if alone::is_missing() {
+        return;
+    }
     let wide = full(0x100000, "width=2", "#ff0000");
     let mut stage = Stage::new(16.0, (1, 9), &format!("{wide}\u{100000} \u{100000}█\u{100000}\u{100000} █\u{100000}"));
     let shot = stage.plain();
@@ -154,6 +166,9 @@ fn kinds() -> String {
 
 #[test]
 fn card_and_processor_agree_on_every_kind() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         let mut stage = Stage::new(size, (1, 16), &kinds());
         let bare = stage.plain();
@@ -170,6 +185,9 @@ fn card_and_processor_agree_on_every_kind() {
 
 #[test]
 fn large_lines_have_them_as_large_as_their_letters() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         let mut halves = Stage::new(size, (2, 32), &format!("\x1b#3{}\r\n\x1b#4{}", kinds(), kinds()));
         let mut whole = Stage::new(size, (1, 16), &kinds());

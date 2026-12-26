@@ -79,6 +79,9 @@ fn mark(line: u64, columns: Range<usize>) -> Mark {
 
 #[test]
 fn two_halves_make_a_line_of_letters_twice_as_large() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         let mut halves = Stage::new(size, (2, 56), &format!("\x1b#3{KINDS}\r\n\x1b#4{KINDS}"));
         // An ordinary line in cells of that size.
@@ -102,6 +105,9 @@ fn two_halves_make_a_line_of_letters_twice_as_large() {
 
 #[test]
 fn a_wide_line_has_letters_as_high_as_any() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         let mut s = Stage::new(size, (2, 16), "HgÄ漢\x1b[3mk\x1b[m\r\n\x1b#6HgÄ漢\x1b[3mk\x1b[m");
         let shot = s.plain();
@@ -117,6 +123,9 @@ fn a_wide_line_has_letters_as_high_as_any() {
 
 #[test]
 fn an_emoji_keeps_its_shape_in_the_middle_of_a_wide_line() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         let mut s = Stage::new(size, (2, 8), "🙂\r\n\x1b#6🙂");
         let shot = s.plain();
@@ -130,6 +139,9 @@ fn an_emoji_keeps_its_shape_in_the_middle_of_a_wide_line() {
 
 #[test]
 fn frames_of_wide_lines_meet() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(20.0, (3, 8), "\x1b#6┌─┐\r\n\x1b#6│ │\r\n\x1b#6└─┘");
     let shot = s.plain();
     let Cells { width, height, light, .. } = s.cells;
@@ -146,6 +158,9 @@ fn frames_of_wide_lines_meet() {
 
 #[test]
 fn a_column_that_is_left_over_shows_the_ground() {
+    if alone::is_missing() {
+        return;
+    }
     for (sort, line) in [3, 4, 6].iter().zip(0..) {
         let mut s = Stage::new(16.0, (3, 7), &format!("{}\x1b#{sort}\x1b[41m███", "\r\n".repeat(line)));
         let shot = s.plain();
@@ -160,6 +175,9 @@ fn a_column_that_is_left_over_shows_the_ground() {
 
 #[test]
 fn ruled_lines_go_around_large_cells() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(16.0, (2, 8), "\x1b#3\r\n\x1b#4\x1b[15;2;1;1;2,r");
     let shot = s.plain();
     let Cells { width, height, light, .. } = s.cells;
@@ -172,6 +190,9 @@ fn ruled_lines_go_around_large_cells() {
 
 #[test]
 fn a_place_on_the_screen_leads_to_the_letter_that_is_shown_there() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(16.0, (2, 9), "abcdefghi\r\n\x1b#6abcd");
     s.plain();
     let of = |row, x| s.screen.under(row, x, 10);
@@ -184,6 +205,9 @@ fn a_place_on_the_screen_leads_to_the_letter_that_is_shown_there() {
 
 #[test]
 fn a_line_changes_its_size_and_back() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(16.0, (1, 12), "text");
     let first = s.plain();
     for sort in [3, 4, 6] {

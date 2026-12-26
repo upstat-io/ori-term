@@ -151,6 +151,19 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// Has a folder changed so that its time shows it. That moves in steps, and what is done within
+    /// one of them leaves it as it was.
+    fn at_a_later_time(folder: &Path, change: impl FnOnce()) {
+        let time = || std::fs::metadata(folder).unwrap().modified().unwrap();
+        let before = time();
+        change();
+        while time() == before {
+            let passing = folder.join("passing");
+            std::fs::write(&passing, "").unwrap();
+            std::fs::remove_file(&passing).unwrap();
+        }
+    }
+
     struct Folder(PathBuf);
 
     impl Folder {
@@ -255,7 +268,7 @@ mod tests {
         let (old, new) = (folder.font("Old"), folder.font("New"));
         answer(&mut folder.start(&mut asks("Mono", "Mono")), |_| Some(old.clone()));
         // Another font folder within, as a package brings it.
-        std::fs::create_dir(folder.0.join("fonts/new")).unwrap();
+        at_a_later_time(&folder.0.join("fonts"), || std::fs::create_dir(folder.0.join("fonts/new")).unwrap());
         let mut text = asks("Mono", "Mono");
         let mut named = folder.start(&mut text);
         assert_eq!(text.font.files, old.files, "the start does not wait for it");
@@ -274,7 +287,7 @@ mod tests {
         assert_eq!([&text.font.families, &text.interface.families], [&vec![BUILT_IN.to_string()]; 2]);
         assert!(named.due().is_empty());
 
-        std::fs::create_dir(folder.0.join("fonts/new")).unwrap();
+        at_a_later_time(&folder.0.join("fonts"), || std::fs::create_dir(folder.0.join("fonts/new")).unwrap());
         let mut text = asks("Nowhere", "Nowhere");
         named.dress(&mut text);
         assert_eq!(text, asks("Nowhere", "Nowhere"), "the settings were read again, and it may be there now");

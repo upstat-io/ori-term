@@ -19,6 +19,8 @@ pub use home::host;
 pub use system::{as_before, open_more};
 pub use system::{Terminal, shell};
 #[cfg(unix)]
+pub use unix::peer;
+#[cfg(unix)]
 use unix as system;
 #[cfg(windows)]
 use windows as system;
@@ -63,6 +65,9 @@ pub trait Sink: Send + 'static {
 
     /// Whether it is the one of several that programs ask and tell what they want.
     fn answers(&mut self, _on: bool) {}
+
+    /// Nobody else shows it any more, and its size is its own again.
+    fn alone(&mut self) {}
 
     fn boxed(self) -> Box<dyn Sink>
     where
@@ -113,17 +118,49 @@ pub trait Source: Send {
     /// needs it if this process dies.
     fn note(&self, _manner: &[u8]) {}
 
-    /// Lets go of a program that is to run on, and says whether it does. `state` gives what
-    /// its terminal is once no more is read, and must not be kept from it by a lock.
     /// Whether it only watches, while others show the same.
     fn watch(&self, _on: bool) {}
+
+    /// How many lines above the screen a copy of what it shows is to hold, if anybody has one.
+    fn hold(&self, _lines: usize) {}
+
+    /// Whether whoever keeps it when it is left takes a state of any length. Others take what one
+    /// message holds.
+    fn takes_parts(&self) -> bool {
+        false
+    }
 
     /// Has the program have the size of this one, where a size is chosen.
     fn choose(&self) {}
 
+    /// How much of the screen can be cleared for the person.
+    fn clears(&self) -> Clears {
+        Clears::Above
+    }
+
+    /// The person has cleared the terminal here, `screen_too` as [`Source::clears`] says. Whoever
+    /// has a copy of what it showed is to clear that too, or the lines would come back with it.
+    /// False if a copy may keep them. To be called without a lock on the terminal.
+    fn clear(&self, _screen_too: bool) -> bool {
+        true
+    }
+
+    /// Lets go of a program that is to run on, and says whether it does. `state` gives what
+    /// its terminal is once no more is read, and must not be kept from it by a lock.
     fn leave(self: Box<Self>, _state: &mut dyn FnMut() -> Vec<u8>) -> bool {
         false
     }
+}
+
+/// How much of a screen can be cleared, as somebody else may have a copy that programs draw by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clears {
+    /// Everything above the prompt.
+    Above,
+    /// Everything but the row with the cursor.
+    Around,
+    /// Nothing of it, only the scrollback.
+    Nothing,
 }
 
 /// There was no answer in time.
@@ -189,9 +226,23 @@ pub trait Host {
     /// Remembers how windows were whose programs were just left, for whoever takes those up.
     fn set_down(&self, _windows: &str, _programs: &[u64]) {}
 
+    /// Lets go of whoever has none of the programs here any more, and only runs on for them. To be
+    /// called after programs are gone, and what was left is set down.
+    fn let_go(&self) {}
+
     /// What those kept that are gone and left programs.
     fn kept(&self) -> Vec<String> {
         Vec::new()
+    }
+}
+
+/// Returns freed memory to the system. glibc keeps the pages of many small pieces, such as
+/// lines, for whatever may come.
+pub fn give_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it takes no pointers, and may be called from any thread.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -247,6 +298,10 @@ impl Sink for Box<dyn Sink> {
         (**self).answers(on);
     }
 
+    fn alone(&mut self) {
+        (**self).alone();
+    }
+
     fn boxed(self) -> Box<dyn Sink> {
         self
     }
@@ -266,6 +321,10 @@ pub struct Spec {
     /// Another machine is to have the shell mark its prompts, as nobody here can.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub marks: bool,
+    /// Windows has it run in the console of the system, though a newer one comes along. To other
+    /// systems it means nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub systems_console: bool,
 }
 
 /// A path as it is, though it may be no text.
@@ -429,6 +488,14 @@ impl Writer {
     }
 }
 
+#[cfg(unix)]
+impl Terminal {
+    /// Nothing stands between a program and whoever draws it.
+    pub fn redraws(&self) -> bool {
+        false
+    }
+}
+
 /// The terminal itself, until it is closed. Held by nobody else on Unix, where
 /// closing it is what ends the programs in it.
 type Master = Arc<Mutex<Option<Terminal>>>;
@@ -443,7 +510,12 @@ impl Program {
     /// Starts it, and gives our end of its terminal, which nobody reads yet. `inherited`
     /// takes the place of the variables that this process has.
     pub fn start(spec: &Spec, size: Size, inherited: Option<&Variables>) -> Result<(Self, Terminal)> {
-        let (child, terminal) = system::start(command(spec, inherited), size).with_context(|| format!("Could not start {}", describe(spec)))?;
+        let command = command(spec, inherited);
+        #[cfg(unix)]
+        let started = system::start(command, size);
+        #[cfg(windows)]
+        let started = system::start(command, size, spec.systems_console);
+        let (child, terminal) = started.with_context(|| format!("Could not start {}", describe(spec)))?;
         Ok((Self(child), terminal))
     }
 
@@ -573,9 +645,21 @@ impl Source for Session {
         directory::of(self.foreground_pid()?)
     }
 
-    /// The console of Windows does, whatever runs in it.
+    /// The console of the system does on Windows, whatever runs in it.
     fn redraws(&self) -> bool {
-        cfg!(windows)
+        self.master.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(Terminal::redraws)
+    }
+
+    #[cfg(windows)]
+    fn clears(&self) -> Clears {
+        let clears = self.master.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(Terminal::clears);
+        if clears && self.pid.is_some_and(windows::has_only_cmd) { Clears::Around } else { Clears::Nothing }
+    }
+
+    #[cfg(windows)]
+    fn clear(&self, screen_too: bool) -> bool {
+        let master = self.master.lock().unwrap_or_else(PoisonError::into_inner);
+        !screen_too || master.as_ref().is_none_or(|t| t.clear().is_ok())
     }
 
     /// A program that reads keys and not lines shows what it likes of them itself. One of those is

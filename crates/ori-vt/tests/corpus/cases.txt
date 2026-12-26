@@ -656,6 +656,11 @@ case zero means one in a position
   screen |Xb|
   see wezterm:csi.rs test_cup
 
+case HVP goes to a position as CUP does
+  in \e[2;3fX\e[;500fY\e[3;5r\e[?6h\e[99;1fZ
+  screen |         Y|  X|||Z|
+  see xterm:charproc.c "CASE_CUP"
+
 case an empty first parameter keeps its default
   in \e[;5HX
   screen |    X|
@@ -863,6 +868,11 @@ case a line feed at the bottom margin scrolls the region
   in a\r\nb\r\nc\r\nd\r\ne\e[2;4r\e[4;1H\nX
   screen |a|c|d|X|e|
   see ghostty:Terminal.zig "index inside scroll region"
+
+case IND is a line feed that keeps the column
+  in a\r\nb\r\nc\r\nd\r\ne\e[2;4r\e[4;1H\eDX\e[1;4H\eDY
+  screen |a|c  Y|d|X|e|
+  see xterm:charproc.c "CASE_IND"
 
 case a line feed below the region stops at the last row
   in \e[1;2r\e[5;1Hx\n\ny
@@ -1165,6 +1175,11 @@ case insert mode at the last column drops the character there
   in abcd\e[1;4H\e[4hX
   screen |abcX|
   see ghostty:Terminal.zig "insert mode does nothing at the end of the line"
+
+case RM ends what SM began
+  in abcd\e[H\e[4hX\e[4lY
+  screen |XYbcd|
+  see xterm:charproc.c "CASE_RST"
 
 case insert mode does not wrap what it pushes off
   size 2x4
@@ -1811,13 +1826,33 @@ case the state of other modified keys
 
 case the device names itself
   in \e[c\e[0c\e[1c\e[>c\e[=c
-  reply \e[?62;4;6;21;22;28;43;52c\e[?62;4;6;21;22;28;43;52c\e[>1;1;0c\eP!|00000000\e\\
+  reply \e[?62;4;6;7;9;11;15;21;22;28;29;32;43;52c\e[?62;4;6;7;9;11;15;21;22;28;29;32;43;52c\e[>1;1;0c\eP!|00000000\e\\
   see ghostty:stream_terminal.zig "device attributes: primary DA"
 
 case status reports
   in \e[5n\e[99n\e[?99n
   reply \e[0n
   see ghostty:stream.zig "device status dispatch"
+
+case devices that there are not are told as missing
+  in \e[?15n\e[?26n\e[?75n\e[?85n
+  reply \e[?13n\e[?27;0;0;5n\e[?70n\e[?83n
+  see xterm:charproc.c "CASE_DSR"
+
+case a line without parity, as fast as there was
+  in \e[x\e[0x\e[1x\e[2x
+  reply \e[2;1;1;128;128;1;0x\e[2;1;1;128;128;1;0x\e[3;1;1;128;128;1;0x
+  see xterm:charproc.c "CASE_DECREQTPARM"
+
+case the extent of a change of looks is told
+  in \eP$q*x\e\\\e[2*x\eP$q*x\e\\\e[0*x\eP$q*x\e\\
+  reply \eP1$r1*x\e\\\eP1$r2*x\e\\\eP1$r1*x\e\\
+  see xterm:misc.c "DECSACE"
+
+case how keys with modifiers are sent is told as a setting
+  in \eP$q>4m\e\\\e[>4;2m\eP$q>4m\e\\\eP$q>1m\e\\\eP$q>4f\e\\\e[>4;1f\eP$q>4f\e\\\eP$q>2f\e\\\eP$q>5m\e\\\eP$q>4;2m\e\\
+  reply \eP1$r>4;0m\e\\\eP1$r>4;2m\e\\\eP1$r>1;2m\e\\\eP1$r>4f\e\\\eP1$r>4;1f\e\\\eP1$r>2f\e\\\eP0$r\e\\\eP0$r\e\\
+  see xterm:misc.c "XTQMODKEYS"
 
 case a pending wrap reports the last column
   size 2x4
@@ -1826,8 +1861,8 @@ case a pending wrap reports the last column
   see ghostty:stream_terminal.zig "device status: extended cursor position", xterm:charproc.c "CASE_DSR"
 
 case modes known, set and unknown
-  in \e[?7$p\e[?1$p\e[4$p\e[?65535$p\e[$p
-  reply \e[?7;1$y\e[?1;2$y\e[4;2$y\e[?65535;0$y\e[0;0$y
+  in \e[?7$p\e[?1$p\e[4$p\e[?1070$p\e[?65535$p\e[$p
+  reply \e[?7;1$y\e[?1;2$y\e[4;2$y\e[?1070;1$y\e[?65535;0$y\e[0;0$y
   see ghostty:modes.zig "getReport large unknown modes"
 
 case synchronized output is set, asked for and reset
@@ -1850,6 +1885,22 @@ case a query with a sequence inside is refused, not echoed
   in \eP$qm;rm\e\\\eP$q\e\\
   reply \eP0$r\e\\\eP0$r\e\\
   see kitty:parser_tests.json "dcs_codes"
+
+case the example of bold red text is told
+  in \e[1;31m\eP$qm\e\\
+  reply \eP1$r0;1;38:5:1m\e\\
+  see xterm:charproc.c "do_dcs"
+
+case a program can find out by a setting whether colours of 24 bits are there
+  in \e[48:2:1:2:3m\eP$qm\e\\
+  reply \eP1$r0;48:2::1:2:3m\e\\
+  see kitty:parser_tests.json "dcs_codes"
+
+case unknown strings and marks do not move the cursor
+  in \ePzz\e\\\e[0%m\e[6n
+  screen |
+  reply \e[1;1R
+  see xterm:ctlseqs.ms "DSR"
 
 case capability names that are not hex get no reply
   in \eP+q4;zz;;+1\e\\\eP+q544e\e\\
@@ -2050,7 +2101,7 @@ case a device string with too many parameters is dropped
   see ghostty:Parser.zig "dcs: too many params"
 
 case strings nobody reads print nothing
-  in \eXsos\e\\\e^pm\a\e\\X
+  in \eXsos\e\\\e^pm\a\e\\\e_apc\e\\X
   screen |X|
   see kitty:parser_tests.json "string_code_framing"
 
@@ -2191,7 +2242,7 @@ case C1 controls written as UTF-8 do nothing
   see ghostty:stream.zig "ground state UTF-8-decoded C1 controls are ignored"
 
 case NUL and other unused controls print nothing
-  in a\x00\x01\x05\x1cb
+  in a\x00\x01\x02\x03\x04\x05\x06\x10\x11\x12\x13\x14\x15\x16\x17\x19\x1c\x1d\x1e\x1fb
   screen |ab|
   reply
   see kitty:screen_tests.json "draw_combining_and_nul"

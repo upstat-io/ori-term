@@ -4,6 +4,7 @@
 use crate::app::App;
 use crate::chrome::Area;
 use crate::clipboard::Which;
+use crate::drag::THRESHOLD;
 use crate::overlay::Open;
 use crate::panecare::Follower;
 use crate::screen::Spot;
@@ -27,6 +28,19 @@ const PULL: Duration = Duration::from_millis(30);
 
 /// A click so soon after the window got the keyboard is the one that gave it.
 const WAKING: Duration = Duration::from_millis(200);
+
+/// Whether the window can be moved by a part of its bar. A full bar has little else left than
+/// its buttons. Whoever pulls away from one of the window's own, or from the cross of a tab,
+/// wants to take the press back.
+fn moves_window(area: Area) -> bool {
+    matches!(area, Area::Bar | Area::Button("tab.new" | "tab.list" | "pane.split" | "settings.open"))
+}
+
+/// Whether a press has become a pull. A mere click must not begin a move: Windows takes a
+/// maximized window for pulled off its place by it.
+fn pulls(from: (f64, f64), to: (f64, f64), scale: f64) -> bool {
+    (to.0 - from.0).hypot(to.1 - from.1) >= THRESHOLD * scale
+}
 
 fn along(divider: &Divider, (x, y): (f64, f64)) -> i32 {
     if divider.axis == Axis::Row { x as i32 } else { y as i32 }
@@ -94,7 +108,17 @@ impl App {
             Some(Hold::Part(part, start)) => return self.drag(event_loop, at, part, start),
             Some(Hold::Area(Area::Setting(Spot::Slide(i)))) => return self.slide_to(event_loop, at, i),
             Some(Hold::Area(Area::Theme(spot))) if spot.is_pulled() => return self.pull_color(at, spot, false),
-            Some(Hold::Area(_) | Hold::Link(_)) | None => {}
+            // One that fills the screen has nowhere to go.
+            Some(Hold::Bar(_, from)) if pulls(from, to, self.windows[at].handle.scale_factor()) && self.windows[at].handle.fullscreen().is_none() => {
+                let window = &mut self.windows[at];
+                // The window system takes over from here, and keeps the end of the press to
+                // itself. The press is no click any more, even if it refuses.
+                window.hold = None;
+                // A click after it is no second one.
+                window.pressed = None;
+                return window.drag_away();
+            }
+            Some(Hold::Area(_) | Hold::Bar(..) | Hold::Link(_)) | None => {}
         }
         let window = &mut self.windows[at];
         // Not while something is held: a selection may end at the edge of the screen.
@@ -145,7 +169,7 @@ impl App {
         if self.leads(pane) || !gives && console.is_on_fold() {
             return CursorIcon::Pointer;
         }
-        let wanted = console.pane.with(|t| t.pointer_shape()).filter(|_| !mods.has(Mods::SHIFT));
+        let wanted = console.pane.with(|t| t.pointer_shape()).filter(|_| !console.is_kept(mods));
         wanted.and_then(|name| name.parse().ok()).unwrap_or(if gives { CursorIcon::Default } else { CursorIcon::Text })
     }
 
@@ -269,7 +293,7 @@ impl App {
             // nothing is lost.
             (Under::Edge(direction), Button::Left) => return window.drag_edge(direction),
             (Under::Area(Area::Bar), Button::Left) if again => return self.double_clicked(event_loop, at),
-            (Under::Area(Area::Bar), Button::Left) => return window.drag_away(),
+            (Under::Area(area), Button::Left) if moves_window(area) => Hold::Bar(area, (x, y)),
             (Under::Area(Area::Bar), Button::Right) => return window.handle.show_window_menu(PhysicalPosition::new(x, y)),
             // The other button of the mouse asks what kind.
             (Under::Area(Area::Button("tab.new")), Button::Right) => return self.choose_shell(event_loop, at, "tab"),
@@ -279,6 +303,7 @@ impl App {
                 return self.command(event_loop, at, "tab.show", tab(id.0));
             }
             (Under::Area(Area::Tab(id) | Area::CloseTab(id)), Button::Middle) => return self.command(event_loop, at, "tab.close", tab(id.0)),
+            (Under::Area(Area::Tab(id) | Area::CloseTab(id)), Button::Right) => return self.command(event_loop, at, "tab.menu", tab(id.0)),
             (Under::Area(area), Button::Left) => Hold::Area(area),
             (Under::ListEdge, Button::Left) => Hold::List(x as i32 - window.room().list_edge()),
             (Under::Divider(divider), Button::Left) if again => {
@@ -324,7 +349,7 @@ impl App {
             // Some systems tell of the keyboard before the click that brought it.
             self.pointing.settled = self.current(at) == Some(pane) && self.windows[at].focused && self.pointing.awake.is_some_and(|a| now.duration_since(a) > WAKING);
             if self.current(at) != Some(pane) && self.session.focus_pane(pane).is_ok() {
-                self.settle(event_loop);
+                self.settle_chosen(event_loop);
             }
             self.clicked_in(at, pane, button, true, mods);
         } else {
@@ -353,7 +378,7 @@ impl App {
         let window = &mut self.windows[at];
         let hold = window.hold.take_if(|h| h.0 == button).map(|h| h.1);
         match hold {
-            Some(Hold::Area(area)) => {
+            Some(Hold::Area(area) | Hold::Bar(area, _)) => {
                 window.refresh();
                 // Moving away before letting go takes the click back.
                 match area {
@@ -361,7 +386,12 @@ impl App {
                     Area::Setting(Spot::Slide(_)) => {}
                     Area::Theme(spot) if spot.is_pulled() => self.let_go_of_color(at),
                     _ if window.under != Under::Area(area) => {}
-                    Area::Button(command) => self.command(event_loop, at, command, Values::new()),
+                    Area::Button(command) => {
+                        if matches!(command, "window.minimize" | "window.maximize") {
+                            window.lose_pointer();
+                        }
+                        self.command(event_loop, at, command, Values::new());
+                    }
                     Area::Notice(notice) => self.command(event_loop, at, notice.leads(), Values::new()),
                     Area::CloseTab(id) => self.command(event_loop, at, "tab.close", tab(id.0)),
                     Area::Row(_) => self.choose(event_loop, at),
@@ -462,4 +492,29 @@ impl App {
 
 fn tab(id: u64) -> Values {
     Values::from_iter([("tab".to_string(), json!(id))])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_moves_no_window_and_a_pull_does() {
+        let from = (100.0, 20.0);
+        assert!(!pulls(from, from, 1.0));
+        // A hand that clicks is not quite still.
+        assert!(!pulls(from, (104.0, 23.0), 1.0));
+        assert!(pulls(from, (108.0, 20.0), 1.0) && pulls(from, (100.0, 12.0), 1.0));
+        assert!(!pulls(from, (108.0, 20.0), 2.0) && pulls(from, (116.0, 20.0), 2.0));
+    }
+
+    #[test]
+    fn the_window_is_moved_by_what_the_bar_offers_and_not_by_its_own_buttons_or_tabs() {
+        let button = |command| moves_window(Area::Button(command));
+        assert!(moves_window(Area::Bar) && ["tab.new", "tab.list", "pane.split", "settings.open"].map(button) == [true; 4]);
+        assert_eq!(["window.minimize", "window.maximize", "window.close", "find.close"].map(button), [false; 4]);
+        let id = ori_mux::TabId(1);
+        // A tab is a thing to drag itself.
+        assert_eq!([Area::Tab(id), Area::CloseTab(id), Area::Panel, Area::Row(0)].map(moves_window), [false; 4]);
+    }
 }

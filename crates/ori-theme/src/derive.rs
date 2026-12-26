@@ -35,7 +35,7 @@ impl Chrome {
     }
 }
 
-/// What WCAG 2 asks of text, with a little left over for rounding.
+/// The least contrast that WCAG 2 asks of text.
 pub const READABLE: f64 = 4.5;
 
 /// All text in it, the accent and the warning too, can be read on the base, the

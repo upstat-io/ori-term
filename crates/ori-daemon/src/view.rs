@@ -27,6 +27,8 @@ pub struct Bodies {
 struct Of {
     /// The number of its first line.
     window: Option<u64>,
+    /// The daemon can clear what it has of one.
+    clears: bool,
     counts: Counts,
     all: Vec<Weak<Body>>,
     /// Those that are asked for before they are here.
@@ -37,6 +39,8 @@ pub struct Body {
     id: ShellId,
     now: Mutex<Now>,
     way: Way,
+    /// The daemon knows what to do if it is cleared.
+    clears: bool,
     /// Somebody changes from alone to beside others.
     changing: Mutex<()>,
     /// Whoever had it here has let go of it.
@@ -55,6 +59,9 @@ struct Now {
     line: Option<Arc<Mutex<Line>>>,
     /// There are others.
     shared: bool,
+    /// The state of it is on its way to the daemon. What is cleared meanwhile, and whether the
+    /// screen is too, is said once it is there.
+    given: Option<Option<bool>>,
     watches: bool,
     /// The writer that was given out first goes the [`Way`] now.
     turned: bool,
@@ -111,8 +118,13 @@ impl Bodies {
         Self { socket: socket.into(), of: Mutex::default() }
     }
 
-    pub fn window(&self, line: Option<u64>) {
-        lock(&self.of).window = line;
+    pub fn window(&self, line: Option<u64>, clears: bool) {
+        let mut of = lock(&self.of);
+        (of.window, of.clears) = (line, clears);
+    }
+
+    fn clears(&self) -> bool {
+        lock(&self.of).clears
     }
 
     pub fn count(&self, counts: Counts) {
@@ -126,12 +138,15 @@ impl Bodies {
 
     /// As if this process had died.
     pub fn cut(&self) {
-        for body in self.all() {
-            let line = lock(&body.now).line.clone();
-            if let Some(line) = line {
-                body.closed.store(true, Ordering::Release);
-                let _ = lock(&line).shutdown(Shutdown::Both);
-            }
+        let with_line = |body: Arc<Body>| {
+            let line = lock(&body.now).line.clone()?;
+            Some((body, line))
+        };
+        let all: Vec<_> = self.all().into_iter().filter_map(with_line).collect();
+        // One that still lived when the line of another ended would take the shell over.
+        all.iter().for_each(|(body, _)| body.closed.store(true, Ordering::Release));
+        for (_, line) in all {
+            let _ = lock(&line).shutdown(Shutdown::Both);
         }
     }
 
@@ -144,8 +159,8 @@ impl Bodies {
     /// One that the window reads itself.
     pub fn held(self: &Arc<Self>, id: ShellId, session: Session, note: Note, size: Size) -> Arc<Body> {
         let way = Way::new((Mutex::new(To::Terminal(session.writer())), Condvar::new()));
-        let now = Now { session: Some(session), note: Some(note), line: None, shared: false, watches: false, turned: false, size, follows: None };
-        let body = Arc::new(Body { id, now: Mutex::new(now), way, changing: Mutex::default(), closed: AtomicBool::new(false), gone: AtomicBool::new(false), claim: Mutex::default() });
+        let now = Now { session: Some(session), note: Some(note), line: None, shared: false, given: None, watches: false, turned: false, size, follows: None };
+        let body = Arc::new(Body { id, now: Mutex::new(now), way, clears: self.clears(), changing: Mutex::default(), closed: AtomicBool::new(false), gone: AtomicBool::new(false), claim: Mutex::default() });
         self.add(&body);
         let mut of = lock(&self.of);
         let asked = of.early.iter().position(|e| *e == id).map(|at| of.early.remove(at));
@@ -195,6 +210,16 @@ impl Bodies {
         }
     }
 
+    /// Whether there is a daemon that knows this shell.
+    fn has(&self, id: ShellId) -> bool {
+        let list = || {
+            let (line, _) = self.line()?;
+            send(&line, &Ask::List, With::default())?;
+            Ok::<_, anyhow::Error>(hear(&line)?.0)
+        };
+        matches!(list(), Ok(Tell::Listed { shells, .. }) if shells.iter().any(|s| s.shell == id))
+    }
+
     pub fn join(self: &Arc<Self>, id: ShellId, size: Size, watches: bool, hears: HearOn) -> Result<(Arc<Body>, Writer)> {
         let (line, counts) = self.line()?;
         send(&line, &Ask::Join { shell: id, size, watches, counts }, With::default())?;
@@ -218,8 +243,8 @@ impl Bodies {
         let input = Writer::through(into(&way));
         let mut sink = hears(State { bytes: &state, size: at, blank: false, redraws: false }, input.clone());
         sink.answers(answers);
-        let now = Now { session, note, line: Some(speaks), shared: true, watches, turned: true, size, follows: None };
-        let body = Arc::new(Body { id, now: Mutex::new(now), way, changing: Mutex::default(), closed: AtomicBool::new(false), gone: AtomicBool::new(false), claim: Mutex::default() });
+        let now = Now { session, note, line: Some(speaks), shared: true, given: None, watches, turned: true, size, follows: None };
+        let body = Arc::new(Body { id, now: Mutex::new(now), way, clears: self.clears(), changing: Mutex::default(), closed: AtomicBool::new(false), gone: AtomicBool::new(false), claim: Mutex::default() });
         let follower = Follower { body: body.clone(), line, sink: Some(sink), code: None, answers, size: at, read: 0, alone: None };
         let bodies = self.clone();
         let follows = thread::Builder::new().name("view".into()).stack_size(256 << 10).spawn(move || follower.run(&bodies))?;
@@ -268,6 +293,24 @@ impl Body {
     pub fn watch(&self, on: bool) {
         lock(&self.now).watches = on;
         self.say(&Ask::Watch { on });
+    }
+
+    /// While the window has the terminal nobody else has a copy, and the daemon takes no notice.
+    pub fn clear(&self, screen_too: bool) -> bool {
+        let mut now = lock(&self.now);
+        if let Some(cleared) = &mut now.given {
+            *cleared = Some(screen_too || *cleared == Some(true));
+            return self.clears;
+        }
+        let Some(line) = &now.line else { return true };
+        if now.shared && (now.watches || !self.clears) {
+            return false;
+        }
+        if self.clears {
+            // If the daemon is gone, so is what it had.
+            let _ = send(&lock(line), &Ask::Clear { screen_too }, With::default());
+        }
+        true
     }
 
     pub fn resize(&self, size: Size) -> Result<()> {
@@ -349,6 +392,7 @@ impl Body {
                 let pid = now.session.as_ref()?.pid();
                 let beside = Session::beside(terminal.copy().ok()?, pid).ok()?;
                 let turned = std::mem::replace(&mut now.turned, true);
+                now.given = Some(None);
                 Some((terminal, pid, now.session.replace(beside)?, turned))
             })
         };
@@ -375,28 +419,40 @@ impl Body {
             (None, stopped) => stopped.map_or((None, None), |(sink, code)| (Some(sink), Some(code))),
         };
         let Some(mut sink) = sink.take_if(|_| goes) else {
+            lock(&self.now).given = None;
             turn(&self.way, To::Nowhere);
             keeps();
             return Next::Ended(sink);
         };
         let mut ended = None;
         let given = sink.state().context("it cannot be shown elsewhere").and_then(|state| self.give(bodies, line, &state, &mut ended));
-        let given = given.and_then(|(line, size)| Ok((Arc::new(Mutex::new(line.try_clone()?)), line, size)));
+        let given = given.and_then(|(line, size, watches)| Ok((Arc::new(Mutex::new(line.try_clone()?)), line, size, watches)));
         match given {
-            Ok((speaks, line, size)) => {
+            Ok((speaks, line, size, watches)) => {
                 let mut now = lock(&self.now);
                 (now.line, now.shared) = (Some(speaks.clone()), true);
+                // Keys, a clear and the end count only from one that may type. So that is said before
+                // them if it may by now, and after them if it no longer may.
+                let changed = (now.watches != watches).then_some(now.watches);
+                let watch = |on| drop(send(&lock(&speaks), &Ask::Watch { on }, With::default()));
+                changed.filter(|on| !on).into_iter().for_each(watch);
                 if self.closed.load(Ordering::Acquire) {
                     self.say_end(&lock(&speaks));
                 } else if now.size != size {
                     let _ = send(&lock(&speaks), &Ask::Resize { shell: self.id, size: now.size }, With::default());
                 }
-                turn(&self.way, To::Daemon(speaks));
+                if let Some(screen_too) = now.given.take().flatten().filter(|_| self.clears) {
+                    let _ = send(&lock(&speaks), &Ask::Clear { screen_too }, With::default());
+                }
+                turn(&self.way, To::Daemon(speaks.clone()));
+                changed.filter(|on| *on).into_iter().for_each(watch);
                 drop(now);
                 let body = self.clone();
                 Next::Follows(Follower { body, line, sink: Some(sink), code, answers: true, size, read: 0, alone: None })
             }
             Err(_) => {
+                lock(&self.now).given = None;
+                sink.alone();
                 let next = match code {
                     Some(code) => {
                         self.read(terminal, pid, code, sink);
@@ -417,8 +473,9 @@ impl Body {
         }
     }
 
-    /// `ended` is what the program ended with, if that is said meanwhile.
-    fn give(&self, bodies: &Bodies, line: Option<&Line>, state: &[u8], ended: &mut Option<u32>) -> Result<(Line, Size)> {
+    /// Gives back the size and whether the window only watches, as the daemon was told them. `ended`
+    /// is what the program ended with, if that is said meanwhile.
+    fn give(&self, bodies: &Bodies, line: Option<&Line>, state: &[u8], ended: &mut Option<u32>) -> Result<(Line, Size, bool)> {
         let (line, counts) = match line {
             Some(line) => (line.try_clone()?, lock(&bodies.of).counts),
             None => bodies.line()?,
@@ -430,7 +487,7 @@ impl Body {
         send(&line, &Ask::Give { shell: self.id, size, watches, counts }, With { rest: state, handed: None })?;
         loop {
             match hear(&line)?.0 {
-                Tell::Joined { .. } => return Ok((line, size)),
+                Tell::Joined { .. } => return Ok((line, size, watches)),
                 // Then nothing comes of this.
                 Tell::Exited { code, .. } => *ended = Some(code),
                 // What was on its way still.
@@ -623,12 +680,16 @@ impl Follower {
             let _ = terminal.resize(size);
             sink.resized(size);
         }
+        sink.alone();
         self.read = 0;
         let pid = self.body.ask(Source::pid).flatten();
         self.alone = self.body.alone(terminal, pid, sink);
         if self.alone.is_none() {
-            // The daemon reads it on once this line has ended.
-            let _ = self.line.shutdown(Shutdown::Both);
+            // The daemon reads it on once this line has ended. Whoever has let go of it says so
+            // on this line, and ends it then.
+            if !self.body.closed.load(Ordering::Acquire) {
+                let _ = self.line.shutdown(Shutdown::Both);
+            }
             return;
         }
         let speaks = lock(&self.body.now).line.clone();
@@ -643,11 +704,13 @@ impl Follower {
             && let Some(mut sink) = self.sink.take()
         {
             let own = self.body.ask(|s| Some((s.terminal()?, s.pid()))).flatten();
-            match own.filter(|_| self.body.claims(bodies)) {
+            // Only this line may have ended, and then the daemon reads it on.
+            match own.filter(|_| !bodies.has(self.body.id) && self.body.claims(bodies)) {
                 Some((terminal, pid)) => {
                     if !self.answers {
                         sink.answers(true);
                     }
+                    sink.alone();
                     self.body.read(terminal, pid, self.code.take().unwrap_or_else(|| channel().1), sink);
                 }
                 None => sink.lost(),
@@ -661,4 +724,189 @@ impl Follower {
 
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Daemon;
+    use ori_pty::{Host, Program, Spec};
+    use std::time::Duration;
+
+    const SIZE: Size = Size { rows: 24, columns: 80, width: 640, height: 384 };
+    const LAST: u32 = 50_000;
+
+    enum Heard {
+        Printed(Vec<u8>),
+        Alone,
+        Lost,
+    }
+
+    struct Hears(Sender<Heard>);
+
+    impl Sink for Hears {
+        fn output(&mut self, bytes: &[u8]) {
+            let _ = self.0.send(Heard::Printed(bytes.into()));
+        }
+        fn exited(&mut self, _: u32) {}
+        fn alone(&mut self) {
+            let _ = self.0.send(Heard::Alone);
+        }
+        fn lost(&mut self) {
+            let _ = self.0.send(Heard::Lost);
+        }
+        fn state(&mut self) -> Option<Vec<u8>> {
+            Some(Vec::new())
+        }
+    }
+
+    /// A bound on a broken test, not a wait: all that is waited for is told.
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    /// A daemon in a thread of the test.
+    struct Serves {
+        folder: PathBuf,
+        socket: PathBuf,
+        over: Receiver<Result<()>>,
+    }
+
+    impl Serves {
+        fn new(name: &str) -> Self {
+            let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+            let folder = checkout.join(format!(".local/test/{name}-{}", std::process::id()));
+            let socket = Daemon::socket(&folder);
+            system::private(&socket).unwrap();
+            let ((tell, told), (ends, over), at) = (channel(), channel(), socket.clone());
+            thread::spawn(move || ends.send(crate::serve(&at, || Ok(tell.send(())?))));
+            told.recv().unwrap();
+            Self { folder, socket, over }
+        }
+
+        /// Waits until it has ended by itself, as it does without a shell and a window.
+        fn end(self) {
+            match self.over.recv_timeout(LIMIT) {
+                Ok(ended) => ended.unwrap(),
+                Err(_) => panic!("the daemon should have ended, and still has {}", self.keeps()),
+            }
+            std::fs::remove_dir_all(self.folder).unwrap();
+        }
+
+        /// What it answers when it is asked for its shells, if it does.
+        fn keeps(&self) -> String {
+            let ((tell, told), socket) = (channel(), self.socket.clone());
+            thread::spawn(move || tell.send(format!("{:?}", Daemon::connect(&socket, || unreachable!()).and_then(|d| d.list()))));
+            told.recv_timeout(LIMIT).unwrap_or_else(|_| "no answer to what it has".into())
+        }
+    }
+
+    #[test]
+    fn a_window_whose_line_ends_does_not_read_beside_a_daemon_that_goes_on() {
+        let serves = Serves::new("beside");
+        let window = Daemon::connect(&serves.socket, || unreachable!()).unwrap();
+        let script = format!("stty -echo -onlcr; echo go; read a; seq 1 {LAST}; echo end; exec cat");
+        let spec = Spec { command: ["/bin/sh", "-c", &script].map(String::from).into(), ..Spec::default() };
+        let (hears, heard) = channel();
+        let shell = window.start(&spec, SIZE, Box::new(|_| Box::new(Hears(hears)))).unwrap();
+        let mut all = Vec::new();
+        let mut until = |last: &str| {
+            while !String::from_utf8_lossy(&all).ends_with(last) {
+                if let Heard::Printed(more) = heard.recv_timeout(LIMIT).unwrap() {
+                    all.extend(more);
+                }
+            }
+            std::mem::take(&mut all)
+        };
+        until("go\n");
+        let others = Arc::new(Bodies::new(&serves.socket));
+        let (hears, theirs) = channel();
+        let (body, _input) = others.join(ShellId(shell.number().unwrap()), SIZE, false, Box::new(|_, _| Box::new(Hears(hears)))).unwrap();
+        let _ = lock(lock(&body.now).line.as_ref().unwrap()).shutdown(Shutdown::Both);
+        // The first that it hears after the line has ended.
+        let heard = theirs.iter().find(|h| !matches!(h, Heard::Printed(_)));
+        assert!(matches!(heard, Some(Heard::Lost)), "it reads the terminal too");
+        shell.writer().write("on\n");
+        let whole = (1..=LAST).map(|n| format!("{n}\n")).collect::<String>() + "end\n";
+        assert!(until("end\n") == whole.as_bytes(), "some of it went elsewhere");
+        drop((body, shell, window));
+        serves.end();
+    }
+
+    #[test]
+    fn who_may_type_is_said_again_if_it_changes_while_the_daemon_takes_the_shell() {
+        for watches in [false, true] {
+            let spec = Spec { command: vec!["/bin/cat".into()], ..Spec::default() };
+            let (program, terminal) = Program::start(&spec, SIZE, None).unwrap();
+            let ((_ends, code), (hears, _heard)) = (channel(), channel());
+            let session = Session::over(terminal, program.pid(), code, |_| Hears(hears.clone())).unwrap();
+            let bodies = Arc::new(Bodies::new(Path::new("nobody listens here")));
+            bodies.window(None, true);
+            let note = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap()).into();
+            let body = bodies.held(ShellId(1), session, note, SIZE);
+            body.watch(!watches);
+            // The test is the daemon, so the shell is on its way for as long as it likes.
+            let (line, daemon) = Line::pair().unwrap();
+            daemon.set_read_timeout(Some(LIMIT)).unwrap();
+            let hear = || receive::<Ask>(&daemon).unwrap().unwrap().message.unwrap();
+            let lent = Lent(Arc::new(Mutex::new(Some(Box::new(Hears(hears))))), Arc::default());
+            let shares = thread::spawn({
+                let (body, bodies) = (body.clone(), bodies.clone());
+                move || body.share(&bodies, Some((&line, &lent)))
+            });
+            assert!(matches!(hear(), Ask::Give { watches: before, .. } if before != watches));
+            // Keys and a clear of a window that only watches are refused, so they have to come while
+            // it may type.
+            let acts = || {
+                body.clear(true);
+                type_to(&mut lock(&body.way.0), b"a".into(), Input::Typed);
+            };
+            if watches {
+                acts();
+            }
+            body.watch(watches);
+            if !watches {
+                acts();
+            }
+            send(&daemon, &Tell::Joined { shell: ShellId(1), pid: None }, With::default()).unwrap();
+            let next = shares.join().unwrap();
+            assert!(matches!(next, Next::Follows(_)));
+            // The last that is heard, so that a word that is missing is not waited for.
+            body.say(&Ask::Choose);
+            let mut all = Vec::new();
+            while all.last() != Some(&Ask::Choose) {
+                all.push(hear());
+            }
+            let (says, clears, types) = (Ask::Watch { on: watches }, Ask::Clear { screen_too: true }, Ask::Typed { answer: false });
+            let wanted = if watches { [clears, types, says, Ask::Choose] } else { [says, clears, types, Ask::Choose] };
+            assert_eq!(all, wanted);
+            drop((next, body));
+            program.wait();
+        }
+    }
+
+    #[test]
+    fn a_window_that_goes_while_it_becomes_the_only_one_can_still_say_so() {
+        let serves = Serves::new("going");
+        let window = Daemon::connect(&serves.socket, || unreachable!()).unwrap();
+        let spec = Spec { command: vec!["/bin/cat".into()], ..Spec::default() };
+        let (hears, heard) = channel();
+        let shell = window.start(&spec, SIZE, Box::new(|_| Box::new(Hears(hears)))).unwrap();
+        let others = Arc::new(Bodies::new(&serves.socket));
+        let (body, _input) = others.join(ShellId(shell.number().unwrap()), SIZE, false, Box::new(|_, _| Box::new(Hears(channel().0)))).unwrap();
+        let terminal = body.ask(Session::terminal).flatten().unwrap();
+        let note = lock(&body.now).note.take().unwrap();
+        let (line, daemon) = Line::pair().unwrap();
+        let speaks = line.try_clone().unwrap();
+        let mut follower = Follower { body: body.clone(), line, sink: Some(Box::new(Hears(channel().0))), code: None, answers: true, size: SIZE, read: 0, alone: None };
+        // It has let go, and what the daemon said before it knew of that comes now.
+        body.closed.store(true, Ordering::Release);
+        follower.alone(Some((terminal, note)));
+        send(&speaks, &Ask::Leave { shell: body.id }, With::default()).unwrap();
+        assert!(matches!(receive::<Ask>(&daemon).unwrap().unwrap().message, Ok(Ask::Leave { .. })));
+        let _ = lock(lock(&body.now).line.as_ref().unwrap()).shutdown(Shutdown::Both);
+        // Closed before the daemon knows that the other is gone, the shell would be left to that
+        // one, and be kept as that of a window that died.
+        while !matches!(heard.recv_timeout(LIMIT).expect("the first window should have the shell alone again"), Heard::Alone) {}
+        drop((follower, body, shell, window));
+        serves.end();
+    }
 }

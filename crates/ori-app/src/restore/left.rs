@@ -145,6 +145,7 @@ impl App {
         // Its text goes with the programs, and is as new as they are.
         kept.session = kept.session.map(|was| Was { text: None, ..was });
         let text = serde_json::to_string(&kept)?;
+        self.let_go_of_hidden(id);
         let (closed, _) = self.session.take_out_window(id)?;
         // The programs of each machine, and what it is to know of them.
         let mut left: HashMap<Option<String>, Vec<u64>> = HashMap::new();
@@ -166,6 +167,16 @@ impl App {
         }
         self.settle(event_loop);
         Ok(())
+    }
+
+    /// Closes for good what else showed the programs of a window that is left, if that was closed
+    /// and only waits to be brought back. It would end them once its time is over.
+    fn let_go_of_hidden(&mut self, window: WindowId) {
+        let here = |c| self.session.showing(c).is_some_and(|(_, spot)| spot.window == window);
+        let leaves = self.session.panes().filter(|(p, s)| s.window == window && !self.is_shown_beside(p.content, here));
+        let numbers: Vec<_> = leaves.filter_map(|(p, _)| self.consoles.get(&p.content)?.pane.number()).collect();
+        let hidden: Vec<_> = self.shut.alive().filter(|c| self.hosts.of(*c).is_none() && self.consoles.get(c).and_then(|c| c.pane.number()).is_some_and(|n| numbers.contains(&n))).collect();
+        hidden.iter().for_each(|c| drop(self.consoles.remove(c)));
     }
 
     fn all_left(&self) -> Vec<Left> {
@@ -223,11 +234,14 @@ pub fn commands() -> Vec<Declared> {
         act("window.leave", "Send window to background session", "Windows", Effect::Risks, all, |app, event_loop, at, given| {
             let own = app.windows[at].id;
             let windows: Vec<_> = app.session.windows().iter().map(|w| w.id()).filter(|w| *w == own || given["all"] == json!(true)).collect();
-            for window in windows {
+            // A hidden quick terminal goes along, and is not to ask on the way.
+            app.shut.quits = given["all"] == json!(true);
+            let done = windows.into_iter().try_for_each(|window| {
                 // Where nothing can run on there is nothing to lose but a window that waits.
-                if window == own || app.can_leave(window) { app.leave_window(event_loop, window)? } else { app.shut_window(event_loop, window)? }
-            }
-            Ok(Outcome::DONE)
+                if window == own || app.can_leave(window) { app.leave_window(event_loop, window) } else { app.shut_window(event_loop, window) }
+            });
+            app.shut.quits = false;
+            done.map(|()| Outcome::DONE)
         }),
         act("window.take", "Reopen background session", "Windows", Effect::Risks, which, |app, event_loop, at, given| {
             let number = given["number"].as_u64();

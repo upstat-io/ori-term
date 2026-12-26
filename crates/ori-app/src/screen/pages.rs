@@ -4,7 +4,7 @@ use super::Entry;
 use super::values::written;
 use crate::picker::{Choice, Item};
 use crate::settings::{PAGES, Page};
-use ori_core::{Kind, Setting, SettingScope};
+use ori_core::{Kind, Later, Setting, SettingScope};
 use serde_json::{Value, json};
 
 /// A page that has something on it.
@@ -15,14 +15,22 @@ pub struct Listed {
     pub under: String,
     /// All that is not as it comes, wherever else it stands.
     pub changed: bool,
+    /// What was on that page since it was opened. It stays there when it is set back, or the
+    /// rows below would come under the pointer.
+    pub kept: Vec<String>,
 }
 
 const CHANGED: (&str, &str) = ("changed", "Changed");
 
 impl Listed {
     pub fn has(&self, entry: &Entry) -> bool {
-        if self.changed { entry.set } else { page(&entry.setting) == self.id }
+        if self.changed { entry.differs || self.kept.contains(&entry.setting.id) } else { page(&entry.setting) == self.id }
     }
+}
+
+/// Whether two values are the same. A number may be written with a fraction or without.
+pub fn alike(a: &Value, b: &Value) -> bool {
+    a == b || a.as_f64().is_some_and(|a| b.as_f64() == Some(a))
 }
 
 /// Ours if it is one, however a plugin wrote its capitals.
@@ -49,22 +57,30 @@ pub fn elsewhere(setting: &Setting) -> Option<String> {
     (!setting.counts()).then(|| format!("{} only", names.join(" and ")))
 }
 
-/// Ours in their order, those of plugins, and what was changed. For a profile only those
+pub fn later(what: Later) -> &'static str {
+    match what {
+        Later::Shells => "Applies to new shells",
+        Later::Windows => "Applies to new windows",
+        Later::Start => "Applies after restart",
+    }
+}
+
+/// Ours in their order, those of plugins, and what was changed, with what is `kept` there. For a profile only those
 /// where something can differ in it, and none for what does nothing here.
-pub fn listed(entries: &[Entry], profile: bool) -> Vec<Listed> {
+pub fn listed(entries: &[Entry], profile: bool, kept: Vec<String>) -> Vec<Listed> {
     let own: Vec<&Entry> = entries.iter().filter(|e| !profile || e.setting.scope == SettingScope::Profile).collect();
-    let there: Vec<&&Entry> = own.iter().filter(|e| e.setting.counts()).collect();
+    let there: Vec<&&Entry> = own.iter().filter(|e| e.counts()).collect();
     let ours = PAGES.iter().filter(|p| there.iter().any(|e| page(&e.setting) == p.id));
-    let mut out: Vec<Listed> = ours.map(|p| Listed { id: p.id.into(), name: p.name.into(), under: p.under.into(), changed: false }).collect();
+    let mut out: Vec<Listed> = ours.map(|p| Listed { id: p.id.into(), name: p.name.into(), under: p.under.into(), changed: false, kept: Vec::new() }).collect();
     for entry in &there {
         let name = page(&entry.setting);
         if !out.iter().any(|p| p.id == name) {
-            out.push(Listed { id: name.into(), name: name.into(), under: "Plugin settings".into(), changed: false });
+            out.push(Listed { id: name.into(), name: name.into(), under: "Plugin settings".into(), changed: false, kept: Vec::new() });
         }
     }
     // Last, so that the others stay where they are when it comes.
-    if own.iter().any(|e| e.set) {
-        out.push(Listed { id: CHANGED.0.into(), name: CHANGED.1.into(), under: "Summary".into(), changed: true });
+    if !kept.is_empty() || own.iter().any(|e| e.differs) {
+        out.push(Listed { id: CHANGED.0.into(), name: CHANGED.1.into(), under: "Summary".into(), changed: true, kept });
     }
     out
 }
@@ -167,11 +183,12 @@ pub fn meaning(entry: &Entry) -> Option<&str> {
     entry.setting.options.iter().find(|o| entry.value == json!(o.word)).map(|o| o.help.as_str()).filter(|h| !h.is_empty())
 }
 
-/// Where it counts if not here, what it is for, and what the choice that is made does.
+/// Why it does nothing here or not at once, what it is for, and what the choice that is made does.
 pub fn told(entry: &Entry) -> String {
-    let only = elsewhere(&entry.setting).map(|o| o + ".");
+    let only = (!entry.counts()).then(|| format!("{}.", entry.idle));
+    let note = (!entry.noted().is_empty()).then(|| format!("{}.", entry.noted()));
     let help = help(&entry.setting);
-    [only.as_deref(), Some(help.as_str()), meaning(entry)].into_iter().flatten().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ")
+    [only.as_deref(), note.as_deref(), Some(help.as_str()), meaning(entry)].into_iter().flatten().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// The same as [`named`], and what counts in its place where there is none.

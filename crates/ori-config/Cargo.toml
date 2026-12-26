@@ -11,5 +11,11 @@ ori-core = { path = "../ori-core" }
 serde_json.workspace = true
 toml_edit = "0.25.22"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The library that watches has the same.
+dispatch2 = { version = "0.3", default-features = false, features = ["alloc"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFString"] }
+objc2-core-services = { version = "0.3", default-features = false, features = ["std", "libc", "FSEvents"] }
+
 [lints]
 workspace = true

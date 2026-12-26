@@ -7,11 +7,16 @@
 //! and only once a day has passed.
 
 pub mod asking;
+// Each of the two that share it reads what the other writes.
+#[allow(dead_code)]
+#[path = "../../ori-setup/src/folder.rs"]
+mod folder;
 #[path = "../../ori-setup/src/keys.rs"]
 mod keys;
 
 use crate::choice::words;
 use crate::system;
+use folder::{ASKED, BESIDE, LOCK, NEWS, News, SEEN};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,15 +25,6 @@ use std::time::{Duration, SystemTime};
 pub const SETTING: &str = "app.updates";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const OWN: &str = env!("CARGO_PKG_VERSION");
-
-/// In the folder of the updates. Its time is that of the last look, whatever came of it.
-const LOOKED: &str = "lock";
-/// Its time is that of the last look that found a list signed by us.
-const HEARD: &str = "seen";
-/// What the last update brought, until the version it is about has read it.
-const NEWS: &str = "news";
-/// The person was asked, by us or by the installer, which wrote the answer into it.
-const ASKED: &str = "asked";
 
 words! {
     /// Whether newer versions are looked for and installed.
@@ -48,19 +44,19 @@ struct Own {
 }
 
 impl Own {
-    /// By where the app runs from. `state` is where the installer of the Mac keeps things,
-    /// whatever file the settings are read from.
+    /// By where the app runs from. `mac` is the folder there, whatever file the settings are read
+    /// from.
     /// A build without a key can take no update, so it has none to look for or to offer.
-    fn of(app: &Path, state: &Path, can: bool) -> Option<Self> {
+    fn of(app: &Path, mac: Option<PathBuf>, can: bool) -> Option<Self> {
         let beside = app.parent()?;
         let setup = beside.join(format!("ori-setup{}", std::env::consts::EXE_SUFFIX));
         let folder = if cfg!(target_os = "macos") {
-            state.join("update")
+            mac?
         } else if cfg!(windows) {
-            beside.join(".update")
+            beside.join(BESIDE)
         } else {
             // Each version has a folder of its own there, and this is beside them.
-            beside.parent()?.join(".update")
+            beside.parent()?.join(BESIDE)
         };
         (can && setup.is_file()).then_some(Self { setup, folder })
     }
@@ -71,17 +67,13 @@ impl Own {
 
     /// When the next look is due. A time in the future is that of a clock that was wrong.
     fn due(&self, now: SystemTime) -> SystemTime {
-        self.time(LOOKED).filter(|t| *t <= now).map_or(now, |t| t + DAY)
+        self.time(LOCK).filter(|t| *t <= now).map_or(now, |t| t + DAY)
     }
 
     /// What the installer was told, or that somebody was asked and said nothing.
     fn answer(&self) -> Option<Option<Wish>> {
         let said = fs::read_to_string(self.folder.join(ASKED)).ok()?;
-        Some(match said.trim() {
-            "yes" => Some(Wish::On),
-            "no" => Some(Wish::Off),
-            _ => None,
-        })
+        Some(folder::answered(&said).map(|yes| if yes { Wish::On } else { Wish::Off }))
     }
 
     fn news(&self) -> Option<News> {
@@ -95,27 +87,6 @@ impl Own {
         let done = command.args(words).stdin(Stdio::null()).output().map_err(|e| format!("{}: {e}", self.setup.display()))?;
         let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
         if done.status.success() { Ok(said(&done.stdout)) } else { Err(said(&done.stderr)) }
-    }
-}
-
-fn state() -> PathBuf {
-    let set = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-    set.or_else(|| Some(crate::settings::home()?.join(".local/state"))).unwrap_or_default().join("ori-term")
-}
-
-/// What an update brought.
-#[derive(Debug, Clone, PartialEq, Default)]
-struct News {
-    from: String,
-    to: String,
-    security: bool,
-    says: Vec<String>,
-}
-
-impl News {
-    fn read(text: &str) -> Option<Self> {
-        let all = |word: &'static str| text.lines().filter_map(move |l| l.strip_prefix(word)?.strip_prefix(' ').map(String::from));
-        Some(Self { from: all("from").next()?, to: all("to").next()?, security: all("security").any(|s| s == "yes"), says: all("says").collect() })
     }
 }
 
@@ -148,6 +119,18 @@ pub struct Updates {
 }
 
 impl Updates {
+    /// Why the setting does nothing in this copy, if so.
+    pub fn idle(&self) -> Option<&'static str> {
+        self.why_idle(keys::CAN)
+    }
+
+    fn why_idle(&self, can: bool) -> Option<&'static str> {
+        if !can {
+            return Some("This copy cannot verify updates; install them manually");
+        }
+        self.own.is_none().then_some("This copy is updated by the tool that installed it")
+    }
+
     /// Finds out once what there is to say, and when a look is due. Gives what the person
     /// told the installer, if the settings do not say it yet.
     fn begin(&mut self, own: Own, wish: Wish, now: SystemTime) -> Option<Wish> {
@@ -222,7 +205,7 @@ mod tests {
         }
 
         fn own(&self) -> Option<Own> {
-            Own::of(&self.0.join("0.8.0/ori-term"), &self.0.join("state"), true)
+            Own::of(&self.0.join("0.8.0/ori-term"), Some(self.0.join("state")), true)
         }
 
         fn write(&self, name: &str, text: &str) {
@@ -255,8 +238,12 @@ mod tests {
     #[test]
     fn a_build_without_a_key_neither_offers_nor_looks() {
         let trial = Trial::new("keyless", true);
-        let of = |can| Own::of(&trial.0.join("0.8.0/ori-term"), &trial.0.join("state"), can);
+        let of = |can| Own::of(&trial.0.join("0.8.0/ori-term"), Some(trial.0.join("state")), can);
         assert_eq!((of(true).is_some(), of(false)), (true, None));
+        let (ours, other) = (Updates { own: of(true), ..Updates::default() }, Updates::default());
+        assert!(ours.why_idle(true).is_none(), "the setting of a copy that updates itself is hidden");
+        assert!(ours.why_idle(false).unwrap().contains("verify") && other.why_idle(false) == ours.why_idle(false));
+        assert!(other.why_idle(true).unwrap().contains("the tool that installed it"));
         assert_eq!(keys::CAN, !keys::KEYS.trim().is_empty());
     }
 
@@ -278,7 +265,7 @@ mod tests {
         assert_eq!(updates.turn(Wish::On, now + DAY / 2), None);
         assert!(updates.turn(Wish::On, now + DAY * 2).is_some());
         // Another start on the same day.
-        trial.write(LOOKED, "");
+        trial.write(LOCK, "");
         let (mut updates, _) = trial.begun(Wish::On);
         assert_eq!(updates.turn(Wish::On, SystemTime::now() + DAY / 2), None);
         assert!(updates.turn(Wish::On, SystemTime::now() + DAY).is_some());
@@ -302,7 +289,7 @@ mod tests {
     #[test]
     fn a_clock_that_was_wrong_holds_no_look_back() {
         let trial = Trial::new("clock", true);
-        trial.write(LOOKED, "");
+        trial.write(LOCK, "");
         let before = SystemTime::now() - DAY * 400;
         assert_eq!(trial.own().unwrap().due(before), before);
     }

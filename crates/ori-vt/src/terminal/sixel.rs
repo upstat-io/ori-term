@@ -326,14 +326,14 @@ impl Sixel {
 }
 
 /// From hundredths.
-fn rgb(color: [u32; 3]) -> [u8; 4] {
+pub(super) fn rgb(color: [u32; 3]) -> [u8; 4] {
     let [r, g, b] = color.map(|c| ((c * 255 + 50) / 100) as u8);
     [r, g, b, 255]
 }
 
 /// Hue in degrees, of which blue is the first, then lightness and saturation in
 /// hundredths.
-fn hls(hue: u32, lightness: u32, saturation: u32) -> [u8; 4] {
+pub(super) fn hls(hue: u32, lightness: u32, saturation: u32) -> [u8; 4] {
     let (l, s) = (lightness as f32 / 100.0, saturation as f32 / 100.0);
     let reach = s * l.min(1.0 - l);
     let part = |turn: u32| {

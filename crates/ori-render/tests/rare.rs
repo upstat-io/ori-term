@@ -83,6 +83,9 @@ const SIZES: [f32; 3] = [16.0, 20.0, 32.0];
 
 #[test]
 fn raised_and_lowered_letters_are_smaller_and_keep_to_their_cells() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         let mut s = Stage::new(size, "HHHH");
         let plain = s.shoot();
@@ -102,6 +105,9 @@ fn raised_and_lowered_letters_are_smaller_and_keep_to_their_cells() {
 
 #[test]
 fn letters_that_are_small_already_stay_as_they_are() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(9.0, "HgH");
     let plain = s.shoot();
     s.terminal.advance(b"\r\x1b[73mH\x1b[74mg\x1b[mH");
@@ -123,6 +129,9 @@ fn sides(s: &Stage, shot: &Shot, cell: (i32, i32)) -> u8 {
 
 #[test]
 fn ruled_lines_stand_on_the_edges_of_their_cells() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         let mut s = Stage::new(size, "\x1b[15;2;3;1;3,r");
         let seen = |s: &mut Stage| {
@@ -142,6 +151,9 @@ fn ruled_lines_stand_on_the_edges_of_their_cells() {
 
 #[test]
 fn a_ruled_line_goes_over_letters_and_grounds() {
+    if alone::is_missing() {
+        return;
+    }
     let mut s = Stage::new(20.0, "\x1b[31;44m\u{2588}\u{2588}\x1b[m\x1b[4;1;1;1;1,r");
     let shot = s.shoot();
     let light = s.cells.light;
@@ -151,6 +163,9 @@ fn a_ruled_line_goes_over_letters_and_grounds() {
 
 #[test]
 fn a_frame_stays_whole_around_text_that_runs_from_right_to_left() {
+    if alone::is_missing() {
+        return;
+    }
     let frame = "\x1b[15;1;6;1;3,r";
     let mut empty = Stage::new(20.0, frame);
     let mut s = Stage::new(20.0, &format!("{frame}\r\n \u{5d0}\u{5d1}\u{5d2}"));
@@ -165,6 +180,9 @@ fn a_frame_stays_whole_around_text_that_runs_from_right_to_left() {
 
 #[test]
 fn a_frame_goes_around_all_that_stand_together() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         let mut s = Stage::new(size, "\x1b[51m  \x1b[54m \x1b[51m \x1b[m");
         let shot = s.shoot();
@@ -174,6 +192,9 @@ fn a_frame_goes_around_all_that_stand_together() {
 
 #[test]
 fn a_circle_goes_around_each_letter_and_none_around_nothing() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         let mut s = Stage::new(size, "\x1b[52mi i\x1b[54mi");
         let shot = s.shoot();
@@ -189,6 +210,9 @@ fn a_circle_goes_around_each_letter_and_none_around_nothing() {
 
 #[test]
 fn ideograms_have_lines_below_and_above_and_a_mark_of_stress() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         let mut s = Stage::new(size, "\x1b[60m \x1b[61m \x1b[62m \x1b[63m \x1b[64m \x1b[65m \x1b[4m \x1b[21m ");
         let shot = s.shoot();
@@ -207,6 +231,9 @@ fn ideograms_have_lines_below_and_above_and_a_mark_of_stress() {
 
 #[test]
 fn the_ground_of_a_small_letter_fills_its_cell() {
+    if alone::is_missing() {
+        return;
+    }
     for size in SIZES {
         for style in ["73", "74", "73;52", "51"] {
             let mut s = Stage::new(size, "...");
@@ -235,6 +262,9 @@ fn the_ground_of_a_small_letter_fills_its_cell() {
 
 #[test]
 fn black_letters_are_those_of_unicode_where_a_font_has_them() {
+    if alone::is_missing() {
+        return;
+    }
     for (asked, shown) in [("\x1b[20mAbz 1\u{e9}", "\u{1d504}\u{1d51f}\u{1d537} 1\u{e9}"), ("\x1b[20mCHIRZ", "\u{212d}\u{210c}\u{2111}\u{211c}\u{2128}"), ("\x1b[20;1mAZaz", "\x1b[1m\u{1d56c}\u{1d585}\u{1d586}\u{1d59f}")] {
         let (mut plain, mut s, mut wanted) = (Stage::new(20.0, asked), Stage::new(20.0, asked), Stage::new(20.0, shown));
         plain.terminal.advance(b"\r\x1b[10m");

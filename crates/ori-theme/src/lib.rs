@@ -16,7 +16,7 @@ mod formats;
 mod scheme;
 
 pub use color::Rgb;
-pub use derive::{Chrome, derive};
+pub use derive::{Chrome, READABLE, derive};
 pub use export::{export, export_set};
 pub use formats::registry::Format;
 pub use scheme::{Scheme, Shade};

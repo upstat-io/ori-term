@@ -27,6 +27,20 @@ impl Deref for Alone {
     }
 }
 
+/// Whether there is nothing to draw with, which is so on a Mac in a virtual machine. It says so
+/// and why, and the test is left out. Any other system has to have a device, if only one that the
+/// processor plays, and its tests fail without.
+pub fn is_missing() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let mut one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let instance = one.get_or_insert_with(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()));
+    let Err(why) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return false };
+    eprintln!("skipped: this Mac has no graphics device ({why})");
+    true
+}
+
 /// Waits until no other test has it. A test that asks again while it has it gets the same, or it
 /// would wait for itself; `failed` is then the one it gave first.
 pub fn gpu(failed: impl Fn() + Send + Sync + 'static) -> Rc<Alone> {

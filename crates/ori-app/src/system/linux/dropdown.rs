@@ -1,7 +1,7 @@
 //! Where a window can go that drops down. Wayland places windows as it likes, and KDE has a
 //! way to be told. Elsewhere rules of the desktop can place it, by a name of its own.
 
-use super::{bus, foreign};
+use super::{bus, foreign, xforward};
 use crate::system::Area;
 use std::io::{BufReader, Write};
 use std::time::Duration;
@@ -13,7 +13,9 @@ use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::Zxd
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
 use wayland_protocols_plasma::plasma_shell::client::org_kde_plasma_shell::OrgKdePlasmaShell;
 use wayland_protocols_plasma::plasma_shell::client::org_kde_plasma_surface::{self, OrgKdePlasmaSurface};
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
+use winit::monitor::MonitorHandle;
 use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 use winit::window::{ActivationToken, Window, WindowAttributes, WindowLevel};
@@ -107,11 +109,25 @@ fn active() -> Option<String> {
 
 /// The screen that is meant by a name, by `first` or by `pointer`.
 pub fn area(event_loop: &ActiveEventLoop, wanted: &str) -> Option<Area> {
-    let Some(screens) = screens(event_loop) else { return crate::system::pointed(event_loop, wanted, super::free) };
+    let Some(screens) = screens(event_loop) else { return crate::system::pointed(event_loop, wanted, told) };
     let named = |name: &str| screens.iter().find(|a| a.name == name);
     let found = named(wanted).or_else(|| if wanted == "first" { None } else { named(&active()?) });
     let first = || screens.iter().min_by(|a, b| a.corner.0.hypot(a.corner.1).total_cmp(&b.corner.0.hypot(b.corner.1)));
     found.or_else(first).cloned()
+}
+
+/// The part of a screen of X11 that is free of bars, if the window manager says so.
+fn told(screen: &MonitorHandle) -> (PhysicalPosition<f64>, PhysicalSize<f64>) {
+    let whole = (screen.position().cast::<f64>().into(), screen.size().cast::<f64>().into());
+    let part = xforward::free().and_then(|area| common(whole, area.map(f64::from)));
+    part.map_or_else(|| super::free(screen), |(corner, size)| (corner.into(), size.into()))
+}
+
+/// What of a screen, with its corner and size, lies in an area. None if nothing does.
+fn common((corner, size): ((f64, f64), (f64, f64)), [x, y, width, height]: [f64; 4]) -> Option<((f64, f64), (f64, f64))> {
+    let (left, top) = (corner.0.max(x), corner.1.max(y));
+    let (right, bottom) = ((corner.0 + size.0).min(x + width), (corner.1 + size.1).min(y + height));
+    (right > left && bottom > top).then_some(((left, top), (right - left, bottom - top)))
 }
 
 pub fn dropping(attributes: WindowAttributes, token: Option<String>) -> WindowAttributes {
@@ -153,7 +169,7 @@ pub fn hung(window: &Window, (x, y): (f64, f64)) -> Option<Hung> {
 
 /// Brings a window forward. False where the system leaves that to the person.
 pub fn raise(window: &Window, token: Option<String>) -> bool {
-    if super::bring(window, token) {
+    if xforward::bring(window, token.as_deref()) || super::bring(window, token) {
         return true;
     }
     let free = !matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)));
@@ -161,4 +177,18 @@ pub fn raise(window: &Window, token: Option<String>) -> bool {
         window.focus_window();
     }
     free
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bar_on_one_screen_takes_nothing_from_the_next() {
+        // Two screens side by side, the second lower, with a bar at the foot of the first.
+        let area = [0.0, 0.0, 3520.0, 1040.0];
+        assert_eq!(common(((0.0, 0.0), (1920.0, 1080.0)), area), Some(((0.0, 0.0), (1920.0, 1040.0))));
+        assert_eq!(common(((1920.0, 0.0), (1600.0, 900.0)), area), Some(((1920.0, 0.0), (1600.0, 900.0))));
+        assert_eq!(common(((3520.0, 0.0), (800.0, 600.0)), area), None);
+    }
 }

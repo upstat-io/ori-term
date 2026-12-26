@@ -15,7 +15,7 @@ fn registry() -> Registry<()> {
         ("input.keys", SettingScope::Global, map, json!({})),
         ("app.trusts", SettingScope::Hand, Kind::Bool, json!(false)),
     ] {
-        let setting = Setting { id: id.into(), title: id.into(), help: String::new(), docs: String::new(), page: "Test".into(), scope, kind, default, unit: String::new(), options: Vec::new(), also: String::new(), systems: Vec::new() };
+        let setting = Setting { id: id.into(), title: id.into(), help: String::new(), docs: String::new(), page: "Test".into(), scope, kind, default, unit: String::new(), options: Vec::new(), also: String::new(), systems: Vec::new(), later: None };
         registry.add_setting(&Owner::App, setting).unwrap();
     }
     registry

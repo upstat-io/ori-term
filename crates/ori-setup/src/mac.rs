@@ -1,7 +1,7 @@
 //! On a Mac, where a person puts the app in place by dragging it, and takes it away the same
 //! way. So this only brings a copy up to date. It lies in the bundle, beside the app.
 
-use crate::{Result, place, words};
+use crate::{Result, folder, place, words};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -26,11 +26,7 @@ fn ours() -> Result<(PathBuf, PathBuf)> {
     if !replaceable(bundle) {
         return Err(words::not_writable(&bundle.display().to_string()));
     }
-    let set = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    let state = set("XDG_STATE_HOME").or_else(|| Some(set("HOME")?.join(".local/state"))).ok_or(words::NO_HOME)?;
-    // Not beside the app: whoever drags that to the bin would leave this behind in the folder
-    // of all applications.
-    Ok((bundle.into(), state.join("ori-term/update")))
+    Ok((bundle.into(), folder::on_a_mac().ok_or(words::NO_HOME)?))
 }
 
 pub fn update(itself: bool) -> Result<()> {

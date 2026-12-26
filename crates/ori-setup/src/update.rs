@@ -1,6 +1,7 @@
 //! Looking for a newer version, and fetching it. One small file on the release page says
 //! what there is, and nothing of it counts before its signature is found good.
 
+use crate::folder::{self, LOCK, SEEN};
 use crate::{Result, keys, place, words};
 use minisign_verify::{PublicKey, Signature};
 use sha2::{Digest, Sha256};
@@ -9,14 +10,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// What lies in the folder of the update, beside the app: when the last list was signed that
-/// was found good, the keys it named, and what the app has to tell once after an update.
-const SEEN: &str = "seen";
+/// What lies in the folder for the installer alone: the keys that the last good list named.
 const KEYS: &str = "keys";
-const TOLD: &str = "news";
-/// What the person said when the installer asked, for the app to take over.
-#[cfg(not(target_os = "macos"))]
-const ASKED: &str = "asked";
 /// The version that the person went back from.
 const LEFT: &str = "left";
 
@@ -57,9 +52,8 @@ pub fn run(folder: &Path, itself: bool, install: impl Fn(&Path, &str) -> Result<
     let done = install(&file, &new);
     let _ = fs::remove_file(&file);
     done.map_err(|why| words::not_updated(&why))?;
-    let lines: String = news.says.iter().map(|l| format!("says {l}\n")).collect();
-    let text = format!("from {}\nto {new}\nsecurity {}\n{lines}", env!("CARGO_PKG_VERSION"), if news.security { "yes" } else { "no" });
-    place::write(&folder.join(TOLD), text.as_bytes(), false).map_err(told)?;
+    let brought = folder::News { from: env!("CARGO_PKG_VERSION").into(), to: new.clone(), security: news.security, says: news.says };
+    place::write(&folder.join(folder::NEWS), brought.written().as_bytes(), false).map_err(told)?;
     let _ = fs::remove_file(folder.join(LEFT));
     println!("{}", words::updated(&new));
     Ok(())
@@ -70,7 +64,7 @@ pub fn hold(folder: &Path) -> Result<File> {
     let told = |e: std::io::Error| format!("{}: {e}", folder.display());
     fs::create_dir_all(folder).map_err(told)?;
     // Windows locks no file that is open for appending alone.
-    let lock = File::options().create(true).truncate(false).write(true).open(folder.join("lock")).map_err(told)?;
+    let lock = File::options().create(true).truncate(false).write(true).open(folder.join(LOCK)).map_err(told)?;
     lock.try_lock().map_err(|e| match e {
         fs::TryLockError::WouldBlock => words::BUSY.into(),
         fs::TryLockError::Error(e) => told(e),
@@ -82,7 +76,7 @@ pub fn hold(folder: &Path) -> Result<File> {
 /// if nothing said that the person has left it.
 pub fn went_back(folder: &Path, to: &str) -> Result<()> {
     const OWN: &str = env!("CARGO_PKG_VERSION");
-    let _ = fs::remove_file(folder.join(TOLD));
+    let _ = fs::remove_file(folder.join(folder::NEWS));
     let left = folder.join(LEFT);
     if version(to) < version(OWN) {
         place::write(&left, OWN.as_bytes(), false).map_err(|e| format!("{}: {e}", left.display()))?;
@@ -96,14 +90,14 @@ pub fn went_back(folder: &Path, to: &str) -> Result<()> {
 /// Whether the installer has to ask about updates: only where they can work, and once.
 #[cfg(not(target_os = "macos"))]
 pub fn is_open(folder: &Path) -> bool {
-    keys::CAN && !folder.join(ASKED).exists()
+    keys::CAN && !folder.join(folder::ASKED).exists()
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn answer(folder: &Path, yes: bool) -> Result<()> {
     let told = |e: std::io::Error| format!("{}: {e}", folder.display());
     fs::create_dir_all(folder).map_err(told)?;
-    place::write(&folder.join(ASKED), if yes { b"yes\n" } else { b"no\n" }, false).map_err(told)
+    place::write(&folder.join(folder::ASKED), folder::answer(yes).as_bytes(), false).map_err(told)
 }
 
 /// Starts a package that is an installer, the same that a person would start.
@@ -178,7 +172,7 @@ pub fn read(whole: &[u8], keys: &str, system: &str) -> Result<News> {
     }
 
     let text = std::str::from_utf8(signed).map_err(|_| BROKEN)?;
-    let all = |word: &'static str| text.lines().filter_map(move |l| l.strip_prefix(word)?.strip_prefix(' '));
+    let all = |word| folder::all(text, word);
     // A later kind of file has another first line, and may mean other things by its words.
     if text.lines().next() != Some("ori-term 1") {
         return Err(words::LATER_LIST.into());
@@ -194,7 +188,7 @@ pub fn read(whole: &[u8], keys: &str, system: &str) -> Result<News> {
     Ok(News {
         version: all("version").next().and_then(version).ok_or(BROKEN)?,
         signed: all("signed").next().and_then(|s| s.parse().ok()).ok_or(BROKEN)?,
-        security: all("security").next() == Some("yes"),
+        security: folder::is_security(text),
         says: all("says").map(String::from).collect(),
         keys: all("key").filter(|k| k.starts_with(KIND)).map(String::from).collect(),
         package,

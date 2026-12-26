@@ -2,17 +2,20 @@
 //! follows from it. A changed file changes everything that is open.
 
 mod declared;
+mod draft;
 mod now;
 mod store;
 
 pub use declared::{PAGES, Page, SIZES, declared};
-pub use now::{Ask, Bar, Bell, Edge, Full, Keypad, LEAST_LIST, MOST_LIST, Motion, Now, OnClose, Restore, Style, Whose};
+pub use draft::asks;
+pub use now::{Ask, Bar, Bell, Edge, Full, Keypad, LEAST_LIST, MOST_LIST, Motion, Now, OnClose, Restore, Stays, Style, Whose};
 pub use store::{Store, beside, expanded, home, usual_path};
 
 use crate::system;
 use crate::app::{App, Signal};
 use crate::bindings::When;
 use crate::commands::{act, Declared, Handler, Outcome};
+use crate::graphics::{self, Canvas, Shows};
 use crate::keys::Chord;
 use crate::links::Reading;
 use crate::opening;
@@ -60,7 +63,6 @@ impl App {
             window.style = now.style;
             window.lay_paper(now.paper.clone());
             window.preview = now.preview;
-            window.follow_ground();
             // One that was zoomed keeps its size.
             if window.font_size == was.text_size {
                 window.font_size = now.text_size;
@@ -68,6 +70,12 @@ impl App {
         }
         self.consoles.values_mut().for_each(|c| c.follow(&self.settings));
         self.restyle();
+        // After the colors, which lie over all of a window on some desktops.
+        for window in &mut self.windows {
+            window.follow_ground();
+            // Now and not with the next picture, as an open settings screen says what came of it.
+            window.let_through(self.graphics.as_ref());
+        }
         self.follow_effects();
         self.keying.forget_option();
         self.look_for_own_fonts();
@@ -118,17 +126,24 @@ impl App {
         if let Some(value) = &mut value {
             self.registry.check_setting(id, value)?;
         }
+        self.write_settings(&[Change { id: id.into(), profile: profile.map(String::from), value }])?;
+        Ok(Outcome::DONE)
+    }
+
+    /// Writes some changes to the file together, and lets them count at once.
+    pub fn write_settings(&mut self, changes: &[Change]) -> Result<()> {
         // As it is now, whoever wrote it last.
         let text = ori_config::load(&self.settings.path)?.unwrap_or_default();
-        let change = Change { id: id.into(), profile: profile.map(String::from), value };
-        let changed = ori_config::change(&text, &[change])?;
+        let changed = ori_config::change(&text, changes)?;
         if changed != text {
             ori_config::save(&self.settings.path, &changed).with_context(|| format!("Could not write file \"{}\"", self.settings.path.display()))?;
         }
         // The newer word counts over one that was not saved.
-        self.settings.draft.retain(|c| (c.id.as_str(), c.profile.as_deref()) != (id, profile));
+        for change in changes {
+            self.settings.withdraw(&change.id, change.profile.as_deref());
+        }
         self.reload_settings();
-        Ok(Outcome::DONE)
+        Ok(())
     }
 
     /// Takes a plugin off the list of those that run.
@@ -143,9 +158,11 @@ impl App {
         self.set(&given, Some(Value::Object(enabled))).map(drop)
     }
 
-    /// What the settings screen shows of a profile, or outside of them.
-    fn facts(&self, profile: Option<&str>) -> Facts {
-        let store = &self.settings;
+    /// What the settings screen shows of a profile, or outside of them, with all that waits to
+    /// be saved.
+    fn facts(&self, at: usize, profile: Option<&str>) -> Facts {
+        let drafted = if self.settings.draft.is_empty() { None } else { self.settings.drafted(&self.registry).ok() };
+        let store = drafted.as_ref().unwrap_or(&self.settings);
         let item = |title: &str, detail: &str, value: Value| Item { title: title.into(), detail: detail.into(), keys: String::new(), also: written(&value), choice: Choice::Value(value) };
         let commands = || {
             let all = self.registry.commands().flat_map(|(_, c)| ways(c).into_iter().map(move |way| (c, way)));
@@ -156,7 +173,10 @@ impl App {
         };
         let fonts = |font: Font| self.fonts[font as usize].iter().map(|n| item(n, if n == BUILT_IN { "Built-in" } else { "Font" }, json!(n))).collect();
         let entry = |setting: &Setting| {
-            let value = store.file.get(setting, profile).clone();
+            let waits = self.settings.proposed(&setting.id, profile);
+            // In a file that is broken nothing can be tried, and what waits is shown by itself.
+            let alone = waits.filter(|_| drafted.is_none()).and_then(|c| c.value.as_ref());
+            let value = alone.unwrap_or_else(|| store.file.get(setting, profile)).clone();
             let offers = match setting.id.as_str() {
                 "colors.scheme" | "colors.light_scheme" => store.schemes().iter().map(|n| item(n, "Color scheme", json!(n))).collect(),
                 "text.family" | "text.bold_family" | "text.italic_family" => fonts(Font::Mono),
@@ -168,13 +188,24 @@ impl App {
                 _ => Vec::new(),
             };
             let unset = match setting.id.as_str() {
-                "text.family" => store.unchosen_font(Font::Mono),
-                "window.interface_font" => store.unchosen_font(Font::Interface),
+                "text.family" => self.settings.unchosen_font(Font::Mono),
+                "window.interface_font" => self.settings.unchosen_font(Font::Interface),
                 _ => String::new(),
             };
+            let idle = match setting.id.as_str() {
+                crate::updates::SETTING => self.updates.idle().map(String::from),
+                _ => screen::elsewhere(setting),
+            };
+            let idle = idle.unwrap_or_default();
+            let usual = if profile.is_some() { store.file.get(setting, None) } else { &setting.default };
+            let differs = !screen::alike(&value, usual);
             let swatches = if setting.id == store.scheme_of(profile).0 { store.theme(profile).swatches() } else { Vec::new() };
-            let here = |c: &&Change| c.id == setting.id && c.profile.as_deref() == profile;
-            Entry { set: store.file.is_set(&setting.id, profile), unsaved: store.draft.iter().any(|c| here(&c)), setting: setting.clone(), value, offers, swatches, unset }
+            let note = match setting.id.as_str() {
+                "window.opacity" => self.through(store, at),
+                "window.blur" => self.blur(store),
+                _ => "",
+            };
+            Entry { set: store.file.is_set(&setting.id, profile), differs, unsaved: waits.is_some(), setting: setting.clone(), value, offers, swatches, unset, idle, note }
         };
         let mut settings = self.registry.settings_as_declared();
         // What a plugin adds to a group stands with the rest of it.
@@ -189,16 +220,17 @@ impl App {
             entries: settings.into_iter().map(entry).collect(),
             profiles: store.profiles().map(String::from).collect(),
             path: store.path.display().to_string(),
-            problem: self.problem(),
-            unsaved: store.draft.len(),
-            keys: if profile.is_none() { self.keys() } else { Vec::new() },
-            sample: Some(Sample::new(store.theme(profile), store.now.text_size as f64, store.now.style.line_height as f64, self.shape(), store.now.style.contrast)),
+            problem: self.problem().or_else(|| Some(store.problem_beside(&self.settings)?.what.clone())),
+            unsaved: self.settings.draft.len(),
+            revert: self.settings.saved.as_ref().map(|s| s.undone),
+            keys: if profile.is_none() { self.keys(store) } else { Vec::new() },
+            sample: Some(Sample::new(store.theme(profile), store.now.text_size as f64, store.now.style.line_height as f64, self.shape(store),store.now.style.contrast, store.rules(&self.registry, profile).bold_is_bright)),
         }
     }
 
     /// Every way to run a command that a list offers and every other that a key runs, by
     /// category, with all the keys of each.
-    fn keys(&self) -> Vec<Row> {
+    fn keys(&self, store: &Store) -> Vec<Row> {
         let full = |id: &str, given: &Values| {
             let mut all = given.clone();
             self.registry.prepare(id, &mut all).ok().map(|_| all)
@@ -211,8 +243,8 @@ impl App {
                 rows.push((row, full(&command.id, &arguments), When::Always));
             }
         }
-        let own: BTreeMap<String, &String> = self.setting("input.keys").ok().and_then(|s| self.settings.file.get(s, None).as_object()).into_iter().flatten().map(|(k, _)| (plain(k), k)).collect();
-        for binding in &self.settings.bindings {
+        let own: BTreeMap<String, &String> = self.setting("input.keys").ok().and_then(|s| store.file.get(s, None).as_object()).into_iter().flatten().map(|(k, _)| (plain(k), k)).collect();
+        for binding in &store.bindings {
             let spelled = binding.chords.iter().map(|c| c.written()).collect::<Vec<_>>().join(" ");
             let (id, all) = match &binding.command {
                 Some(id) => (id.as_str(), full(id, &binding.arguments)),
@@ -249,15 +281,15 @@ impl App {
     }
 
     /// The person's own shape of the cursor.
-    fn shape(&self) -> &str {
-        self.setting("cursor.shape").ok().and_then(|s| self.settings.file.get(s, None).as_str()).unwrap_or_default()
+    fn shape<'a>(&'a self, store: &'a Store) -> &'a str {
+        self.setting("cursor.shape").ok().and_then(|s| store.file.get(s, None).as_str()).unwrap_or_default()
     }
 
     /// Has every settings screen that is open show what is so now.
     pub fn show_settings(&mut self) {
         for at in 0..self.windows.len() {
             let Some(screen) = self.windows[at].overlay.as_ref().and_then(Overlay::screen) else { continue };
-            let facts = self.facts(screen.profile());
+            let facts = self.facts(at, screen.profile());
             if let Some(Overlay { open: Open::Settings(screen), .. }) = &mut self.windows[at].overlay {
                 screen.update(facts);
             }
@@ -270,22 +302,44 @@ impl App {
         self.windows[at].refresh();
         match act {
             Act::Nothing | Act::Shown => {}
-            Act::Close => self.close_overlay(at),
+            Act::Close => self.leave_overlay(at),
+            Act::Leave(save, next) => {
+                if !save {
+                    self.settings.draft.clear();
+                }
+                let result = self.save_settings();
+                self.fail_if(result);
+                self.show_settings();
+                // What could not be saved stays on the screen.
+                if self.settings.waits() {
+                    return;
+                }
+                self.close_overlay(at);
+                match next {
+                    Some(screen::Next::Run(command, arguments)) => self.command(event_loop, at, &command, arguments),
+                    Some(screen::Next::End(content, killed)) => self.close_answered(event_loop, content, killed),
+                    None => {}
+                }
+            }
             Act::Turn => self.show_settings(),
-            Act::Run(command) => self.command(event_loop, at, command, Values::new()),
-            Act::File(id) => self.command(event_loop, at, screen::FILE, Values::from_iter([("id".to_string(), json!(id))])),
-            Act::Set(id, value) if self.is_by_hand(&id) => {
-                if let Err(why) = self.say_by_hand(&id, value) {
-                    self.fail(why.to_string());
+            // These stay on the screen, and others leave it.
+            Act::Run(command) if ![screen::SAVE, screen::CANCEL, screen::REVERT].contains(&command) && self.asks_to_leave(at, Some((command.into(), Values::new()))) => {}
+            Act::Run(command) => {
+                self.command(event_loop, at, command, Values::new());
+                // Why it did not work is said there too.
+                self.show_settings();
+            }
+            Act::File(id) => {
+                let given = Values::from_iter([("id".to_string(), json!(id))]);
+                if !self.asks_to_leave(at, Some((screen::FILE.into(), given.clone()))) {
+                    self.command(event_loop, at, screen::FILE, given);
                 }
             }
             Act::Set(id, value) => {
                 let profile = self.windows[at].overlay.as_ref().and_then(Overlay::screen).and_then(|s| s.profile().map(String::from));
-                self.follow_settings(|store, registry| {
-                    store.propose(Change { id, profile, value });
-                    store.load(registry);
-                });
-                self.follow_plugins();
+                let result = self.propose_setting(Change { id, profile, value });
+                self.fail_if(result);
+                self.show_settings();
             }
         }
     }
@@ -333,16 +387,50 @@ impl App {
         }
     }
 
-    /// A click beside what is open closes it, unless something would be left undone.
+    /// A click beside what is open closes it, and asks first if something is not saved.
     pub fn leave_overlay(&mut self, at: usize) {
-        let overlay = self.windows[at].overlay.as_ref();
-        // Beside the panel of a theme are the panes that it is tried on.
-        if overlay.is_some_and(|o| o.making().is_some()) {
+        // A theme that is being made is not left by a click that went beside its panel.
+        if self.windows[at].overlay.as_ref().is_some_and(|o| o.making().is_some()) {
             return;
         }
-        let screen = overlay.is_some_and(|o| o.screen().is_some());
-        if !screen || self.settings.draft.is_empty() {
+        if !self.asks_to_leave(at, None) {
             self.close_overlay(at);
+        }
+    }
+
+    pub fn open_settings(&mut self, at: usize) {
+        self.look_for_fonts();
+        let screen = Screen::new(None, self.facts(at, None));
+        self.open_overlay(at, Open::Settings(Box::new(screen)), None);
+    }
+
+    /// Why a window stays solid although it should not.
+    fn through(&self, store: &Store, at: usize) -> &'static str {
+        let window = &self.windows[at];
+        // What waits to be saved has changed nothing yet.
+        if store.now.style.opacity == u8::MAX || !window.wants_through() {
+            return "";
+        }
+        match &window.canvas {
+            // The processor draws first, until the GPU has started.
+            Some(Canvas::Cpu(_)) if self.starting.is_some() && !graphics::is_starting() => "No GPU is available, so windows stay solid.",
+            Some(Canvas::Gpu(surface)) => match surface.through() {
+                Some(Shows::Anew) => "This window stays solid on X11. Open a new window.",
+                Some(Shows::No) => "The desktop or GPU driver keeps windows solid.",
+                Some(Shows::Yes) | None => "",
+            },
+            _ => "",
+        }
+    }
+
+    /// Why blur would show nothing as things are.
+    fn blur(&self, store: &Store) -> &'static str {
+        if store.now.style.opacity == u8::MAX {
+            "Window opacity is 100% — lower it to see blur"
+        } else if self.windows.iter().any(|w| w.is_refused_blur()) {
+            "Desktop blur is off — turn it on in KDE System Settings > Desktop Effects > Blur"
+        } else {
+            ""
         }
     }
 
@@ -402,38 +490,31 @@ fn unsaved(_: &str, _: &Values) -> Result<(), String> {
 
 pub fn commands() -> Vec<Declared> {
     let none = Schema::default;
-    let profile = |s: Schema| s.with_default("profile", Kind::Text.optional(), Value::Null, "Name of the profile to read from or write to. Defaults to the general settings.");
-    let one = || profile(Schema::default().required("id", Kind::Text, "ID of the setting, such as `cursor.shape`."));
+    let profile = |s: Schema, help| s.with_default("profile", Kind::Text.optional(), Value::Null, help);
+    let read = |s| profile(s, "Name of the profile to read from. If left out, values come from the general settings.");
+    let id = || Schema::default().required("id", Kind::Text, "ID of the setting, such as `cursor.shape`.");
+    let one = || profile(id(), "Name of the profile to change. If left out, changes apply to the general settings.");
     vec![
         act("settings.open", "Open settings", "App", Effect::Arranges, none(), |app, _, at, _| {
             // The same key closes it again.
             if app.windows[at].overlay.as_ref().is_some_and(|o| o.screen().is_some()) {
                 app.leave_overlay(at);
             } else {
-                app.look_for_fonts();
-                let screen = Screen::new(None, app.facts(None));
-                app.open_overlay(at, Open::Settings(Box::new(screen)), None);
+                app.open_settings(at);
             }
             Ok(Outcome::DONE)
         }).keeps_overlay(),
         act(screen::SAVE, "Save settings", "Settings", Effect::Risks, none(), |app, _, _, _| {
-            if !app.settings.draft.is_empty() {
-                // As it is now, whoever wrote it last.
-                let path = app.settings.path.clone();
-                let text = ori_config::load(&path)?.unwrap_or_default();
-                let changed = ori_config::change(&text, &app.settings.draft)?;
-                ori_config::save(&path, &changed).with_context(|| format!("writing {}", path.display()))?;
-                app.settings.draft.clear();
-            }
-            app.reload_settings();
+            app.save_settings()?;
             Ok(Outcome::DONE)
         }).guarded(unsaved),
-        act(screen::CANCEL, "Discard unsaved changes to settings", "Settings", Effect::Arranges, none(), |app, _, at, _| {
+        act(screen::CANCEL, "Discard unsaved changes to settings", "Settings", Effect::Arranges, none(), |app, _, _, _| {
             app.settings.draft.clear();
-            app.reload_settings();
-            if app.windows[at].overlay.as_ref().is_some_and(|o| o.screen().is_some()) {
-                app.close_overlay(at);
-            }
+            app.show_settings();
+            Ok(Outcome::DONE)
+        }).guarded(unsaved),
+        act(screen::REVERT, "Undo or redo last settings save", "Settings", Effect::Risks, none(), |app, _, _, _| {
+            app.revert()?;
             Ok(Outcome::DONE)
         }).guarded(unsaved),
         act(screen::FILE, "Open settings file", "App", Effect::Risks, none().with_default("id", Kind::Text.optional(), Value::Null, "ID of the setting to jump to. If omitted, the settings file opens as usual."), |app, event_loop, at, given| {
@@ -463,7 +544,7 @@ pub fn commands() -> Vec<Declared> {
             app.reload_settings();
             Ok(Outcome::DONE)
         }),
-        act("settings.list", "Returns all settings with their current value, default, and allowed values", "Settings", Effect::Reads, profile(none()), |app, _, _, given| {
+        act("settings.list", "Returns all settings with their current value, default, and allowed values", "Settings", Effect::Reads, read(none()), |app, _, _, given| {
             let (_, profile) = named(given);
             let all = app.registry.settings().map(|(_, s)| {
                 let mut told = json!(s);
@@ -473,7 +554,7 @@ pub fn commands() -> Vec<Declared> {
             });
             Ok(all.collect::<Value>().into())
         }).needs(&[Right::Processes]),
-        act("settings.get", "Returns the current value of one setting", "Settings", Effect::Reads, one(), |app, _, _, given| {
+        act("settings.get", "Returns the current value of one setting", "Settings", Effect::Reads, read(id()), |app, _, _, given| {
             let (id, profile) = named(given);
             Ok(app.settings.file.get(app.setting(id)?, profile).clone().into())
         }).needs_for(what_is_read),
@@ -481,7 +562,7 @@ pub fn commands() -> Vec<Declared> {
         act("settings.reset", "Removes one setting from the settings file and restores its default", "Settings", Effect::Risks, one(), |app, _, _, given| app.set(given, None)).guarded(own_setting),
         act("settings.file", "Returns the path of the settings file, its profiles, and any errors", "Settings", Effect::Reads, none(), |app, _, _, _| {
             let store = &app.settings;
-            let problems: Vec<_> = store.problems.iter().map(|p| json!({ "line": p.line, "column": p.column, "what": p.what })).collect();
+            let problems: Vec<_> = store.problems.iter().map(|p| json!({ "file": p.file.as_ref().unwrap_or(&store.path).to_string_lossy(), "line": p.line, "column": p.column, "what": p.what })).collect();
             Ok(json!({ "path": store.path.to_string_lossy(), "exists": store.path.exists(), "profiles": store.profiles().collect::<Vec<_>>(), "problems": problems }).into())
         }),
         act("settings.defaults", "Returns a full example settings file with all defaults and explanations", "Settings", Effect::Reads, none(), |app, _, _, _| Ok(json!(ori_config::print(&app.registry)).into())),

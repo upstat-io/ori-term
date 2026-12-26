@@ -72,6 +72,35 @@ const CAPABILITIES: &[(&str, &str)] = &[
     ("kitty-query-allow_hyperlinks", "yes"),
 ];
 
+/// When a program is told of something that the terminal can do.
+enum Only {
+    Always,
+    KeyTexts,
+    StatusLines,
+}
+
+/// The numbers of DEC for what a program can rely on, in their order: Sixel, erasing what is not
+/// protected, characters and texts for keys that it loads, national sets, a status line, technical
+/// characters, moving columns, colours, rectangles, a locator, macros and ruled lines. The last is
+/// not of DEC and says that text may go to the clipboard. Neovim reads 16 numbers, the class
+/// among them, so the sets of single languages, which are there, are not told.
+const ATTRIBUTES: &[(u8, Only)] = &[
+    (4, Only::Always),
+    (6, Only::Always),
+    (7, Only::Always),
+    (8, Only::KeyTexts),
+    (9, Only::Always),
+    (11, Only::StatusLines),
+    (15, Only::Always),
+    (21, Only::Always),
+    (22, Only::Always),
+    (28, Only::Always),
+    (29, Only::Always),
+    (32, Only::Always),
+    (43, Only::Always),
+    (52, Only::Always),
+];
+
 /// As `uname` has it.
 const SYSTEM: &str = if cfg!(target_os = "macos") {
     "Darwin"
@@ -119,6 +148,29 @@ impl Machine {
                 _ => self.replies.push(first),
             }
         }
+    }
+
+    /// What the terminal can do, for DA1 and for DECID, which asked the same before it. What
+    /// the owner does not let programs do is not told either.
+    pub(super) fn report_attributes(&mut self) {
+        let mut out = String::from("\x1b[?62");
+        for (number, only) in ATTRIBUTES {
+            let there = match only {
+                Only::Always => true,
+                Only::KeyTexts => self.takes_key_texts,
+                Only::StatusLines => self.takes_status_lines,
+            };
+            if there {
+                out.push_str(&format!(";{number}"));
+            }
+        }
+        out.push('c');
+        self.reply(out);
+    }
+
+    /// DECREPTPARM, of a line that there is not: no parity, eight bits, and the fastest there was.
+    pub(super) fn report_line(&mut self, asked: u16) {
+        self.reply(format!("\x1b[{};1;1;128;128;1;0x", asked + 2));
     }
 
     pub(super) fn report_cursor(&mut self, prefix: &str) {
@@ -185,9 +237,21 @@ impl Machine {
                 };
                 format!("{} q", shape + steady)
             }
-            _ => return self.reply("\x1bP0$r\x1b\\"),
+            b"*x" => format!("{}*x", 1 + self.exact as u8),
+            _ => match self.key_setting(name) {
+                Some(value) => value,
+                None => return self.reply("\x1bP0$r\x1b\\"),
+            },
         };
         self.reply(format!("\x1bP1$r{value}\x1b\\"));
+    }
+
+    fn key_setting(&self, name: &[u8]) -> Option<String> {
+        match name {
+            [b'>', option @ b'0'..=b'9', b'm'] => self.key_option((option - b'0').into()),
+            [b'>', option @ b'0'..=b'9', b'f'] => self.key_format((option - b'0').into()),
+            _ => None,
+        }
     }
 
     /// XTGETTCAP: hex names in, hex `name=value` out.

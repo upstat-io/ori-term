@@ -2,7 +2,7 @@
 //! picked, and every step back. It knows nothing of windows or files.
 
 use ori_theme::color::{Rgb, contrast, from_hsv, hsv};
-use ori_theme::{Scheme, Shade, derive};
+use ori_theme::{READABLE, Scheme, Shade, derive};
 use ori_vt::palette::legible;
 
 /// A colour of a theme.
@@ -148,7 +148,7 @@ impl Part {
         let ([r, g, b], back) = (self.of(scheme), other.of(scheme));
         // From the very same colour there is no way that is the nearest.
         let from = if [r, g, b] == back { [r, g, b ^ 1] } else { [r, g, b] };
-        (contrast([r, g, b], back) < WELL).then(|| legible(from, back, WELL))
+        (contrast([r, g, b], back) < READABLE).then(|| legible(from, back, READABLE))
     }
 
     /// How well it can be told from what it lies on, from 1 to 21, if that matters.
@@ -159,9 +159,6 @@ impl Part {
         }
     }
 }
-
-/// What WCAG 2 asks of text.
-pub const WELL: f64 = 4.5;
 
 /// How many of them stand in each row: those of the text, the palette and the interface.
 pub const ROWS: [usize; 5] = [6, 8, 8, 5, 5];
@@ -410,7 +407,7 @@ mod tests {
             let mut scheme = m.scheme().clone();
             Part::Palette(1).put(&mut scheme, Some(color));
             let better = Part::Palette(1).better(&scheme).unwrap();
-            assert!(contrast(better, scheme.background) >= WELL, "{better:?}");
+            assert!(contrast(better, scheme.background) >= READABLE, "{better:?}");
         }
     }
 }

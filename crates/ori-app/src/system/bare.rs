@@ -28,15 +28,26 @@ impl Native {
         0.0
     }
 
+    /// Has the system move the window with the pointer. If it refuses, nothing is lost.
+    pub fn drag(&self, window: &Window) {
+        let _ = window.drag_window();
+    }
+
     pub fn double_click(&self) -> Option<&'static str> {
         Some("window.maximize")
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn color(&self, _: &Window, _: Rgba) {}
 
     /// The system asks nobody where the button for maximizing is.
     #[cfg_attr(windows, allow(dead_code))]
     pub fn maximizes_at(&self, _: Option<Rect>) {}
+}
+
+/// Copies by the GPU cost nothing that lasts.
+pub fn direct(_: &ori_render::wgpu::Device) -> Option<Box<dyn ori_render::gpu::Direct>> {
+    None
 }
 
 /// Shows a folder, or a file in its folder.

@@ -1,7 +1,6 @@
 //! What the programs of a pane say that they are doing: a flag on its tab, so that one who
 //! waits for the person is seen from any other tab.
 
-use crate::app::App;
 use crate::console::{Console, Consoles};
 use crate::flags;
 use ori_mux::ContentId;
@@ -68,14 +67,6 @@ pub fn tell_visible(consoles: &mut Consoles, content: ContentId, visible: bool) 
     });
     if !answer.is_empty() {
         console.pane.writer().answer(answer);
-    }
-}
-
-impl App {
-    /// Whether some of a pane may be on a screen.
-    pub fn may_be_seen(&self, tab: ori_mux::TabId, window: ori_mux::WindowId) -> bool {
-        let shown = self.session.window(window).is_some_and(|w| w.active().id() == tab);
-        self.windows.iter().any(|w| (w.id == window && shown && !w.covered) || w.pictured == Some(tab))
     }
 }
 

@@ -1,23 +1,26 @@
 //! A pseudo console and the first program in it.
 
+use super::host::{self, Host};
 use super::{last, owned, pipe, wide};
 use crate::Size;
 use anyhow::{Context, Result, bail};
 use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus};
 use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::OsStrExt;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
-use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole};
+use windows_sys::Win32::Foundation::{DuplicateHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessId, INFINITE,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessId, GetProcessTimes, INFINITE,
     InitializeProcThreadAttributeList, OpenProcess, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
@@ -96,6 +99,7 @@ impl Child for Process {
 pub struct Console {
     /// Until it is closed.
     console: Mutex<Option<HPCON>>,
+    host: Host,
     begun: Instant,
     pub first: Process,
 }
@@ -105,7 +109,19 @@ pub struct Console {
 pub type Ours = [OwnedHandle; 2];
 
 impl Console {
-    pub fn start(command: &CommandBuilder, size: Size) -> Result<(Self, Ours)> {
+    /// The one of the system is taken if `systems` says so, and where the newer one is missing
+    /// or does not begin.
+    pub fn start(command: &CommandBuilder, size: Size, systems: bool) -> Result<(Self, Ours)> {
+        if let Some(newer) = (!systems).then(host::newer).flatten()
+            && let Some(made) = Self::on(newer, command, size)?
+        {
+            return Ok(made);
+        }
+        Self::on(host::SYSTEM, command, size)?.context("open a pseudo-terminal")
+    }
+
+    /// None if it is the console that did not begin and not the program. The system's own says why.
+    fn on(host: Host, command: &CommandBuilder, size: Size) -> Result<Option<(Self, Ours)>> {
         let [output, prints] = pipe::pair().context("open a pipe")?;
         let (mut typed, mut input) = (null_mut(), null_mut());
         // SAFETY: both are written to where it says.
@@ -115,20 +131,34 @@ impl Console {
         let (typed, input) = (owned(typed)?, owned(input)?);
         let mut console = 0;
         // SAFETY: both ends are open, and the console has copies of its own.
-        let made = unsafe { CreatePseudoConsole(cells(size), typed.as_raw_handle(), prints.as_raw_handle(), FLAGS, &mut console) };
+        let made = unsafe { (host.create)(cells(size), typed.as_raw_handle(), prints.as_raw_handle(), FLAGS, &mut console) };
         if made != 0 {
-            bail!("open a pseudo-terminal: {:#x}", made);
+            if host.systems {
+                bail!("open a pseudo-terminal: {:#x}", made);
+            }
+            return Ok(None);
         }
         // If the other end stayed open here as well, the output would never end.
         drop((typed, prints));
         match run(command, console) {
-            Ok(first) => Ok((Self { console: Mutex::new(Some(console)), begun: Instant::now(), first }, [output, input])),
+            Ok(first) => Ok(Some((Self { console: Mutex::new(Some(console)), host, begun: Instant::now(), first }, [output, input]))),
             Err(why) => {
                 drop((output, input));
-                close(console, false);
+                let gone = process(host, console).is_some_and(|p| has_ended(&p));
+                close(host, console, None, false);
+                if gone && !host.systems {
+                    host::newer_failed();
+                    return Ok(None);
+                }
                 Err(why)
             }
         }
+    }
+
+    /// Whether it draws its screen again when it is told of a size. The newer one asks where the
+    /// cursor is instead, and leaves the rest to the terminal.
+    pub fn redraws(&self) -> bool {
+        self.host.systems
     }
 
     /// One that is closed keeps its last size.
@@ -136,9 +166,42 @@ impl Console {
         let console = self.console.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(console) = *console else { return Ok(()) };
         // SAFETY: the console is open, and is not closed while it is locked.
-        let done = unsafe { ResizePseudoConsole(console, cells(size)) };
+        let done = unsafe { (self.host.resize)(console, cells(size)) };
         if done != 0 {
             bail!("a size of {}x{}: {done:#x}", size.columns, size.rows);
+        }
+        Ok(())
+    }
+
+    /// Whether it can drop its copy of the screen.
+    pub fn clears(&self) -> bool {
+        self.host.clear.is_some()
+    }
+
+    /// Drops its copy of the screen but for the row with the cursor. Only where nothing but `cmd`
+    /// runs.
+    ///
+    /// A line that is being typed is drawn at the row where it began. To `cmd` one types in the
+    /// editor of the console, which looks for that row at another size, and finds the first if
+    /// there is no other for a moment. Every other editor keeps a row of its own that it cannot be
+    /// told of, and a program that puts the cursor somewhere at that moment fails.
+    ///
+    /// What was printed before may still be on its way to the terminal, whose cursor is then
+    /// further down than the console takes it to be. After another size the console asks where
+    /// it is before a program is told, and the answer comes behind all of that.
+    pub fn clear(&self, size: Size) -> Result<()> {
+        let Some(clear) = self.host.clear else { bail!("this console cannot be cleared") };
+        let console = self.console.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(console) = *console else { return Ok(()) };
+        // SAFETY: the process is open.
+        if !process(self.host, console).is_some_and(|p| is_of_cmd(unsafe { GetProcessId(p.as_raw_handle()) })) {
+            bail!("something else than cmd runs in the console");
+        }
+        let one = Size { rows: 1, ..size };
+        // SAFETY: the console is open, and is not closed while it is locked.
+        let done = unsafe { [(self.host.resize)(console, cells(one)), clear(console, 1), (self.host.resize)(console, cells(size))] };
+        if done != [0; 3] {
+            bail!("the console was not cleared: {done:x?}");
         }
         Ok(())
     }
@@ -154,7 +217,11 @@ impl Console {
 
     pub(super) fn close_as(&self, just_begun: bool) {
         let console = self.console.lock().unwrap_or_else(PoisonError::into_inner).take();
-        console.into_iter().for_each(|c| close(c, just_begun));
+        let Some(console) = console else { return };
+        if !self.host.systems && process(self.host, console).is_some_and(|p| failed(&p, &self.first.0)) {
+            host::newer_failed();
+        }
+        close(self.host, console, self.first.copy().ok(), just_begun);
     }
 }
 
@@ -180,24 +247,26 @@ pub fn until_closed() {
 /// Closes a console, and sees to it that it ends: one that is closed while a program in it
 /// begins or ends can hang, and would stay for ever with what runs in it. Nobody waits for
 /// that here: it is seen to by two threads that are gone once the console is.
-fn close(console: HPCON, at_once: bool) {
-    let host = host(console);
+fn close(by: Host, console: HPCON, first: Option<Process>, at_once: bool) {
+    let host = process(by, console);
     if at_once && let Some(host) = &host {
-        clear(host);
+        clear(host, first.as_ref());
     }
     // Some systems wait here until it has ended.
     // SAFETY: it is closed once.
-    let end = move || unsafe { ClosePseudoConsole(console) };
+    let end = move || unsafe { (by.close)(console) };
     if thread("console", end).is_err() {
         // SAFETY: as above, as the thread never came about.
-        unsafe { ClosePseudoConsole(console) };
+        unsafe { (by.close)(console) };
     }
     let Some(host) = host.filter(|_| !at_once) else { return };
     *CLOSING.lock().unwrap_or_else(PoisonError::into_inner) += 1;
     let watch = move || {
         // SAFETY: the process is open.
-        if unsafe { WaitForSingleObject(host.as_raw_handle(), MOST) } != WAIT_OBJECT_0 {
-            clear(&host);
+        let ended = unsafe { WaitForSingleObject(host.as_raw_handle(), MOST) } == WAIT_OBJECT_0;
+        // The console does not wait for a program that it never had.
+        if !ended || first.as_ref().is_some_and(never_began) {
+            clear(&host, first.as_ref());
         }
         done();
     };
@@ -206,8 +275,58 @@ fn close(console: HPCON, at_once: bool) {
     }
 }
 
+fn has_ended(process: &OwnedHandle) -> bool {
+    // SAFETY: the process is open.
+    unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+}
+
+/// When a process ended, in the count of the system. None if it runs.
+fn end_of(process: &OwnedHandle) -> Option<u64> {
+    if !has_ended(process) {
+        return None;
+    }
+    let [mut begin, mut end, mut inside, mut outside] = [FILETIME::default(); 4];
+    // SAFETY: the process is open, and there is room for each.
+    let done = unsafe { GetProcessTimes(process.as_raw_handle(), &mut begin, &mut end, &mut inside, &mut outside) };
+    (done != 0).then(|| u64::from(end.dwHighDateTime) << 32 | u64::from(end.dwLowDateTime))
+}
+
+/// Whether a console ended by itself. It may also end once its programs have, so it only did if
+/// its first program ran on. That one mostly ends then, as it lost its console.
+fn failed(host: &OwnedHandle, first: &OwnedHandle) -> bool {
+    end_of(host).is_some_and(|host| end_of(first).is_none_or(|first| host < first))
+}
+
+/// Whether a program hangs before it has the console that it was started in. Nothing tells it
+/// that its console closes, and it is not among the programs of that. One that let go of its
+/// console, or that has a window of its own and never takes one, is meant to go on: there may be
+/// something in it to save. So whatever cannot be told goes on too.
+fn never_began(first: &Process) -> bool {
+    // Until it has a console, the system gives the number of whoever started it.
+    console_of(&first.0) == Some(std::process::id()) && file_of(&first.0).is_some_and(|file| is_for_console(&file).unwrap_or(false))
+}
+
+/// Whether the header of a program says that it runs in a console, and not in windows of its own.
+fn is_for_console(file: &Path) -> std::io::Result<bool> {
+    const WHERE: u64 = 0x3c;
+    const BEGINS: &[u8] = b"PE\0\0";
+    const KIND: usize = 92;
+    const CONSOLE: [u8; 2] = [3, 0];
+    let (mut file, mut at, mut header) = (File::open(file)?, [0; 4], [0; KIND + 2]);
+    file.seek(SeekFrom::Start(WHERE))?;
+    file.read_exact(&mut at)?;
+    file.seek(SeekFrom::Start(u32::from_le_bytes(at).into()))?;
+    file.read_exact(&mut header)?;
+    Ok(header.starts_with(BEGINS) && header[KIND..] == CONSOLE)
+}
+
 /// Ends all that is in a console, and then its process. The programs would not end with that.
-fn clear(host: &OwnedHandle) {
+fn clear(host: &OwnedHandle, first: Option<&Process>) {
+    // Before the others are looked for, as it may get its console just now and is one of them then.
+    if let Some(first) = first.filter(|first| never_began(first)) {
+        // SAFETY: the process is open.
+        unsafe { TerminateProcess(first.0.as_raw_handle(), 1) };
+    }
     // SAFETY: the process is open.
     let number = unsafe { GetProcessId(host.as_raw_handle()) };
     // One of them may start another while they are looked for.
@@ -265,29 +384,55 @@ fn thread(name: &str, act: impl FnOnce() + Send + 'static) -> std::io::Result<()
     std::thread::Builder::new().name(name.into()).stack_size(64 << 10).spawn(act).map(drop)
 }
 
-/// The process of a console. The system tells it to nobody, but keeps it as the third of the
+/// The process of a console, to wait for and to end.
+fn process(by: Host, console: HPCON) -> Option<OwnedHandle> {
+    const RIGHTS: u32 = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    let Some(ask) = by.process else { return kept(console, RIGHTS) };
+    let mut whose = null_mut();
+    // SAFETY: the console is open and of that library, and the handle is written to where it says.
+    let done = unsafe { ask(console, RIGHTS, &mut whose) };
+    (done == 0).then(|| owned(whose).ok())?
+}
+
+/// The same for one of the system. It tells it to nobody, but keeps it as the third of the
 /// handles that a console consists of. It does not promise that. Where it is not so, this finds
 /// none, a console that hangs is not ended, and all else goes on as before.
-fn host(console: HPCON) -> Option<OwnedHandle> {
+fn kept(console: HPCON, rights: u32) -> Option<OwnedHandle> {
     let mut whose = null_mut();
     // SAFETY: a console is a pointer to at least three handles, which are only read. A number
     // that is no handle is an error, and the copy is written to where it says.
     let done = unsafe {
         let third = *(console as *const HANDLE).add(2);
         let own = GetCurrentProcess();
-        DuplicateHandle(own, third, own, &mut whose, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, 0)
+        DuplicateHandle(own, third, own, &mut whose, rights, 0, 0)
     };
     if done == 0 {
         return None;
     }
     let host = owned(whose).ok()?;
+    file_of(&host)?.file_name()?.eq_ignore_ascii_case("conhost.exe").then_some(host)
+}
+
+/// The file that a process runs.
+fn file_of(process: &OwnedHandle) -> Option<PathBuf> {
     let (mut path, mut length) = ([0_u16; 1024], 1024);
     // SAFETY: there is room for as many letters as it is told.
-    if unsafe { QueryFullProcessImageNameW(host.as_raw_handle(), 0, path.as_mut_ptr(), &mut length) } == 0 {
-        return None;
-    }
-    let path = String::from_utf16_lossy(&path[..length as usize]).to_lowercase();
-    path.ends_with(r"\conhost.exe").then_some(host)
+    let done = unsafe { QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length) };
+    (done != 0).then(|| OsString::from_wide(&path[..length as usize]).into())
+}
+
+/// Whether nothing but `cmd` runs in the console that this program has.
+pub fn has_only_cmd(program: u32) -> bool {
+    // SAFETY: no pointers are passed.
+    let program = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, program) });
+    program.is_ok_and(|p| console_of(&p).is_some_and(is_of_cmd))
+}
+
+/// The same of a console, by the number of its process.
+fn is_of_cmd(host: u32) -> bool {
+    let inside = programs(host);
+    let is_cmd = |p| file_of(p).is_some_and(|f| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe")));
+    !inside.is_empty() && inside.iter().all(is_cmd)
 }
 
 fn cells(size: Size) -> COORD {
@@ -438,17 +583,20 @@ mod tests {
     }
 
     fn host_of(console: &Console) -> Option<Process> {
-        host(console.console.lock().unwrap().unwrap()).map(Process)
+        process(console.host, console.console.lock().unwrap().unwrap()).map(Process)
     }
 
     /// If this fails, the system keeps it elsewhere by now, and consoles that hang stay.
     #[test]
     fn the_process_of_a_console_is_found() {
-        let (console, _ends) = Console::start(&more(), SIZE).unwrap();
-        let host = host_of(&console).expect("the process of the console");
-        assert!(host.ended(0).unwrap().is_none());
-        console.close();
-        assert!(host.ended(BOUND).unwrap().is_some());
+        for systems in host::to_try() {
+            let (console, _ends) = Console::start(&more(), SIZE, systems).unwrap();
+            assert_eq!(console.host.systems, systems);
+            let host = host_of(&console).expect("the process of the console");
+            assert!(host.ended(0).unwrap().is_none());
+            console.close();
+            assert!(host.ended(BOUND).unwrap().is_some());
+        }
     }
 
     /// On a broken test, not a wait: the end of a process is an event.
@@ -457,10 +605,10 @@ mod tests {
     /// Consoles that are closed while their programs begin are those that hang.
     #[test]
     fn nothing_stays_of_consoles_that_are_closed_as_soon_as_they_began() {
-        for young in [true, false] {
+        for (young, systems) in [true, false].into_iter().flat_map(|young| host::to_try().into_iter().map(move |systems| (young, systems))) {
             let mut all = Vec::new();
             for _ in 0..20 {
-                let (console, ends) = Console::start(&more(), SIZE).unwrap();
+                let (console, ends) = Console::start(&more(), SIZE, systems).unwrap();
                 all.push((host_of(&console).unwrap(), console.first.copy().unwrap()));
                 // The other way is the one with the net.
                 console.close_as(young);
@@ -473,13 +621,152 @@ mod tests {
         }
     }
 
+    /// Is ended with the test, whatever comes of that.
+    struct Frozen(Process);
+
+    impl Drop for Frozen {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+        }
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        /// The library has no name for it.
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+    }
+
+    /// A console whose first program hangs before it has it.
+    fn frozen(program: &str, systems: bool) -> (Console, Ours, Frozen) {
+        loop {
+            let (console, ends) = Console::start(&CommandBuilder::new(program), SIZE, systems).unwrap();
+            let first = Frozen(console.first.copy().unwrap());
+            // SAFETY: the process is open.
+            assert_eq!(unsafe { NtSuspendProcess(first.0.0.as_raw_handle()) }, 0);
+            // On a loaded machine it can have been quicker.
+            if console_of(&first.0.0) == Some(std::process::id()) {
+                return (console, ends, first);
+            }
+        }
+    }
+
+    /// Each console, closed at once and as one that has been there for long.
+    fn both_ways() -> impl Iterator<Item = (bool, bool)> {
+        host::to_try().into_iter().flat_map(|systems| [(systems, true), (systems, false)])
+    }
+
+    #[test]
+    fn a_program_that_hangs_before_it_has_its_console_ends_with_it() {
+        let all: Vec<_> = both_ways().map(|(systems, at_once)| (frozen("cmd.exe", systems), systems, at_once)).collect();
+        for ((console, _, first), _, at_once) in &all {
+            assert!(never_began(&first.0));
+            console.close_as(*at_once);
+        }
+        for ((_, _, first), systems, at_once) in &all {
+            assert!(first.0.ended(BOUND).unwrap().is_some(), "of the system: {systems}, at once: {at_once}");
+        }
+    }
+
+    /// It is frozen here as well, so that no window comes up.
+    #[test]
+    fn a_program_with_windows_of_its_own_outlives_its_console() {
+        const OURS: u32 = 7;
+        let all: Vec<_> = both_ways().map(|(systems, at_once)| (frozen("explorer.exe", systems), systems, at_once)).collect();
+        all.iter().for_each(|((console, ..), _, at_once)| console.close_as(*at_once));
+        until_closed();
+        for ((_, _, first), systems, at_once) in &all {
+            // SAFETY: the process is open.
+            unsafe { TerminateProcess(first.0.0.as_raw_handle(), OURS) };
+            // Whoever ended it first said with what.
+            assert_eq!(first.0.ended(BOUND).unwrap().unwrap().exit_code(), OURS, "of the system: {systems}, at once: {at_once}");
+        }
+    }
+
+    #[test]
+    fn a_program_says_whether_it_runs_in_a_console() {
+        assert!(is_for_console(&std::env::current_exe().unwrap()).unwrap());
+        let explorer = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("explorer.exe");
+        assert!(!is_for_console(&explorer).unwrap());
+        // No program, and one that is not there.
+        assert!(!is_for_console(Path::new("Cargo.toml")).unwrap_or(false));
+        assert!(is_for_console(Path::new("not-there-at-all")).is_err());
+    }
+
+    /// Whether the newer one would be given up for this. It is put away as one of the system, so
+    /// that the other tests still have it.
+    fn fails(console: &Console, host: &OwnedHandle) -> bool {
+        let fails = failed(host, &console.first.0);
+        let made = console.console.lock().unwrap().take().unwrap();
+        close(Host { systems: true, ..console.host }, made, console.first.copy().ok(), false);
+        fails
+    }
+
+    /// With what only the newer one can be asked.
+    fn newer(command: &CommandBuilder) -> (Console, Ours, OwnedHandle) {
+        let (console, ends) = Console::start(command, SIZE, false).unwrap();
+        assert!(!console.host.systems);
+        let host = process(console.host, console.console.lock().unwrap().unwrap()).unwrap();
+        (console, ends, host)
+    }
+
+    #[test]
+    fn a_program_that_ends_or_crashes_is_not_taken_for_a_console_that_did() {
+        if !host::to_try().contains(&false) {
+            return;
+        }
+        const CRASH: u32 = 0xC000_0005;
+        let mut command = CommandBuilder::new("cmd.exe");
+        command.args(["/d", "/c", "exit 3"]);
+        for _ in 0..20 {
+            let (console, _ends, host) = newer(&command);
+            assert_eq!(console.first.ended(BOUND).unwrap().unwrap().exit_code(), 3);
+            assert!(!fails(&console, &host), "it ended");
+            // As soon as it was made, before it has the console or just as it gets it.
+            let (console, _ends, host) = newer(&more());
+            // SAFETY: the process is open.
+            unsafe { TerminateProcess(console.first.0.as_raw_handle(), CRASH) };
+            assert_eq!(console.first.ended(BOUND).unwrap().unwrap().exit_code(), CRASH);
+            assert!(!fails(&console, &host), "it crashed");
+        }
+        let (console, _ends, host) = newer(&more());
+        assert!(!fails(&console, &host), "it runs");
+        until_closed();
+    }
+
+    #[test]
+    fn a_console_that_ended_before_its_program_is_known() {
+        if !host::to_try().contains(&false) {
+            return;
+        }
+        for _ in 0..20 {
+            let (console, _ends, host) = newer(&more());
+            // SAFETY: the process is open.
+            unsafe { TerminateProcess(host.as_raw_handle(), 1) };
+            assert!(Process(host.try_clone().unwrap()).ended(BOUND).unwrap().is_some());
+            assert!(failed(&host, &console.first.0), "its program may still run");
+            assert!(console.first.ended(BOUND).unwrap().is_some());
+            assert!(fails(&console, &host));
+        }
+    }
+
+    #[test]
+    fn a_program_that_is_missing_is_an_error_of_either() {
+        for systems in host::to_try() {
+            assert!(Console::start(&CommandBuilder::new("not-there-at-all"), SIZE, systems).is_err());
+        }
+    }
+
     /// If this fails, the system tells it otherwise by now, and the programs of a console that
     /// hangs stay.
     #[test]
     fn the_programs_in_a_console_are_found_and_end_with_it() {
-        let (console, [_output, input]) = Console::start(&more(), SIZE).unwrap();
-        // It asks where the cursor is before it lets anybody in.
-        std::io::Write::write_all(&mut std::fs::File::from(input.try_clone().unwrap()), b"\x1b[1;1R").unwrap();
+        host::to_try().into_iter().for_each(found_and_end);
+    }
+
+    fn found_and_end(systems: bool) {
+        let (console, [_output, input]) = Console::start(&more(), SIZE, systems).unwrap();
+        // It asks where the cursor is before it lets anybody in, and the newer one what this is.
+        std::io::Write::write_all(&mut std::fs::File::from(input.try_clone().unwrap()), b"\x1b[1;1R\x1b[?62c").unwrap();
         let host = host_of(&console).unwrap();
         // SAFETY: the process is open.
         let number = unsafe { GetProcessId(host.0.as_raw_handle()) };
@@ -491,7 +778,9 @@ mod tests {
             }
             std::thread::yield_now();
         };
-        clear(&host.0);
+        clear(&host.0, None);
+        // A program may take longer to end than its console, which looks like one that failed.
+        fails(&console, &host.0);
         for one in inside.into_iter().map(Process).chain([host]) {
             assert!(one.ended(BOUND).unwrap().is_some());
         }

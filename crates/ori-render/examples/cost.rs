@@ -270,6 +270,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     bench.feed("a page more", page(100));
     bench.feed("a page more", page(300));
     bench.feed("the page again", page(300));
+    // A shell that nobody typed much in yet, as most tabs are when they come to the front.
+    bench.feed("a page with one line", format!("\x1b[H\x1b[2J{}", code(1)));
+    bench.feed("the page again", page(300));
     let first = bench.terminal.grid().number(0);
     let marks: Vec<_> = (0..1000).map(|n| Mark { line: first + (n * rows / 1000) as u64, columns: n % columns..n % columns + 1, text: None, back: Some([90, 80, 20]), under: None }).collect();
     let marked = View { marks: &marks, ..view(&bench.terminal) };
@@ -283,6 +286,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     bench.feed("a colour for each cell", colours(rows, columns, 1));
     bench.feed("a key among those", "\x1b[5;5Hx");
     bench.held("after colours");
+
+    // Plain, mixed without a joined word, and with one on every line. The first of each
+    // finds its fonts; the later ones count.
+    let plain: fn(usize) -> String = |n| format!("{n:>4} some words of plain text that go on for a while, number {} of {}\r\n", n * 17, n * 31 % 97);
+    let mixed: fn(usize) -> String = |n| format!("{n:>4} caf\u{e9} na\u{ef}ve \u{3b1}\u{3b2}\u{3b3} \u{436}\u{449}\u{438} \u{6f22}\u{5b57} \u{304b}\u{306a} \u{1f600} \u{2192} {} e\u{301} \u{2713} text {}\r\n", n * 17, n * 31 % 97);
+    let joined: fn(usize) -> String = |n| format!("{n:>4} file_\u{928}\u{93e}\u{92e}.txt and \u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940} {} \u{ba4}\u{bae}\u{bbf}\u{bb4}\u{bcd} beside {}\r\n", n * 17, n * 31 % 97);
+    for (name, line) in [("plain", plain), ("mixed", mixed), ("joined", joined)] {
+        let page = |from: usize| (from..from + rows).map(line).collect::<String>();
+        bench.feed(&format!("{name}, first"), format!("\x1b[2J\x1b[H{}", page(0)));
+        bench.feed(&format!("{name}, a page more"), page(100));
+        bench.feed(&format!("{name}, a page more"), page(300));
+        bench.feed(&format!("{name}, the same again"), page(300));
+    }
 
     for (name, fill) in [("text", page(500)), ("colours", colours(rows, columns, 2))] {
         let mut terminal = Terminal::new(Size { rows, columns }, 10);

@@ -162,14 +162,9 @@ pub enum Pattern {
     Dashed,
 }
 
-/// How tall a patterned underline is.
-pub fn pattern_height(pattern: Pattern, light: i32) -> i32 {
-    if pattern == Pattern::Curly { light * 3 + 1 } else { light }
-}
-
-pub fn underline(pattern: Pattern, width: i32, light: i32) -> Canvas {
-    let mut canvas = Canvas::new(width, pattern_height(pattern, light));
-    let (w, h, thick) = (width as f32, canvas.height as f32, light as f32);
+pub fn underline(pattern: Pattern, (width, height): (i32, i32), light: i32) -> Canvas {
+    let mut canvas = Canvas::new(width, height);
+    let (w, h, thick) = (width as f32, height as f32, light as f32);
     match pattern {
         Pattern::Curly => canvas.area(255, |x, y| {
             let swing = (h - thick) / 2.0;

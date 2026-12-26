@@ -30,7 +30,11 @@ pub struct Point {
 }
 
 pub struct Grid {
+    /// Reached through [`Self::kept`], [`Self::newest`] and [`Self::in_order`] only.
     history: VecDeque<Packed>,
+    /// Where the oldest row stands among them. At the limit the newest takes its place, and none
+    /// has to move.
+    oldest: usize,
     /// Scrollback older than that, yet to be wrapped at the present width.
     waiting: VecDeque<Packed>,
     /// The most columns that any row waiting was wrapped at.
@@ -46,6 +50,12 @@ pub struct Grid {
     pub(crate) directed: bool,
     /// Whether what has left the screen stays in the scrollback when the screen grows.
     pub(crate) redrawn: bool,
+    /// Whether the cursor stays on its row at another size, as far as there are lines to fill
+    /// those above it.
+    pub(crate) steady: bool,
+    /// Where `steady` holds, after a change of size: the row that the cursor belongs to, the one
+    /// it was left on, and the revision then.
+    drawn_at: Option<(usize, usize, u64)>,
     /// Rows dropped from the front so far: the stable number of the oldest.
     dropped: u64,
     /// Bumped by every change, so that a renderer can skip an unchanged grid.
@@ -69,7 +79,7 @@ impl Grid {
         let size = clamp(size);
         static GRIDS: AtomicU64 = AtomicU64::new(1);
         let screen = (0..size.rows).map(|_| Row::new(size.columns, Cell::default())).collect();
-        let mut grid = Self { history: VecDeque::new(), waiting: VecDeque::new(), widest: 0, screen, size, limit, held: 0, tall: false, directed: false, redrawn: false, dropped: 0, revision: GRIDS.fetch_add(1, Ordering::Relaxed) << 48 };
+        let mut grid = Self { history: VecDeque::new(), oldest: 0, waiting: VecDeque::new(), widest: 0, screen, size, limit, held: 0, tall: false, directed: false, redrawn: false, steady: false, drawn_at: None, dropped: 0, revision: GRIDS.fetch_add(1, Ordering::Relaxed) << 48 };
         grid.touch(0..size.rows);
         grid
     }
@@ -92,6 +102,41 @@ impl Grid {
 
     pub fn scrollback(&self) -> usize {
         self.history.len()
+    }
+
+    /// Where a row of the scrollback stands, counted from the oldest.
+    fn place(&self, index: usize) -> usize {
+        let left = self.history.len() - self.oldest;
+        // One that is not there must not be found by going round.
+        if index < left { self.oldest + index } else if index < self.history.len() { index - left } else { index }
+    }
+
+    fn kept(&self, index: usize) -> Option<&Packed> {
+        self.history.get(self.place(index))
+    }
+
+    fn kept_mut(&mut self, index: usize) -> Option<&mut Packed> {
+        let place = self.place(index);
+        self.history.get_mut(place)
+    }
+
+    fn newest_mut(&mut self) -> Option<&mut Packed> {
+        self.kept_mut(self.history.len().checked_sub(1)?)
+    }
+
+    /// The scrollback for whoever adds or takes rows, the oldest first. Putting them in order
+    /// moves no more of them than have taken the place of another since the last time.
+    #[inline(always)]
+    fn in_order(&mut self) -> &mut VecDeque<Packed> {
+        if self.oldest > 0 {
+            self.put_in_order();
+        }
+        &mut self.history
+    }
+
+    #[cold]
+    fn put_in_order(&mut self) {
+        self.history.rotate_left(std::mem::take(&mut self.oldest));
     }
 
     /// Rows held beside the screen, those that wait included.
@@ -129,7 +174,7 @@ impl Grid {
     fn facts_mut(&mut self, number: u64) -> Option<&mut Facts> {
         let index = number.checked_sub(self.dropped)? as usize;
         match index.checked_sub(self.history.len()) {
-            None => self.history.get_mut(index).map(|packed| &mut packed.facts),
+            None => self.kept_mut(index).map(|packed| &mut packed.facts),
             Some(index) => self.screen.get_mut(index).map(|row| &mut row.facts),
         }
     }
@@ -163,7 +208,7 @@ impl Grid {
     pub fn read(&self, number: u64, out: &mut String) -> Option<bool> {
         let index = number.checked_sub(self.dropped)? as usize;
         match index.checked_sub(self.history.len()) {
-            None => self.history.get(index).map(|packed| {
+            None => self.kept(index).map(|packed| {
                 packed.read(self.size.columns, out);
                 packed.facts.wrapped
             }),
@@ -197,7 +242,7 @@ impl Grid {
     fn look<'a, T>(&'a self, number: u64, packed: impl FnOnce(&'a Packed) -> T, row: impl FnOnce(&'a Row) -> T) -> Option<T> {
         let index = number.checked_sub(self.dropped)? as usize;
         match index.checked_sub(self.history.len()) {
-            None => self.history.get(index).map(packed),
+            None => self.kept(index).map(packed),
             Some(index) => self.screen.get(index).map(row),
         }
     }
@@ -205,10 +250,11 @@ impl Grid {
     pub(crate) fn set_exit(&mut self, number: u64, exit: Option<i32>) {
         let Some(index) = number.checked_sub(self.dropped).map(|n| n as usize) else { return };
         self.revision += 1;
-        if let Some(packed) = self.history.get_mut(index) {
-            (packed.facts.exit, packed.stamp) = (exit, self.revision);
+        let stamp = self.revision;
+        if let Some(packed) = self.kept_mut(index) {
+            (packed.facts.exit, packed.stamp) = (exit, stamp);
         } else if let Some(row) = self.screen.get_mut(index - self.history.len()) {
-            (row.facts.exit, row.stamp) = (exit, self.revision);
+            (row.facts.exit, row.stamp) = (exit, stamp);
         }
     }
 
@@ -239,7 +285,7 @@ impl Grid {
 
     pub(crate) fn clear_scrollback(&mut self) {
         self.dropped += self.history.len() as u64;
-        self.history = VecDeque::new();
+        (self.history, self.oldest) = (VecDeque::new(), 0);
         self.waiting = VecDeque::new();
         self.held = 0;
         self.revision += 1;
@@ -250,15 +296,32 @@ impl Grid {
     pub(crate) fn end_line_above(&mut self, row: usize) {
         if let Some(above) = row.checked_sub(1) {
             if self.screen.get(above).is_some_and(|r| r.wrapped) {
-                self.screen[above].end_line();
-                self.touch(above..above + 1);
+                self.end_line(above);
             }
-        } else if let Some(last) = self.history.back_mut().or(self.waiting.back_mut()).filter(|l| l.facts.wrapped) {
+        } else if self.past() > 0 {
+            self.end_scrollback();
+        }
+    }
+
+    // Apart, since every line in a region asks whether there is something to end, and hardly
+    // ever is there.
+    #[cold]
+    fn end_line(&mut self, row: usize) {
+        self.screen[row].end_line();
+        self.touch(row..row + 1);
+    }
+
+    #[inline(never)]
+    fn end_scrollback(&mut self) {
+        let stamp = self.revision + 1;
+        let last = if self.history.is_empty() { self.waiting.back_mut() } else { self.newest_mut() };
+        if let Some(last) = last.filter(|l| l.facts.wrapped) {
             let before = last.held();
             last.end_line();
-            self.held = self.held + last.held() - before;
-            self.revision += 1;
-            last.stamp = self.revision;
+            last.stamp = stamp;
+            let after = last.held();
+            self.held = self.held + after - before;
+            self.revision = stamp;
         }
     }
 
@@ -283,7 +346,7 @@ impl Grid {
             self.held -= first.held();
             return Some(first);
         }
-        let first = self.history.pop_front()?;
+        let first = self.in_order().pop_front()?;
         self.held -= first.held();
         self.dropped += 1;
         Some(first)
@@ -291,11 +354,11 @@ impl Grid {
 
     fn keep(&mut self, row: Packed) {
         self.held += row.held();
-        self.history.push_back(row);
+        self.in_order().push_back(row);
     }
 
     fn take_last(&mut self) -> Option<Packed> {
-        let last = self.history.pop_back()?;
+        let last = self.in_order().pop_back()?;
         self.held -= last.held();
         Some(last)
     }
@@ -327,14 +390,55 @@ impl Grid {
 
     /// Has the scrollback take the content of the top row. At the limit, the oldest row's
     /// storage holds the newest.
+    #[inline(always)]
     fn keep_top(&mut self) {
+        self.keep_with(|kept, screen| kept.take(&mut screen[0]));
+    }
+
+    /// Has the scrollback take a line of printable ASCII that never was on the screen.
+    #[inline(always)]
+    pub(crate) fn keep_line(&mut self, line: &[u8]) {
+        self.revision += 1;
+        let stamp = self.revision;
+        self.keep_with(|kept, _| kept.take_line(line, stamp));
+        self.enforce_limit();
+    }
+
+    /// Whether what leaves the top of the screen is kept.
+    pub(crate) fn keeps(&self) -> bool {
+        self.limit > 0
+    }
+
+    /// Whether this row is as good as new, and no block of several rows may be torn.
+    pub(crate) fn is_ready_for_lines(&self, row: usize) -> bool {
+        !self.tall && self.screen.get(row).is_some_and(|r| r.occupied == 0 && r.extras.is_empty() && r.facts == Facts::default())
+    }
+
+    #[inline(always)]
+    fn keep_with(&mut self, fill: impl FnOnce(&mut Packed, &mut VecDeque<Row>)) {
+        // Nearly every line goes this way once a program has printed a while. None waits then,
+        // as those that do count too.
+        if self.history.len() != self.limit || !self.waiting.is_empty() {
+            return self.keep_below(fill);
+        }
+        let Some(kept) = self.history.get_mut(self.oldest) else { return };
+        self.held -= kept.held();
+        fill(kept, &mut self.screen);
+        self.held += kept.held();
+        self.dropped += 1;
+        self.oldest = if self.oldest + 1 == self.limit { 0 } else { self.oldest + 1 };
+    }
+
+    /// The same with fewer rows than the limit, because few were printed or theirs are many bytes.
+    #[inline(never)]
+    fn keep_below(&mut self, fill: impl FnOnce(&mut Packed, &mut VecDeque<Row>)) {
         let full = self.past() >= self.limit || self.held > self.budget();
         if full && self.waiting.is_empty() && !self.history.is_empty() {
-            turn(&mut self.history);
+            turn(self.in_order());
             self.dropped += 1;
             if let Some(kept) = self.history.back_mut() {
                 self.held -= kept.held();
-                kept.take(&mut self.screen[0]);
+                fill(kept, &mut self.screen);
                 self.held += kept.held();
             }
             return;
@@ -343,7 +447,7 @@ impl Grid {
             self.drop_first();
         }
         let mut kept = Packed::default();
-        kept.take(&mut self.screen[0]);
+        fill(&mut kept, &mut self.screen);
         self.keep(kept);
     }
 
@@ -467,6 +571,50 @@ mod tests {
         assert_eq!(g.numbers(), 1..5);
         g.scroll_up(0..2, 0..4, 1, &Pen::default());
         assert!(g.line(b).is_none());
+    }
+
+    /// At the limit the rows stand in another order than they were printed in, which nobody
+    /// may ever see.
+    #[test]
+    fn the_scrollback_is_in_order_whatever_was_done_at_the_limit() {
+        let size = Size { rows: 2, columns: 8 };
+        let (mut g, mut expected, mut printed) = (Grid::new(size, 5), vec![String::new(); 2], 0);
+        for step in 0..400_usize {
+            for _ in 0..step * 7 % 13 {
+                let (rows, letter) = (g.size().rows, char::from(b'a' + (printed % 26) as u8));
+                g.row_mut(rows - 1).write(0, letter, false, &Pen::default());
+                g.scroll_up(0..rows, 0..8, 1, &Pen::default());
+                *expected.last_mut().unwrap() = letter.to_string();
+                expected.push(String::new());
+                printed += 1;
+            }
+            match step % 7 {
+                1 => g.set_limit(3 + step % 5),
+                // Two rows come back from the scrollback, and go there again.
+                2 | 3 => {
+                    let rows: usize = if step % 7 == 2 { 4 } else { 2 };
+                    let missing = rows.saturating_sub(g.scrollback() + g.size().rows);
+                    expected.extend(vec![String::new(); missing]);
+                    g.resize(Size { rows, columns: 8 }, Point { row: g.size().rows - 1, column: 0 }, None, &mut [], true, None);
+                }
+                4 => drop(g.resize(Size { rows: 2, columns: 6 + step % 4 }, Point { row: 1, column: 0 }, None, &mut [], true, None)),
+                5 if step % 3 == 0 => g.clear_scrollback(),
+                _ => {}
+            }
+            if g.size().columns != 8 {
+                g.resize(size, Point { row: 1, column: 0 }, None, &mut [], true, None);
+            }
+            while g.rewrap_more(1) {}
+            let now = all(&g);
+            assert_eq!(now, expected[expected.len() - now.len()..], "step {step}");
+            assert_eq!(g.held, g.history.iter().map(Packed::held).sum::<usize>());
+            let texts = g.numbers().map(|n| {
+                let mut text = String::new();
+                g.read(n, &mut text).map(|_| text.trim_end().to_owned())
+            });
+            assert!(texts.eq(now.iter().cloned().map(Some)), "step {step}");
+        }
+        assert!(printed > 2000);
     }
 
     #[test]

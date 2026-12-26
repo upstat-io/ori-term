@@ -6,8 +6,9 @@ mod registry;
 mod screen;
 mod shortcut;
 
+use crate::folder::BESIDE;
 use crate::pack::Pack;
-use crate::place::{self, exchange};
+use crate::place::{self, consoles, exchange};
 use crate::{Asked, Result, words};
 use screen::Page;
 use std::fs::{self, File};
@@ -24,8 +25,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHU
 
 const APP: &str = "ori-term.exe";
 const SETUP: &str = "ori-setup.exe";
-const UPDATE: &str = ".update";
 const FILES: [&str; 3] = [APP, "ori-term.com", SETUP];
+/// The licences of what others made. Not one of the files above: a version that came without it
+/// can still be gone back to.
+const LICENCES: &str = "LICENSES.txt";
 /// The name that the app gives itself for notices and the taskbar.
 const IDENTITY: &str = "ElucidSoft.OriTerm";
 const ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OriTerm";
@@ -34,6 +37,7 @@ const CLASSES: &str = r"Software\Classes";
 const HERE: [&str; 3] = [r"Software\Classes\Directory\shell\OriTerm", r"Software\Classes\Directory\Background\shell\OriTerm", r"Software\Classes\Drive\shell\OriTerm"];
 
 /// As the linker lays it out: its size is first.
+#[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
 #[repr(C, align(8))]
 struct Loading([u32; 40]);
 
@@ -118,7 +122,7 @@ fn ours() -> Result<Places> {
 /// Exchanges the version in use for the one before it, which stays to come back to.
 pub fn back() -> Result<()> {
     let places = ours()?;
-    let (root, folder) = (&places.root, places.root.join(UPDATE));
+    let (root, folder) = (&places.root, places.root.join(BESIDE));
     let (_update, _lock) = (crate::update::hold(&folder)?, places.lock()?);
     let before = exchange::last(root, &FILES).ok_or(words::NO_BEFORE)?;
     let to = place::says(&before.join(APP))?;
@@ -129,14 +133,14 @@ pub fn back() -> Result<()> {
     if done.is_err() {
         exchange::undo(root, &FILES).map_err(|e| told(root, e))?;
     }
-    exchange::clear(root, true);
+    tidy(root);
     done?;
     crate::update::went_back(&folder, &to)
 }
 
 pub fn update(itself: bool) -> Result<()> {
     let root = ours()?.root;
-    crate::update::run(&root.join(UPDATE), itself, |package, _| crate::update::start(Command::new(package).arg("--quiet")))
+    crate::update::run(&root.join(BESIDE), itself, |package, _| crate::update::start(Command::new(package).arg("--quiet")))
 }
 
 fn tell(title: &str, text: &str) {
@@ -164,7 +168,7 @@ fn install(places: &Places, asked: &Asked) -> Result<()> {
     let (had_here, had_path) = chosen(&places.root);
     let mut here = !asked.no_menu && (old.is_none() || had_here);
     let mut path = !asked.no_path && (old.is_none() || had_path);
-    let (folder, mut updates) = (places.root.join(UPDATE), None);
+    let (folder, mut updates) = (places.root.join(BESIDE), None);
     if !asked.quiet {
         let text = format!("{}\n\n{}", words::title(old.as_deref()), words::places(&root));
         let mut page = Page { title: &words::heading(), text: &text, choices: vec![(words::OPEN_HERE_TOO, here), (words::PATH_TOO, path)], careful: false, yes: words::INSTALL, no: Some(words::CANCEL) };
@@ -187,11 +191,12 @@ fn install(places: &Places, asked: &Asked) -> Result<()> {
     if done.is_err() {
         exchange::undo(&places.root, &FILES).map_err(|e| told(&places.root, e))?;
     }
-    exchange::clear(&places.root, true);
+    tidy(&places.root);
     drop(lock);
     if done.is_err() && first {
         let _ = unlist(places);
         exchange::clear(&places.root, false);
+        consoles::clear(&places.root, &[]);
         let _ = fs::remove_file(places.root.join(".lock"));
         let _ = fs::remove_dir(&places.root);
     }
@@ -206,6 +211,12 @@ fn install(places: &Places, asked: &Asked) -> Result<()> {
     Ok(())
 }
 
+/// Deletes what neither the version in use nor the one before it needs, nor one that runs.
+fn tidy(root: &Path) {
+    exchange::clear(root, true);
+    consoles::clear(root, &exchange::all(root, APP));
+}
+
 /// `fill` writes the files of that version into a folder.
 fn put(places: &Places, fill: impl FnOnce(&Path) -> Result<()>, version: &str, here: bool, path: bool) -> Result<()> {
     let root = &places.root;
@@ -216,9 +227,14 @@ fn put(places: &Places, fill: impl FnOnce(&Path) -> Result<()>, version: &str, h
     fs::create_dir(&new).map_err(|e| told(&new, e))?;
     fill(&new)?;
     place::starts(&new.join(APP), version)?;
+    // First, so that the new one finds it from its first moment on.
+    consoles::put(root, &new).map_err(|e| told(root, e))?;
     exchange::swap(root, &new, &FILES).map_err(|e| told(root, e))?;
     list(places, version, here, path)?;
-    exchange::keep(root).map_err(|e| told(root, e))
+    exchange::keep(root).map_err(|e| told(root, e))?;
+    // The app runs without it, so this is no reason to take the new version back.
+    let _ = fs::rename(new.join(LICENCES), root.join(LICENCES));
+    Ok(())
 }
 
 /// Tells the system of the program: start menu, "Installed apps", file manager and PATH.
@@ -229,6 +245,7 @@ fn list(places: &Places, version: &str, here: bool, path: bool) -> Result<()> {
     registry::forget(ONCE, IDENTITY)?;
     shortcut::write(&places.link, &places.root.join(APP))?;
     let size: u64 = FILES.iter().filter_map(|f| fs::metadata(places.root.join(f)).ok()).map(|m| m.len()).sum();
+    let size = size + consoles::size(&places.root);
     for (name, value) in [("DisplayName", words::NAME), ("DisplayVersion", version), ("Publisher", "Elucid Soft"), ("DisplayIcon", &app), ("InstallLocation", &root), ("UninstallString", &format!("\"{setup}\" --remove")), ("QuietUninstallString", &format!("\"{setup}\" --remove --quiet"))] {
         registry::text(ENTRY, name, value)?;
     }
@@ -311,11 +328,12 @@ fn remove(places: &Places, asked: &Asked) -> Result<()> {
     }
     let _ = exchange::undo(root, &FILES);
     exchange::clear(root, false);
-    for name in FILES {
+    for name in FILES.into_iter().chain([LICENCES]) {
         let _ = fs::remove_file(root.join(name));
     }
+    consoles::clear(root, &exchange::all(root, APP));
     drop(lock);
-    let open = runs(root);
+    let open = runs(root) || consoles::are_left(root);
     rest(root, open)?;
     if !left.is_empty() {
         return Err(words::left(&left.join(", ")));

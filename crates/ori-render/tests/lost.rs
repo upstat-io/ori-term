@@ -31,6 +31,9 @@ fn gpu() -> (Rc<Alone>, Arc<AtomicUsize>) {
 
 #[test]
 fn an_error_is_told_once_and_ends_nothing() {
+    if alone::is_missing() {
+        return;
+    }
     let (gpu, told) = gpu();
     assert_eq!(gpu.failure(), None);
     let side = gpu.texture_limit() + 1;
@@ -55,6 +58,9 @@ fn an_error_is_told_once_and_ends_nothing() {
 
 #[test]
 fn another_device_draws_everything_after_the_first_is_lost() {
+    if alone::is_missing() {
+        return;
+    }
     let mut text = Text::new(TextOptions::default(), 2048);
     let cells = text.cells(16.0, 1.0);
     let mut terminal = Terminal::new(Size { rows: 1, columns: 8 }, 0);

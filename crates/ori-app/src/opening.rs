@@ -68,6 +68,8 @@ pub struct Over {
     file: Option<PathBuf>,
     /// Whether a click goes there now.
     pub ready: bool,
+    /// Whether one with the key held would.
+    waits: bool,
     /// The view and the lines as they were. When either changes something else may be
     /// under the pointer.
     first: u64,
@@ -75,9 +77,10 @@ pub struct Over {
 }
 
 impl Over {
-    fn new(link: Link, file: Option<PathBuf>, ready: bool, first: u64, grid: &Grid) -> Self {
+    fn new(link: Link, file: Option<PathBuf>, ready: bool, rules: &Rules, first: u64, grid: &Grid) -> Self {
         let stamps = (link.place.start.line..=link.place.end.line).map(|l| grid.stamp(l)).collect();
-        Self { link, file, ready, first, stamps }
+        let waits = !ready && matches!(&link.target, Target::Address(address) if rules.allows(address));
+        Self { link, file, ready, waits, first, stamps }
     }
 
     pub fn still_holds(&self, first: u64, grid: &Grid) -> bool {
@@ -92,6 +95,17 @@ impl Over {
     pub fn state(&self) -> Value {
         let place = self.link.place;
         json!({ "leads": self.told(), "marked": self.link.marked, "ready": self.ready, "line": place.start.line, "column": place.start.column, "end_line": place.end.line, "end_column": place.end.column })
+    }
+
+    /// Whether it says more than the text under the pointer does.
+    pub fn is_news(&self) -> bool {
+        self.ready || self.link.marked
+    }
+
+    /// Where it leads, and how one gets there if a click alone does not do it.
+    pub fn told_in_bar(&self) -> String {
+        let hint = if self.waits { "{key}+click to open".replace("{key}", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }) + "  " } else { String::new() };
+        hint + &self.told()
     }
 
     /// Where it leads, before anyone goes there.
@@ -284,8 +298,8 @@ impl App {
         move |problem| drop(proxy.send_event(Signal::Failed(problem)))
     }
 
-    /// Looks for a link where the pointer is. Without the key only one that a program
-    /// marked is told of, so that a pointer that moves costs next to nothing.
+    /// Looks for a link where the pointer is. Without the key files are not looked for, as
+    /// that asks the disk, and what is found only says how to go there.
     pub fn look_under(&mut self, at: usize, mods: Mods) {
         let window = &self.windows[at];
         let pane = if let (Under::Pane(pane), None, None) = (window.under, &window.overlay, window.hold) { Some(pane) } else { None };
@@ -310,9 +324,10 @@ impl App {
         if known {
             return;
         }
-        let pattern = ready.then(|| self.links.addresses(&self.settings.now.links.kinds)).flatten();
+        let pattern = self.links.addresses(&self.settings.now.links.kinds);
         let files = ready && !theirs && self.settings.now.links.files;
         let near = self.hosts.of(content).is_none();
+        let rules = &self.settings.now.links;
         let Some(console) = self.consoles.get_mut(&content) else { return };
         let (over, readings) = console.pane.with(|t| {
             let (grid, first) = (t.grid(), console.pane.first_line(t));
@@ -321,7 +336,7 @@ impl App {
             }
             let link = links::marked(grid, here).or_else(|| links::address(grid, here, pattern.as_ref()?));
             let readings = if files && near && link.is_none() { links::files(grid, here) } else { Vec::new() };
-            (link.map(|l| Over::new(l, None, ready, first, grid)), readings)
+            (link.map(|l| Over::new(l, None, ready, rules, first, grid)), readings)
         });
         if over.is_some() {
             console.pane.over = over;
@@ -471,7 +486,8 @@ impl App {
                 // The pointer may be elsewhere by now.
                 let Some((_, _, ready)) = self.links.pointed.filter(|p| (p.0, p.1) == (content, here)) else { return };
                 let (Some((link, file)), Some(console)) = (found, self.consoles.get_mut(&content)) else { return };
-                let over = console.pane.with(|t| Over::new(link, Some(file), ready, console.pane.first_line(t), t.grid()));
+                let rules = &self.settings.now.links;
+                let over = console.pane.with(|t| Over::new(link, Some(file), ready, rules, console.pane.first_line(t), t.grid()));
                 console.pane.over = Some(over);
                 let window = self.session.showing(content).map(|(_, s)| s.window);
                 if let Some(window) = self.windows.iter_mut().find(|w| Some(w.id) == window) {

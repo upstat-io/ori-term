@@ -318,6 +318,21 @@ impl Letters {
         }
     }
 
+    /// The slots of the left and the right half, and the one of the next character alone, or 0.
+    pub fn invoked(&self) -> (u8, u8, u8) {
+        (self.left, self.right, self.shift)
+    }
+
+    /// The names of the sets, and which have 96 characters. A program may name the one that
+    /// it loads as it likes, and no answer repeats that.
+    pub fn told(&self) -> [(String, bool); 4] {
+        self.slots.map(|set| {
+            let usual = if set.is_wide() { Charset::LATIN_1 } else { Charset::ASCII };
+            let set = set.loaded().map_or(set, |_| usual);
+            (set.ends(), set.is_wide())
+        })
+    }
+
     /// Sequences that bring this about, whatever is in force. Nothing may be printed after them.
     /// The sets that a program loaded have a word that only who takes over hears.
     pub fn again(&self) -> String {

@@ -18,15 +18,23 @@ impl Row {
 
     /// The columns of what a cell belongs to: one, the two of a wide character, or those of
     /// a block that are in this row.
+    #[inline]
     pub fn piece(&self, column: usize) -> Range<usize> {
-        let has = |flag| self.cells.get(column).is_some_and(|c| c.flags.has(flag));
-        let Some(bit) = self.bit(column) else {
-            let start = column - usize::from(column > 0 && has(Flags::SPACER));
-            return start..column + 1 + usize::from(has(Flags::WIDE));
-        };
+        let flags = self.cells.get(column).map_or(Flags(0), |c| c.flags);
+        // Few rows have blocks, and nearly each that is copied is asked for its edges.
+        if flags.has(Flags::SIZED) && let Some(piece) = self.piece_of_block(column) {
+            return piece;
+        }
+        column - usize::from(column > 0 && flags.has(Flags::SPACER))..column + 1 + usize::from(flags.has(Flags::WIDE))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn piece_of_block(&self, column: usize) -> Option<Range<usize>> {
+        let bit = self.bit(column)?;
         let same = |other: usize| self.bit(other).is_some_and(|b| bit.joins(b, other as isize - column as isize, 0));
         let start = (0..column).rev().take_while(|&c| same(c)).last().unwrap_or(column);
-        start..(column + 1..self.cells.len()).take_while(|&c| same(c)).last().map_or(column, |c| c) + 1
+        Some(start..(column + 1..self.cells.len()).take_while(|&c| same(c)).last().map_or(column, |c| c) + 1)
     }
 
     /// The first character of what a cell belongs to.

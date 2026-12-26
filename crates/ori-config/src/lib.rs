@@ -5,7 +5,9 @@
 //! the setting `text.size`, and `[profiles.work.shell]` holds what differs in the
 //! profile `work`.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]
+// One module there speaks with the system itself.
+#![cfg_attr(target_os = "macos", deny(unsafe_code))]
 
 mod edit;
 pub mod file;

@@ -1,85 +1,119 @@
 $ cost 50 100
 50 x 100 cells of 10 x 21 pixels
-the sizes of a cell: 0.3k instructions, 0 allocations
--- at the start: 721 kB of heap
-first page                 copy    179.5k    52 build   6322.1k   869 list     55.1k     9  3022 quads, picture e0d2e63648434a81
-nothing changed            copy     16.5k     1  3022 quads, picture e0d2e63648434a81
-the cursor goes            copy     16.0k     1 build     30.3k     0 list     47.0k     1  3021 quads, picture f18a9beeb79fd81f
-the cursor comes           copy     16.5k     1 build     30.6k     0 list     47.0k     1  3022 quads, picture e0d2e63648434a81
-a key                      copy     18.5k     2 build     35.0k     2 list     47.0k     1  3023 quads, picture c021b4c92c8bc0fc
-a key                      copy     18.4k     2 build     37.2k     3 list     47.1k     1  3024 quads, picture 7077ec313fa18896
-a new line                 copy     31.7k     2 build     63.0k     1 list     46.3k     1  2964 quads, picture 872af8f07389ad19
-a line more                copy     33.6k     3 build    122.5k     8 list     46.5k     1  2969 quads, picture f8df64ad547cb10a
-a line more                copy     33.6k     3 build    123.0k     8 list     46.5k     1  2974 quads, picture d3b74efcdb044301
-a page more                copy    108.4k    51 build   4504.2k   308 list     48.6k     1  3134 quads, picture 140c26ab10996223
-a page more                copy    108.4k    51 build   4490.9k   312 list     48.6k     1  3134 quads, picture c4783c4bd2825ff8
-the page again             copy    108.3k    51 build   3729.2k     0 list     48.5k     1  3134 quads, picture c4783c4bd2825ff8
-a thousand marks           copy     81.3k    51 build   3840.4k    46 list     49.6k     1  3184 quads, picture 04f04a44f95757f9
-the cursor goes            copy    120.3k    51 build     32.3k     0 list     49.6k     1  3183 quads, picture 59dbee7fadd58775
--- after text: 1231 kB of heap
-odd text                   copy    154.8k   123 build 1407681.6k  4285 list      8.9k     1  123 quads, picture 621b580a06477e14
-a colour for each cell     copy    114.8k    92 build   5824.2k   328 list    153.4k     4  10000 quads, picture 73e5c5f053bff96b
-a colour for each cell     copy    114.2k    92 build   5452.1k     0 list    138.6k     2  10000 quads, picture 4fefeacb2eb5185a
-a key among those          copy     19.9k    13 build    219.2k     0 list    139.3k     4  10000 quads, picture cdfdb0048da9f4a2
--- after colours: 2475 kB of heap
--- one screen of text: 207 kB
--- one screen of colours: 409 kB
--- 40,000 lines of base64: at most 4370 kB more, 3781 at the end
--- 40,000 lines of digests: at most 589 kB more, -10 at the end
--- before the terminal closes: 6275 kB of heap
--- after it closed: 1929 kB of heap
-a picture                  copy    184.7k    55 build   1509.4k     5 list      7.4k     1  3 quads, picture 9277bc23b10b65f2
-a picture                  copy     17.2k     4 build      1.2k     2 list      7.4k     1  3 quads, picture 0974cb84cef76dcb
-a picture                  copy     17.2k     4 build      1.2k     2 list      7.4k     1  3 quads, picture 5e1abcc0bf78cec8
-a picture                  copy     17.2k     4 build      1.2k     2 list      7.4k     1  3 quads, picture 1da64a62cb72371c
--- with a picture: 6239 kB of heap
-the picture goes           copy     16.8k     1 build      1.0k     0 list      7.3k     1  2 quads, picture ebce904b2d6a3cc3
--- at the end: 2038 kB of heap
-odd text, no font known    copy    226.4k   124 build   4467.5k   587 list      8.8k     1  88 quads, picture 956059fe938a78ae
-odd text, found            copy     16.9k     2 build  20230.4k  1896 list      9.3k     1  123 quads, picture 621b580a06477e14
-odd text, next start       copy    227.3k   124 build  22971.0k  2403 list      9.3k     1  123 quads, picture 621b580a06477e14
--- 1129 bytes remember them
+the sizes of a cell: 0.4k instructions, 0 allocations
+-- at the start: 637 kB of heap
+first page                 copy    181.8k    52 build   5705.4k   869 list     55.1k     9  3022 quads, picture e0d2e63648434a81
+nothing changed            copy     16.4k     1  3022 quads, picture e0d2e63648434a81
+the cursor goes            copy     15.9k     1 build      1.5k     0 list     47.0k     1  3021 quads, picture f18a9beeb79fd81f
+the cursor comes           copy     16.3k     1 build      2.2k     0 list     47.0k     1  3022 quads, picture e0d2e63648434a81
+a key                      copy     18.4k     2 build      6.2k     2 list     47.1k     1  3023 quads, picture c021b4c92c8bc0fc
+a key                      copy     18.3k     2 build      8.7k     3 list     47.1k     1  3024 quads, picture 7077ec313fa18896
+a new line                 copy     31.5k     2 build      5.9k     1 list     46.3k     1  2964 quads, picture 872af8f07389ad19
+a line more                copy     33.5k     3 build     82.5k     8 list     46.5k     1  2969 quads, picture f8df64ad547cb10a
+a line more                copy     33.5k     3 build     83.0k     8 list     46.5k     1  2974 quads, picture d3b74efcdb044301
+a page more                copy    110.3k    51 build   3897.5k   308 list     48.6k     1  3134 quads, picture 140c26ab10996223
+a page more                copy    110.1k    51 build   3885.3k   312 list     48.6k     1  3134 quads, picture c4783c4bd2825ff8
+the page again             copy    110.2k    51 build   3114.6k     0 list     48.5k     1  3134 quads, picture c4783c4bd2825ff8
+a page with one line       copy    109.2k    51 build    114.4k     1 list      8.1k     1  62 quads, picture 82c2a8b53bb54564
+the page again             copy    122.2k    51 build   3114.6k     0 list     48.5k     1  3134 quads, picture c4783c4bd2825ff8
+a thousand marks           copy     81.7k    51 build   3283.7k    45 list     49.6k     1  3184 quads, picture 04f04a44f95757f9
+the cursor goes            copy    113.3k    51 build     18.5k     0 list     49.6k     1  3183 quads, picture 59dbee7fadd58775
+-- after text: 1149 kB of heap
+odd text                   copy    156.9k   123 build 1409494.3k  4316 list      8.9k     1  123 quads, picture 621b580a06477e14
+a colour for each cell     copy    116.9k    92 build   5289.7k   328 list    153.4k     4  10000 quads, picture 73e5c5f053bff96b
+a colour for each cell     copy    116.3k    92 build   4917.2k     0 list    138.6k     2  10000 quads, picture 4fefeacb2eb5185a
+a key among those          copy     19.9k    13 build    197.8k     0 list    139.3k     4  10000 quads, picture cdfdb0048da9f4a2
+-- after colours: 2392 kB of heap
+plain, first               copy    130.3k    51 build   3198.9k   214 list     41.6k     1  2581 quads, picture dc2254f22e2aa370
+plain, a page more         copy    110.1k    51 build   3119.6k   153 list     42.9k     1  2693 quads, picture 3f97294e5526b5aa
+plain, a page more         copy    110.4k    51 build   3131.4k   159 list     42.9k     1  2693 quads, picture 7de8ddbcac6a3170
+plain, the same again      copy    110.0k    51 build   2786.4k     0 list     42.8k     1  2693 quads, picture 7de8ddbcac6a3170
+mixed, first               copy    153.6k   149 build   2094.5k    21 list     29.3k     1  1650 quads, picture 22a6bdc02f6e2981
+mixed, a page more         copy    131.1k   149 build   2047.9k     0 list     30.7k     1  1762 quads, picture 7880526cf10f6091
+mixed, a page more         copy    130.8k   149 build   2047.9k     0 list     30.7k     1  1762 quads, picture 56286ee3f9983e32
+mixed, the same again      copy    131.3k   149 build   2047.9k     0 list     30.7k     1  1762 quads, picture 56286ee3f9983e32
+joined, first              copy    241.1k   394 build   6749.5k   140 list     31.1k     1  1797 quads, picture aad029d67d263439
+joined, a page more        copy    201.8k   394 build   1890.1k     0 list     32.6k     1  1909 quads, picture 00c7c66b270c3df3
+joined, a page more        copy    200.7k   394 build   1890.1k     0 list     32.6k     1  1909 quads, picture f249ce74d37d0502
+joined, the same again     copy    201.6k   394 build   1890.1k     0 list     32.6k     1  1909 quads, picture f249ce74d37d0502
+-- one screen of text: 191 kB, of which a rest gives back 179
+-- one screen of colours: 411 kB, of which a rest gives back 411
+-- 40,000 lines of base64: at most 4160 kB more, 3582 at the end
+-- 40,000 lines of digests: at most 546 kB more, -8 at the end
+-- before the terminal closes: 6265 kB of heap
+-- after it closed: 1863 kB of heap
+a picture                  copy    187.9k    55 build     56.9k     5 list      7.4k     1  3 quads, picture 9277bc23b10b65f2
+a picture                  copy     17.0k     4 build      1.2k     2 list      7.4k     1  3 quads, picture 0974cb84cef76dcb
+a picture                  copy     17.0k     4 build      1.2k     2 list      7.5k     1  3 quads, picture 5e1abcc0bf78cec8
+a picture                  copy     17.0k     4 build      1.2k     2 list      7.5k     1  3 quads, picture 1da64a62cb72371c
+-- with a picture: 6174 kB of heap
+the picture goes           copy     16.6k     1 build      1.0k     0 list      7.3k     1  2 quads, picture ebce904b2d6a3cc3
+-- at the end: 1974 kB of heap
+odd text, no font known    copy    228.7k   124 build   3083.1k   653 list      8.6k     1  88 quads, picture 956059fe938a78ae
+odd text, found            copy     16.8k     2 build  18901.9k  1896 list      9.3k     1  123 quads, picture 621b580a06477e14
+odd text, next start       copy    230.2k   124 build  21660.0k  2418 list      9.3k     1  123 quads, picture 621b580a06477e14
+a page of a soft font      copy   1398.9k  5139 build   5779.3k   403 list     73.2k     1  5002 quads, picture 19051a5959a4594d
+the same moved on          copy   3173.0k  9729 build   3287.6k     0 list     72.8k     1  5002 quads, picture 5c665c3f04a4d38e
+a key among those          copy    155.0k   206 build     68.9k     1 list     71.5k     1  4903 quads, picture f611ed0ffd36b830
+-- 1147 bytes remember them
 
 $ cost 60 200 gpu
 60 x 200 cells of 10 x 21 pixels
-the sizes of a cell: 0.3k instructions, 0 allocations
-NVIDIA GeForce RTX 3080
--- a renderer alone uses Some((593, 8388)) kB of the GPU's, of those it holds
--- at the start: 1231 kB of heap, the GPU uses 10833 of 18628 kB, in blocks of [4194, 10240, 4194]
-first page                 copy    285.4k    62 build   9136.3k  1009 list     64.7k     9 gpu    457.3k   142  3643 quads, picture d67d51783127b6ba
-nothing changed            copy     19.7k     1  3643 quads, picture d67d51783127b6ba
-the cursor goes            copy     19.1k     1 build     59.8k     0 list     56.5k     1 gpu    222.0k    64  3642 quads, picture 2b9ca30cba400ef1
-the cursor comes           copy     19.7k     1 build     60.1k     0 list     56.6k     1 gpu    122.0k    61  3643 quads, picture d67d51783127b6ba
-a key                      copy     23.0k     2 build     65.0k     2 list     56.6k     1 gpu    120.4k    61  3644 quads, picture e51640f63ff870a1
-a key                      copy     23.0k     2 build     67.1k     3 list     56.6k     1 gpu    122.7k    61  3645 quads, picture e14a7c4147f87d59
-a new line                 copy     40.3k     2 build    122.1k     1 list     55.8k     1 gpu    122.9k    61  3585 quads, picture 14a921e538728546
-a line more                copy     43.5k     3 build    182.1k     8 list     55.9k     1 gpu    120.1k    61  3590 quads, picture 5d76211f99908c70
-a line more                copy     43.5k     3 build    182.1k     8 list     55.9k     1 gpu    122.0k    61  3595 quads, picture 47b38d90927a6b2d
-a page more                copy    214.1k    61 build   7196.0k   368 list     58.4k     1 gpu    123.7k    61  3774 quads, picture 7aee9c585abba223
-a page more                copy    213.9k    61 build   7183.6k   372 list     58.4k     1 gpu    125.0k    61  3773 quads, picture fa48f61bedb45f4a
-the page again             copy    214.3k    61 build   6277.6k     0 list     58.3k     1 gpu    123.4k    61  3773 quads, picture fa48f61bedb45f4a
-a thousand marks           copy     88.6k    61 build   6393.5k    56 list     59.6k     1 gpu    124.2k    61  3833 quads, picture 096af54a702af0e0
-the cursor goes            copy    126.5k    61 build     61.4k     0 list     59.6k     1 gpu    122.3k    61  3832 quads, picture 88e628e149a96ffa
--- after text: 1899 kB of heap, the GPU uses 11421 of 18628 kB, in blocks of [4194, 10240, 4194]
-odd text                   copy    263.6k   133 build 1420587.3k  4286 list     10.3k     1 gpu    117.7k    73  123 quads, picture 01a2032303d92503
-a colour for each cell     copy    220.4k   102 build  13560.7k   508 list    355.8k     5 gpu    509.3k    77  24000 quads, picture b82912d48be58732
-a colour for each cell     copy    220.3k   102 build  13059.9k     0 list    322.2k     2 gpu    376.9k    61  24000 quads, picture c27e1946407dc442
-a key among those          copy     24.4k    13 build    437.0k     0 list    322.8k     4 gpu    377.1k    61  24000 quads, picture c28a11aba33e2a0c
--- after colours: 3954 kB of heap, the GPU uses 12338 of 18628 kB, in blocks of [4194, 10240, 4194]
--- one screen of text: 325 kB
--- one screen of colours: 957 kB
--- 40,000 lines of base64: at most 4352 kB more, 3931 at the end
--- 40,000 lines of digests: at most 397 kB more, 61 at the end
--- before the terminal closes: 7962 kB of heap, the GPU uses 12338 of 18628 kB, in blocks of [4194, 10240, 4194]
--- after it closed: 2827 kB of heap, the GPU uses 12338 of 18628 kB, in blocks of [4194, 10240, 4194]
-a picture                  copy    290.7k    65 build   3586.4k     5 list      8.8k     1 gpu    390.8k   100  3 quads, picture 1911e6057a017bb6
-a picture                  copy     20.4k     4 build      1.3k     2 list      8.8k     1 gpu    389.2k    94  3 quads, picture 759a9bd1771f94c4
-a picture                  copy     20.4k     4 build      1.3k     2 list      8.8k     1 gpu    389.7k    94  3 quads, picture ab0c574a1073ad12
-a picture                  copy     20.4k     4 build      1.3k     2 list      8.8k     1 gpu    389.3k    94  3 quads, picture 37dc8dd743a48438
--- with a picture: 13136 kB of heap, the GPU uses 17499 of 23789 kB, in blocks of [4194, 10240, 5160, 4194]
-the picture goes           copy     20.0k     1 build      1.2k     0 list      8.6k     1 gpu     93.8k    60  2 quads, picture 71b791b347a9347a
--- at the end: 3054 kB of heap, the GPU uses 12338 of 18628 kB, in blocks of [4194, 10240, 4194]
-odd text, no font known    copy    350.1k   134 build   6565.0k   587 list      9.9k     1 gpu    139.8k    72  88 quads, picture 45eb616b14e1bbd3
-odd text, found            copy     20.1k     2 build  22322.5k  1896 list     10.6k     1 gpu    118.6k    72  123 quads, picture 01a2032303d92503
-odd text, next start       copy    343.2k   134 build  25060.8k  2403 list     10.6k     1 gpu    140.0k    72  123 quads, picture 01a2032303d92503
--- 1129 bytes remember them
+the sizes of a cell: 0.4k instructions, 0 allocations
+AMD Ryzen 9 7950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO)
+-- a renderer alone uses Some((591, 8388)) kB of the GPU's, of those it holds
+-- at the start: 1022 kB of heap, the GPU uses 11126 of 18923 kB, in blocks of [4194, 10534, 4194]
+first page                 copy    287.1k    62 build   6623.2k  1009 list     65.1k     9 gpu    996.2k   142  3643 quads, picture d67d51783127b6ba
+nothing changed            copy     19.6k     1  3643 quads, picture d67d51783127b6ba
+the cursor goes            copy     19.0k     1 build      2.1k     0 list     56.6k     1 gpu    271.0k    64  3642 quads, picture 2b9ca30cba400ef1
+the cursor comes           copy     19.5k     1 build      2.7k     0 list     56.6k     1 gpu    107.6k    61  3643 quads, picture d67d51783127b6ba
+a key                      copy     22.9k     2 build      6.8k     2 list     56.6k     1 gpu    107.7k    61  3644 quads, picture e51640f63ff870a1
+a key                      copy     23.0k     2 build      9.2k     3 list     56.6k     1 gpu    108.5k    61  3645 quads, picture e14a7c4147f87d59
+a new line                 copy     40.1k     2 build      6.6k     1 list     55.8k     1 gpu    107.3k    61  3585 quads, picture 14a921e538728546
+a line more                copy     43.4k     3 build     83.6k     8 list     55.9k     1 gpu    107.2k    61  3590 quads, picture 5d76211f99908c70
+a line more                copy     43.6k     3 build     83.4k     8 list     56.0k     1 gpu    107.5k    61  3595 quads, picture 47b38d90927a6b2d
+a page more                copy    216.7k    61 build   4707.4k   368 list     58.4k     1 gpu    111.6k    61  3774 quads, picture 7aee9c585abba223
+a page more                copy    216.8k    61 build   4692.6k   372 list     58.4k     1 gpu    111.1k    61  3773 quads, picture fa48f61bedb45f4a
+the page again             copy    216.6k    61 build   3778.5k     0 list     58.3k     1 gpu    109.6k    61  3773 quads, picture fa48f61bedb45f4a
+a page with one line       copy    215.4k    61 build    153.8k     1 list      9.5k     1 gpu     70.8k    61  62 quads, picture 3ea91d7a3aecd9b2
+the page again             copy    232.5k    61 build   3778.6k     0 list     58.3k     1 gpu    109.4k    61  3773 quads, picture fa48f61bedb45f4a
+a thousand marks           copy     88.2k    61 build   4305.1k    55 list     59.7k     1 gpu    109.3k    61  3833 quads, picture 096af54a702af0e0
+the cursor goes            copy    119.6k    61 build     33.4k     0 list     59.6k     1 gpu    108.9k    61  3832 quads, picture 88e628e149a96ffa
+-- after text: 1692 kB of heap, the GPU uses 11779 of 18923 kB, in blocks of [4194, 10534, 4194]
+odd text                   copy    266.3k   133 build 1419089.1k  4317 list     10.3k     1 gpu    121.9k    73  123 quads, picture 01a2032303d92503
+a colour for each cell     copy    222.9k   102 build  12256.9k   508 list    355.7k     5 gpu    684.1k    77  24000 quads, picture b82912d48be58732
+a colour for each cell     copy    222.4k   102 build  11756.6k     0 list    322.2k     2 gpu    361.0k    61  24000 quads, picture c27e1946407dc442
+a key among those          copy     24.4k    13 build    393.6k     0 list    322.9k     4 gpu    361.0k    61  24000 quads, picture c28a11aba33e2a0c
+-- after colours: 3748 kB of heap, the GPU uses 12696 of 18923 kB, in blocks of [4194, 10534, 4194]
+plain, first               copy    241.5k    61 build   3719.0k   231 list     49.8k     1 gpu    104.3k    61  3112 quads, picture 8af6526feb9e1344
+plain, a page more         copy    216.5k    61 build   3778.6k   180 list     51.5k     1 gpu    228.9k    61  3243 quads, picture 0978b4ba2da386a7
+plain, a page more         copy    216.6k    61 build   3783.1k   183 list     51.5k     1 gpu    106.0k    61  3242 quads, picture 2a3908d48b72c537
+plain, the same again      copy    216.4k    61 build   3383.0k     0 list     51.4k     1 gpu    103.4k    61  3242 quads, picture 2a3908d48b72c537
+mixed, first               copy    272.8k   179 build   2527.6k    21 list     35.2k     1 gpu    117.5k    67  1991 quads, picture b61d9657df461efb
+mixed, a page more         copy    243.1k   179 build   2495.8k     0 list     36.8k     1 gpu     96.0k    61  2122 quads, picture 640ebfdc347a7b9c
+mixed, a page more         copy    241.6k   179 build   2494.6k     0 list     36.8k     1 gpu     96.3k    61  2121 quads, picture 0b042bf605528fb5
+mixed, the same again      copy    241.7k   179 build   2494.6k     0 list     36.8k     1 gpu     96.7k    61  2121 quads, picture 0b042bf605528fb5
+joined, first              copy    384.3k   474 build   7184.8k   140 list     37.4k     1 gpu    119.4k    67  2168 quads, picture ef72b3b4e3ab6df9
+joined, a page more        copy    326.5k   474 build   2303.9k     0 list     39.1k     1 gpu     95.3k    61  2299 quads, picture 763449c4d25865a5
+joined, a page more        copy    326.2k   474 build   2302.7k     0 list     39.1k     1 gpu     95.2k    61  2298 quads, picture 2cae8c8fe0bbe93b
+joined, the same again     copy    327.3k   474 build   2302.7k     0 list     39.1k     1 gpu     95.0k    61  2298 quads, picture 2cae8c8fe0bbe93b
+-- one screen of text: 326 kB, of which a rest gives back 312
+-- one screen of colours: 958 kB, of which a rest gives back 958
+-- 40,000 lines of base64: at most 4124 kB more, 3707 at the end
+-- 40,000 lines of digests: at most 372 kB more, 64 at the end
+-- before the terminal closes: 7838 kB of heap, the GPU uses 12696 of 18923 kB, in blocks of [4194, 10534, 4194]
+-- after it closed: 2637 kB of heap, the GPU uses 12696 of 18923 kB, in blocks of [4194, 10534, 4194]
+a picture                  copy    294.2k    65 build     96.9k     5 list      8.8k     1 gpu    381.4k   100  3 quads, picture 1911e6057a017bb6
+a picture                  copy     20.2k     4 build      1.3k     2 list      8.8k     1 gpu    362.8k    94  3 quads, picture 759a9bd1771f94c4
+a picture                  copy     20.2k     4 build      1.3k     2 list      8.8k     1 gpu    362.8k    94  3 quads, picture ab0c574a1073ad12
+a picture                  copy     20.2k     4 build      1.3k     2 list      8.8k     1 gpu    362.9k    94  3 quads, picture 37dc8dd743a48438
+-- with a picture: 12947 kB of heap, the GPU uses 17939 of 24166 kB, in blocks of [4194, 10534, 5242, 4194]
+the picture goes           copy     19.8k     1 build      1.3k     0 list      8.7k     1 gpu     68.9k    60  2 quads, picture 71b791b347a9347a
+-- at the end: 2866 kB of heap, the GPU uses 12696 of 18923 kB, in blocks of [4194, 10534, 4194]
+odd text, no font known    copy    354.0k   134 build   3155.4k   653 list     10.1k     1 gpu    146.2k    72  88 quads, picture 45eb616b14e1bbd3
+odd text, found            copy     19.9k     2 build  18977.0k  1896 list     10.6k     1 gpu    125.7k    72  123 quads, picture 01a2032303d92503
+odd text, next start       copy    345.4k   134 build  21732.6k  2418 list     10.6k     1 gpu    145.9k    72  123 quads, picture 01a2032303d92503
+a page of a soft font      copy   3135.4k 12159 build  10407.7k   523 list    165.9k     1 gpu    220.8k    67  12002 quads, picture 214fdece16f932a8
+the same moved on          copy   7698.4k 23349 build   7834.6k     0 list    165.3k     1 gpu    192.7k    61  12002 quads, picture 0754466584ede378
+a key among those          copy    291.7k   406 build    134.3k     1 list    162.7k     1 gpu    190.4k    61  11803 quads, picture 1f3edf5ffb34dda7
+-- 1147 bytes remember them

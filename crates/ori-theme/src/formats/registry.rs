@@ -43,10 +43,13 @@ pub enum Row {
     Parts(&'static str, Slot),
     /// Any name below this one.
     Extras(&'static str),
+    /// Whether the program shows bold text in the colour that it has for that. The name of its
+    /// switch, or none; the state of it in which it does; and whether it does without a word on it.
+    Bold(&'static str, bool, bool),
 }
 
 use Format as F;
-use Row::{Eight, Extras, List, Number, One, Or, Pair, Parts};
+use Row::{Bold, Eight, Extras, List, Number, One, Or, Pair, Parts};
 use Slot::*;
 use Syntax::{Ini, Json, Lua, Plist, Resources, Sequences, Spaced, Toml, Yaml};
 
@@ -162,6 +165,7 @@ const GNOME: &[Row] = &[
     One("highlightbackgroundcolor", SelectionBackground),
     One("highlightforegroundcolor", SelectionForeground),
     One("boldcolor", Extra("bold")),
+    Bold("boldcolorsameasfg", false, false),
     One("backgroundtransparencypercent", Transparency),
     One("visiblename", Name),
     One("name", Name),
@@ -238,6 +242,7 @@ layouts! {
         One("selectionbackground", SelectionBackground),
         One("selectionforeground", SelectionForeground),
         One("boldcolor", Extra("bold")),
+        Bold("", true, true),
         One("splitdividercolor", Extra("border")),
         One("unfocusedsplitfill", Extra("split_inactive")),
         One("windowtitlebarbackground", Extra("titlebar_background")),
@@ -260,6 +265,7 @@ layouts! {
         One("selection.text", SelectionForeground),
         Number("indexedcolors.{}", 0, Indexed),
         One("primary.brightforeground", Extra("bold")),
+        Bold("*drawboldtextwithbrightcolors", true, false),
         One("primary.dimforeground", Extra("dim_foreground")),
         One("vimodecursor.cursor", Extra("copy_mode_cursor")),
         One("vimodecursor.text", Extra("copy_mode_cursor_text")),
@@ -351,7 +357,7 @@ layouts! {
         ending("newbookmarks.*", "(dark)", Shade::Dark), ending("newbookmarks.*", "(light)", Shade::Light), at("newbookmarks.*"),
         ending("customcolorpresets.*", "(dark)", Shade::Dark), ending("customcolorpresets.*", "(light)", Shade::Light), at("customcolorpresets.*"),
         at("*")
-    ], [ITERM, &[One("name", Name)]];
+    ], [ITERM, &[One("name", Name), Bold("usebrightbold", true, true)]];
 
     AppleTerminal "Terminal (macOS)", [".terminal"], [Plist], [at(""), at("windowsettings.*")], [&[
         Eight("ansi{}color", COLORS, 0, Indexed),
@@ -365,6 +371,7 @@ layouts! {
         One("cursortextcolor", CursorText),
         One("selectioncolor", SelectionBackground),
         One("textboldcolor", Extra("bold")),
+        Bold("", true, true),
         One("name", Name),
     ]];
 
@@ -389,6 +396,7 @@ layouts! {
         Eight("color{}intense.color", &["0", "1", "2", "3", "4", "5", "6", "7"], 8, Indexed),
         Number("color{}faint.color", 0, Dim),
         One("foregroundintense.color", Extra("bold")),
+        Bold("", true, true),
         One("backgroundintense.color", Extra("background_bold")),
         One("foregroundfaint.color", Extra("dim_foreground")),
         One("backgroundfaint.color", Extra("background_dim")),
@@ -421,6 +429,7 @@ layouts! {
         One("highlightforegroundcolor", SelectionForeground),
         One("badgecolor", Extra("badge")),
         One("boldcolor", Extra("bold")),
+        Bold("useboldcolor", true, false),
         One("backgroundtransparencypercent", Transparency),
     ]];
 
@@ -446,6 +455,7 @@ layouts! {
         One("colorselectionbackground", SelectionBackground),
         One("colorselection", SelectionForeground),
         One("colorbold", Extra("bold")),
+        Bold("colorboldusedefault", false, false),
         One("tabactivitycolor", Extra("tab_activity")),
         List("colorpalette", 0, Indexed),
         Number("colorpalette{}", 1, Indexed),
@@ -461,6 +471,7 @@ layouts! {
         One("selectionbackground", SelectionBackground),
         One("selectionforeground", SelectionForeground),
         One("lightforeground", Extra("bold")),
+        Bold("*drawboldtextwithlightcolors", true, false),
         One("dimforeground", Extra("dim_foreground")),
         One("tabs", Extra("tab_inactive_background")),
         One("tabsforeground", Extra("tab_inactive_foreground")),
@@ -503,13 +514,14 @@ layouts! {
         One("name", Name),
     ]];
 
-    Mintty "mintty", ["mintty", "minttyrc", "wsltty"], [Ini], [at("")], [MINTTY];
+    Mintty "mintty", ["mintty", "minttyrc", "wsltty"], [Ini], [at("")], [MINTTY, &[Bold("boldascolour", true, true)]];
 
     MobaXterm "MobaXterm", ["mobaxterm"], [Ini], [at("colors")], [MINTTY];
 
     Putty "PuTTY", ["putty", "kitty", ".reg"], [Ini], [at("*"), at("")], [&[
         One("colour0", Foreground),
         One("colour1", Extra("bold")),
+        Bold("boldascolour", true, true),
         One("colour2", Background),
         One("colour3", Extra("background_bold")),
         One("colour4", CursorText),
@@ -564,6 +576,7 @@ layouts! {
         One("highlightforeground", SelectionForeground),
         One("foregroundbold", Extra("bold")),
         One("colorbd", Extra("bold")),
+        Bold("", true, true),
     ]];
 
     LxTerminal "LXTerminal", ["lxterminal"], [Ini], [at("general"), at("")], [&[
@@ -585,6 +598,7 @@ layouts! {
         One("highlightcolor", SelectionBackground),
         One("highlighttextcolor", SelectionForeground),
         One("colorbd", Extra("bold")),
+        Bold("colorbdmode", true, false),
         One("colorul", Extra("underline")),
         One("bordercolor", Extra("border")),
         One("include", Elsewhere),
@@ -650,6 +664,7 @@ layouts! {
         One("default.foreground", Foreground),
         One("default.background", Background),
         One("default.brightforeground", Extra("bold")),
+        Bold("*drawboldtextwithbrightcolors", true, false),
         One("default.dimmedforeground", Extra("dim_foreground")),
         One("cursor.default", Cursor),
         One("cursor.text", CursorText),
@@ -705,6 +720,7 @@ layouts! {
     Termframe "termframe", ["termframe"], [Toml, Ini], [at("theme.colors")], [PLAIN, &[
         Number("palette.{}", 0, Indexed),
         One("brightforeground", Extra("bold")),
+        Bold("*boldisbright", true, false),
     ]];
 
     Zed "Zed", ["zed"], [Json], [at("themes.*.style"), at("style")], [&[

@@ -139,10 +139,75 @@ fn whoever_takes_over_counts_alike_and_has_each_as_wide_as_it_was() {
 }
 
 #[test]
+fn where_tables_differ_the_one_of_the_c_library_counts() {
+    // Half a flag, a skin tone and a soft hyphen by themselves.
+    for (text, columns) in [("\u{1f1e6}", 1), ("\u{1f1e6}\u{1f1e7}", 2), ("\u{1f3ff}", 2), ("a\u{ad}b", 3), ("\u{b94}\u{1b06}\u{1b08}\u{1b0a}\u{1b0c}", 5), ("\u{1b0e}\u{1b12}\u{11383}\u{1138e}\u{11391}", 5)] {
+        assert_eq!(asked(&mut screen(false, text)), format!("\x1b[1;{}R", columns + 1), "{text:?}");
+    }
+    // Spacing marks join until two columns are full, and go on in cells of their own.
+    let t = screen(false, "\u{e01}\u{e33}\u{e33}x");
+    assert_eq!(rows(&t)[0], "\u{e01}\u{e33}_\u{e33}x");
+    for (letter, mark) in [("\u{e81}", "\u{eb3}"), ("\u{ff76}", "\u{ff9e}"), ("\u{ff8a}", "\u{ff9f}")] {
+        assert_eq!(rows(&screen(false, &format!("{letter}{mark}x")))[0], format!("{letter}{mark}_x"));
+    }
+}
+
+#[test]
+fn a_program_can_ask_how_letters_are_counted_and_change_it() {
+    let family = "\u{1f468}\u{200d}\u{1f469}";
+    let mut t = screen(false, family);
+    assert_eq!(asked(&mut t), "\x1b[1;3R");
+    for (sets, told, column) in [("\x1b[?2027l", 2, 5), ("\x1b[?2027h", 1, 3)] {
+        t.advance(format!("{sets}\x1b[2J\x1b[H\x1b[?2027$p").as_bytes());
+        assert_eq!(t.take_replies(), format!("\x1b[?2027;{told}$y").as_bytes());
+        t.advance(family.as_bytes());
+        assert_eq!(asked(&mut t), format!("\x1b[1;{column}R"));
+    }
+}
+
+#[test]
+fn a_width_that_a_program_gave_stays() {
+    for more in ["\u{fe0f}", "\u{fe0e}", "\u{301}"] {
+        for (text, column) in [("\x1b]66;w=1;\u{2764}\x07", 2), ("\x1b]66;w=2;\u{1f600}\x07", 3), ("\x1b]66;w=3;a\x07", 4)] {
+            assert_eq!(asked(&mut screen(false, &format!("{text}{more}"))), format!("\x1b[1;{column}R"), "{text:?} {more:?}");
+        }
+    }
+    // A mark that would widen the letter has a cell of its own.
+    assert_eq!(rows(&screen(false, "\x1b]66;w=1;\u{e01}\x07\u{e33}"))[0], "\u{e01}\u{e33}");
+    assert_eq!(rows(&screen(false, "\u{e01}\u{e33}"))[0], "\u{e01}\u{e33}_");
+}
+
+#[test]
+fn a_letter_joins_the_one_before_it_only_where_nothing_came_between() {
+    assert_eq!(rows(&screen(false, "\u{1f1e6}\u{1f1e7}"))[0], "\u{1f1e6}\u{1f1e7}_");
+    assert_eq!(rows(&screen(false, "\u{1f1e6}\x1b[1;2H\u{1f1e7}"))[0], "\u{1f1e6}\u{1f1e7}");
+    // What has no width goes to the letter on the left all the same, but not to the row above.
+    assert_eq!(rows(&screen(false, "e\x1b[1;2H\u{301}"))[0], "e\u{301}");
+    let t = screen(false, "0123456789a\x08\u{301}");
+    assert_eq!(rows(&t)[..2], ["0123456789>", "a"]);
+    assert_eq!(rows(&screen(false, "\u{301}\0\u{200d}x"))[0], "x");
+}
+
+#[test]
+fn numbers_that_are_no_characters_leave_nothing() {
+    let all = ('\0'..=char::MAX).filter(|c| matches!(c, '\u{fdd0}'..='\u{fdef}') || *c as u32 % 0x10000 >= 0xfffe);
+    let text: String = all.flat_map(|c| ['a', c]).collect();
+    let mut t = Terminal::new(Size { rows: 1, columns: 100 }, 0);
+    t.advance(text.as_bytes());
+    assert_eq!((rows(&t), asked(&mut t).as_str()), (vec!["a".repeat(66)], "\x1b[1;67R"));
+    assert_eq!(rows(&screen(true, "\u{fffd}\u{ffff}\u{fdcf}\u{fdf0}"))[0], "\u{fffd}_\u{fdcf}\u{fdf0}");
+    assert_eq!(rows(&screen(false, "\x1b[65535;1;1;2;3$x"))[0], "");
+}
+
+#[test]
 fn no_program_is_heard_that_says_how_wide_they_are() {
-    let mut t = screen(false, "\x1b]9110;2\x07\u{3b1}");
-    assert!(!t.ambiguous_wide());
-    assert_eq!(asked(&mut t), "\x1b[1;2R");
+    for said in ["9110;2", "1337;UnicodeVersion=8", "1337;UnicodeVersion=9", "1337;UnicodeVersion=push x", "1337;UnicodeVersion=pop x"] {
+        let mut t = screen(false, &format!("\x1b]{said}\x07\u{3b1}"));
+        assert!(!t.ambiguous_wide());
+        assert_eq!(asked(&mut t), "\x1b[1;2R");
+        t.advance("\u{1f600}".as_bytes());
+        assert_eq!(asked(&mut t), "\x1b[1;4R", "{said}");
+    }
 }
 
 /// Sessions of any kind, in which the choice changes now and then.

@@ -2,6 +2,7 @@
 
 pub mod ask;
 mod copying;
+mod ssh;
 mod join;
 
 pub use join::serve;
@@ -27,20 +28,21 @@ pub const WORD: &str = "serve-shells";
 /// What stands in a pane that never had a line to its machine.
 const LOST_LINE: &str = "Could not connect to remote host {host}: {why}. Press Enter to try again or Ctrl+D to close the pane.";
 
+/// What stands in a pane whose machine did not get the app.
+const LOST_COPY: &str = "Could not copy the app file to {host}: {why}. Press Enter to try again, or Ctrl+D to close this pane.";
+
 /// How the line to a machine does.
 #[derive(Debug)]
 pub enum News {
     Joined,
-    /// `missing` if ssh got there and found no app.
-    Lost { why: String, missing: bool },
+    /// `lacks` if ssh got there and found no app: what the machine is like, for a copy of it.
+    Lost { why: String, lacks: Option<copying::Found> },
     /// What runs there without a window, and what windows kept that left it.
     Left { shells: Vec<u64>, kept: Vec<String> },
-    /// What the machine is like, for a copy of the app.
-    Seen(Result<copying::Found, String>),
     /// Whether the person wants that copy.
     Allowed(bool),
-    /// The version that is there now, or why none is.
-    Sent(Result<String, String>),
+    /// The connection that brought the app and has started it, or why there is none.
+    Sent(Result<ssh::Running, String>),
 }
 
 /// Where a pane is that another is opened beside.
@@ -224,13 +226,13 @@ impl App {
                     self.note(result);
                 }
             }
-            News::Lost { why, missing } => {
+            News::Lost { why, lacks } => {
                 let consoles = &self.consoles;
                 let never = self.hosts.cut_off(name, &why, |c| consoles.get(&c)?.pane.number());
-                if missing && !never.is_empty() {
+                // Where it cannot go, the pane says that the app is not there, and no more.
+                if !never.is_empty() && lacks.is_some_and(|found| found.place == copying::Place::Free && found.is_like_here()) {
                     self.hosts.lacking.insert(name.into(), never.clone());
-                    let result = self.hosts.lines.see(name, &self.settings.now.ssh, FOLDER, &self.proxy);
-                    self.note(result);
+                    self.offer_copy(name);
                 }
                 let line = LOST_LINE.replace("{host}", name).replace("{why}", why.trim_end_matches('.'));
                 for content in never {
@@ -252,19 +254,26 @@ impl App {
                     self.settle(event_loop);
                 }
             }
-            // Where it cannot go, the pane says already that the app is not there.
-            News::Seen(Ok(found)) if found.place == copying::Place::Free && found.is_like_here() => self.offer_copy(name),
             News::Allowed(true) => self.copy_to(name),
-            News::Seen(_) | News::Allowed(false) => drop(self.hosts.lacking.remove(name)),
-            News::Sent(Ok(_)) => {
+            News::Allowed(false) => drop(self.hosts.lacking.remove(name)),
+            News::Sent(Ok(ssh)) => {
+                let result = self.hosts.lines.goes_on(name, ssh, &self.proxy);
+                self.note(result);
                 for content in self.hosts.lacking.remove(name).unwrap_or_default() {
                     let result = self.begin_again(name, content);
                     self.note(result);
                 }
+                // The line goes if they were closed meanwhile.
+                self.settle(event_loop);
             }
             News::Sent(Err(why)) => {
-                self.hosts.lacking.remove(name);
-                self.fail(format!("Could not copy the app file to {name}: {why}"));
+                let line = LOST_COPY.replace("{host}", name).replace("{why}", why.trim_end_matches('.'));
+                for content in self.hosts.lacking.remove(name).unwrap_or_default() {
+                    if let Some(console) = self.consoles.get_mut(&content) {
+                        console.pane.end(255, &line);
+                    }
+                    self.heard(content);
+                }
             }
         }
         self.windows.iter_mut().for_each(Window::refresh);
@@ -288,7 +297,7 @@ impl App {
 
     fn copy_to(&mut self, name: &str) {
         let program = crate::owner::ourselves().and_then(std::fs::File::open).context("reading the app's own file");
-        let result = program.and_then(|p| self.hosts.lines.send(name, &self.settings.now.ssh, FOLDER, p, &self.proxy));
+        let result = program.and_then(|p| self.hosts.lines.send(name, &self.settings.now.ssh, p, &self.proxy));
         self.note(result);
     }
 

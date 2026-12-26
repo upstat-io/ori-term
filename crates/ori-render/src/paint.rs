@@ -1,8 +1,8 @@
 //! The colours that cells are shown in.
 
 use ori_vt::cell::{Cell, Color, ColorKind, Flags, Underline};
-use crate::quad::{Rgba, opaque};
-use ori_vt::palette::{Palette, Rgb, Slot, Style, Tint, legible};
+use crate::quad::{Quad, Rect, Rgba, opaque};
+use ori_vt::palette::{Palette, Rgb, Slot, Style, Tint, contrast, legible};
 use ori_vt::terminal::ExtraTint;
 
 /// The colours of a terminal, and how text is to be told from what is behind it.
@@ -21,6 +21,8 @@ pub struct Colors {
     styled: bool,
     /// Grounds that let what is behind the window through.
     clear: Vec<Tint>,
+    /// How much every other ground that a program colours covers, of 255, if not all.
+    pub through: Option<u8>,
     dark: bool,
     /// DECSCNM: the whole screen has its colours swapped.
     reversed: bool,
@@ -44,6 +46,7 @@ impl Colors {
             styles,
             styled: styles.iter().any(Option::is_some),
             clear: (1..=7).filter_map(|n| palette.tint(Slot::Clear(n))).collect(),
+            through: None,
             reversed,
             bold_is_bright,
             contrast,
@@ -80,7 +83,7 @@ impl Colors {
     pub fn fill(&self, back: Rgb) -> Rgba {
         match self.clear.iter().find(|c| c.rgb == back) {
             Some(Tint { rgb: [r, g, b], opacity }) => [*r, *g, *b, *opacity],
-            None => opaque(back),
+            None => [back[0], back[1], back[2], self.through.unwrap_or(u8::MAX)],
         }
     }
 
@@ -111,6 +114,30 @@ impl Colors {
         if self.reversed { self.text } else { self.back }
     }
 
+    /// As much of a share of 255 as plain text can be brought closer to its ground by, if it is to
+    /// keep the contrast that signs need to be told at all, or the least that the person wants.
+    pub fn fading(&self, share: u8) -> u8 {
+        const LEAST: f64 = 3.0;
+        let (ground, text) = if self.reversed { (self.text, self.back) } else { (self.back, self.text) };
+        let least = self.contrast.max(LEAST);
+        let left = |share: u8| {
+            let mut quad = Quad::solid(Rect::default(), opaque(text));
+            quad.fade(ground, share);
+            let [r, g, b, _] = quad.color;
+            contrast([r, g, b], ground)
+        };
+        if left(share) >= least {
+            return share;
+        }
+        // The first that would be too much.
+        let (mut low, mut high) = (0, share);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if left(middle) >= least { low = middle + 1 } else { high = middle }
+        }
+        low.saturating_sub(1)
+    }
+
     pub fn paint(&self, cell: &Cell) -> Paint {
         let bright = self.bold_is_bright && cell.flags.has(Flags::BOLD);
         let fg = match cell.fg.kind() {
@@ -135,7 +162,7 @@ impl Colors {
         if self.contrast > 1.0 && !matches!(cell.ch, '\u{2500}'..='\u{259f}' | '\u{e0b0}'..='\u{e0d7}' | '\u{1fb00}'..='\u{1fbff}') {
             text = legible(text, back, self.contrast);
         }
-        Paint { text, back, under: None, alone: false }
+        Paint { text, back, under: None, over: Above::Nothing }
     }
 }
 
@@ -144,6 +171,14 @@ pub struct Paint {
     pub text: Rgb,
     pub back: Rgb,
     pub under: Option<Underline>,
-    /// A block cursor is on it, and its letter joins no other.
-    pub alone: bool,
+    pub over: Above,
+}
+
+/// What gives a cell its ground in place of the program.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Above {
+    Nothing,
+    Mark,
+    /// A block cursor, whose letter joins no other.
+    Cursor,
 }

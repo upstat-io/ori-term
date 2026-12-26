@@ -18,6 +18,7 @@ impl Grid {
         if size == self.size {
             return cursor;
         }
+        let row = self.row_drawn_at(cursor.row);
         self.revision += 1;
         let top = self.scrollback();
         let mut places = [cursor, saved.as_deref().copied().unwrap_or_default()].map(|p| Point { row: top + p.row, ..p });
@@ -36,7 +37,9 @@ impl Grid {
             }
         }
         // The screen must be filled down to the cursor.
-        while places[0].row + 1 < size.rows && !self.waiting.is_empty() {
+        let steady = self.steady.then(|| row.min(size.rows - 1));
+        self.in_order();
+        while places[0].row < steady.unwrap_or(size.rows - 1) && !self.waiting.is_empty() {
             let more = self.rewrap_last(size.columns);
             places.iter_mut().for_each(|p| p.row += more);
         }
@@ -53,6 +56,9 @@ impl Grid {
         let mut top = count(self).saturating_sub(size.rows);
         if self.redrawn {
             top = top.max(usize::try_from(first - self.dropped as i64).unwrap_or(0));
+        }
+        if let Some(row) = steady {
+            top = top.max(line.saturating_sub(row));
         }
         while self.history.len() > top && self.bring_back() {}
         while self.history.len() < top {
@@ -71,7 +77,19 @@ impl Grid {
         if let Some(saved) = saved {
             *saved = other;
         }
+        self.drawn_at = self.steady.then_some((row, cursor.row, self.revision));
         cursor
+    }
+
+    /// The row of the cursor when something was last printed or the cursor last moved to another
+    /// row, whatever sizes came since: a line editor goes on there once it has that size again.
+    fn row_drawn_at(&self, cursor: usize) -> usize {
+        // Older rows can be wrapped meanwhile, which counts the revision up as well. What is
+        // printed gives a row of the screen a later stamp.
+        match self.drawn_at {
+            Some((row, left_at, revision)) if left_at == cursor && self.screen.iter().all(|r| r.stamp <= revision) => row,
+            _ => cursor,
+        }
     }
 
     /// Puts the last row of the scrollback before those of the screen, if there is one.
@@ -88,7 +106,7 @@ impl Grid {
     fn ends_blank(&self) -> bool {
         match self.screen.back() {
             Some(row) => row.used() == 0,
-            None => self.history.back().is_some_and(Packed::is_blank),
+            None => self.kept(self.history.len().wrapping_sub(1)).is_some_and(Packed::is_blank),
         }
     }
 
@@ -111,21 +129,23 @@ impl Grid {
         let row = first - self.history.len();
         match row.checked_sub(1) {
             Some(before) => self.screen[before].wrapped = false,
-            None => self.history.back_mut().into_iter().for_each(|r| r.facts.wrapped = false),
+            None => self.newest_mut().into_iter().for_each(|r| r.facts.wrapped = false),
         }
         let blank = Row::new(self.size.columns, Cell::default());
         let kept: Vec<Row> = self.screen.iter_mut().skip(row).map(|r| std::mem::replace(r, blank.clone())).collect();
         let mut moved = self.rewrap(size, places.map(|p| if p.row < first { p } else { Point { column: 0, ..p } }), follow);
         let begin = moved[0].row - (places[0].row - first);
-        for (mut row, packed) in kept.into_iter().zip(self.history.iter_mut().skip(begin)) {
+        let mut held = self.held;
+        for (mut row, packed) in kept.into_iter().zip(self.in_order().iter_mut().skip(begin)) {
             row.resize(size.columns);
             row.wrapped = false;
-            self.held -= packed.held();
+            held -= packed.held();
             let stamp = packed.stamp;
             packed.take(&mut row);
             packed.stamp = stamp;
-            self.held += packed.held();
+            held += packed.held();
         }
+        self.held = held;
         for (new, old) in moved.iter_mut().zip(places).filter(|(_, old)| old.row >= first) {
             new.column = old.column;
         }
@@ -138,7 +158,7 @@ impl Grid {
     /// Takes and returns the cursor and the saved cursor, counted from the oldest
     /// row that does not wait.
     fn rewrap(&mut self, size: Size, places: [Point; 2], follow: &mut [i64]) -> [Point; 2] {
-        let (mut history, screen) = (std::mem::take(&mut self.history), std::mem::take(&mut self.screen));
+        let (mut history, screen) = (std::mem::take(self.in_order()), std::mem::take(&mut self.screen));
         let old_rows = history.len();
         let (old, end) = (self.dropped as i64, self.numbers_after(history.len() + screen.len()));
         let needed = follow.iter().filter_map(|n| usize::try_from(n - old).ok()).min().unwrap_or(usize::MAX);
@@ -194,6 +214,7 @@ impl Grid {
     /// newest first. Says whether there are more.
     pub(crate) fn rewrap_more(&mut self, rows: usize) -> bool {
         let goal = self.waiting.len().saturating_sub(rows);
+        self.in_order();
         while self.waiting.len() > goal {
             self.rewrap_last(self.size.columns);
         }
@@ -202,7 +223,7 @@ impl Grid {
     }
 
     /// Puts the last line that waits before the scrollback, or the end of it if it is
-    /// a long one. Returns its rows.
+    /// a long one. Returns its rows. The scrollback is in order already.
     fn rewrap_last(&mut self, columns: usize) -> usize {
         let Some(last) = self.waiting.pop_back() else { return 0 };
         if self.history.len() >= self.limit {
@@ -253,6 +274,7 @@ impl Grid {
         self.dropped -= 1;
         self.revision += 1;
         row.stamp = self.revision;
+        debug_assert_eq!(self.oldest, 0);
         self.history.push_front(row);
     }
 

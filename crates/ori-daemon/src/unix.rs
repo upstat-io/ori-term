@@ -53,11 +53,8 @@ pub fn connect(socket: &Path) -> Result<Line> {
 }
 
 /// Whether the process that called is this person's, before anything of it is read.
-pub fn may_come(_line: &Line) -> bool {
-    #[cfg(target_os = "linux")]
-    return rustix::net::sockopt::socket_peercred(_line).is_ok_and(|who| who.uid == rustix::process::getuid());
-    #[cfg(not(target_os = "linux"))]
-    true
+pub fn may_come(line: &Line) -> bool {
+    ori_pty::peer::is_ours(line)
 }
 
 /// The same once something was read, where that is needed to know.
@@ -116,7 +113,15 @@ pub fn put(line: &Line, frame: &[u8], handed: Option<&(Terminal, Note)>) -> Resu
     if let Some(handed) = &handed {
         control.push(SendAncillaryMessage::ScmRights(handed));
     }
-    let sent = rustix::io::retry_on_intr(|| sendmsg(line, &[IoSlice::new(frame)], &mut control, SendFlags::empty()))?;
+    let mut send = || rustix::io::retry_on_intr(|| sendmsg(line, &[IoSlice::new(frame)], &mut control, SendFlags::empty()));
+    let mut sent = send();
+    if cfg!(target_os = "macos") && handed.is_some() && sent == Err(rustix::io::Errno::MSGSIZE) {
+        // It does not wait with what is handed over while the other side has much to read, and
+        // says that it is too long. Once the line takes anything again, there is room for it.
+        rustix::io::retry_on_intr(|| poll(&mut [PollFd::new(line, PollFlags::OUT)], None))?;
+        sent = send();
+    }
+    let sent = sent?;
     (&mut &*line).write_all(&frame[sent..])?;
     Ok(())
 }
@@ -183,4 +188,60 @@ pub fn hush() -> Result<()> {
     rustix::stdio::dup2_stdin(&nothing)?;
     rustix::stdio::dup2_stdout(&nothing)?;
     Ok(rustix::stdio::dup2_stderr(&nothing)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// A line that takes nothing more, and how much is on it.
+    fn full() -> (Line, Line, usize) {
+        let (here, there) = Line::pair().unwrap();
+        here.set_nonblocking(true).unwrap();
+        // All at once, as little by little a Mac leaves some room.
+        let (much, mut before) = (vec![0; 1 << 20], 0);
+        while let Ok(more) = (&here).write(&much) {
+            before += more;
+        }
+        here.set_nonblocking(false).unwrap();
+        (here, there, before)
+    }
+
+    fn handed() -> (Terminal, Note) {
+        let nothing = || OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        (nothing().into(), nothing().into())
+    }
+
+    #[test]
+    fn what_is_handed_over_waits_for_one_who_has_much_to_read() {
+        let (here, there, before) = full();
+        let (begins, begun) = std::sync::mpsc::channel();
+        let reads = std::thread::spawn(move || {
+            begun.recv().unwrap();
+            // Little by little, so that the line is full for long.
+            let mut one = [0];
+            (0..before).for_each(|_| (&there).read_exact(&mut one).unwrap());
+            let mut word = [0; 4];
+            let handed = head(&there, &mut word).unwrap().unwrap();
+            (word, handed.is_some())
+        });
+        begins.send(()).unwrap();
+        put(&here, b"word", Some(&handed())).unwrap();
+        assert_eq!(reads.join().unwrap(), (*b"word", true));
+    }
+
+    #[test]
+    fn whoever_is_the_same_user_comes_in() {
+        let (here, there) = Line::pair().unwrap();
+        assert!(may_come(&here) && may_come(&there));
+    }
+
+    #[test]
+    fn nobody_waits_for_one_who_has_gone() {
+        let (here, there, _) = full();
+        let puts = std::thread::spawn(move || put(&here, b"word", Some(&handed())).is_err());
+        drop(there);
+        assert!(puts.join().unwrap());
+    }
 }

@@ -31,6 +31,16 @@ fn pipes(paths: &[&Path]) {
     assert!(start(Command::new("mkfifo").args(paths)).wait().unwrap().success());
 }
 
+/// Ends with the test, also with one that fails: whoever reads what the tests say would wait for it.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A home of its own, gone with it.
 struct Home(PathBuf);
 
@@ -168,23 +178,34 @@ fn settings_stay_unless_the_person_says_so() {
 
 #[test]
 fn versions_do_not_pile_up_and_one_that_runs_keeps_its_files() {
-    let home = Home::new("running");
+    one_that_runs_keeps_its_files(&Home::new("running"));
+}
+
+#[test]
+fn one_that_runs_keeps_its_files_where_the_home_is_a_link() {
+    let home = Home::new("linked");
+    let real = home.0.join("real");
+    fs::rename(home.0.join("home"), &real).unwrap();
+    symlink(&real, home.0.join("home")).unwrap();
+    one_that_runs_keeps_its_files(&home);
+}
+
+fn one_that_runs_keeps_its_files(home: &Home) {
     // The installer itself answers as the app has to, and waits when it reads from a pipe.
     good(&home.run(&home.pack("a", &fs::read(SETUP).unwrap()), &["--quiet"]));
     let pipe = home.0.join("pipe");
     pipes(&[&pipe]);
-    let mut runs = start(&mut home.command(&home.at(".local/bin/ori-term"), &["--quiet", "--from", pipe.to_str().unwrap()]));
+    let mut runs = Running(start(&mut home.command(&home.at(".local/bin/ori-term"), &["--quiet", "--from", pipe.to_str().unwrap()])));
     // The link is that of the program only once it was started, which `spawn` waits for.
-    let own = fs::read_link(format!("/proc/{}/exe", runs.id())).unwrap();
+    let own = fs::read_link(format!("/proc/{}/exe", runs.0.id())).unwrap();
     for name in ["b", "c", "d", "e"] {
         good(&home.run(&home.pack(name, &app(name)), &["--quiet"]));
         assert_eq!(home.answers(), format!("ori-term {VERSION} {name}\n"));
         assert!(own.is_file(), "a new window or daemon of the one that runs still finds its program");
     }
-    assert_eq!(runs.try_wait().unwrap(), None);
+    assert_eq!(runs.0.try_wait().unwrap(), None);
     assert_eq!(home.versions(), 3, "the one that runs, the last and the one before it");
-    runs.kill().unwrap();
-    runs.wait().unwrap();
+    drop(runs);
     good(&home.run(&home.pack("f", &app("f")), &["--quiet"]));
     assert_eq!(home.versions(), 2);
 }

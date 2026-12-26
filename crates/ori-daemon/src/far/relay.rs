@@ -2,18 +2,17 @@
 //! It passes on what they print, and reads it itself as well: if the line is cut, each is left
 //! as it stood there, and shows the same when somebody takes it up.
 
-use super::frames::{BEGIN, CREDIT, Frame, LANGUAGE, News, Order, PIECE, bytes, next, say};
+use super::frames::{AHEAD, BEGIN, CREDIT, Frame, LANGUAGE, News, Order, PIECE, bytes, next, say};
 use anyhow::{Context, Result, bail};
+use crate::{LINES, PART, state_of};
 use ori_pty::{Host, Sink, Size, Source, Writer};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
-
-/// Lines that are kept of each, for whoever takes it up.
-const LINES: usize = 10_000;
 
 /// So long after something was printed it is looked at what runs, and not more often.
 const REST: Duration = Duration::from_millis(200);
@@ -33,6 +32,8 @@ struct Passing {
     screen: Mutex<ori_vt::Terminal>,
     /// How much more may be sent, and none at all once nobody listens.
     credit: Mutex<Option<usize>>,
+    /// The rest of the state is on its way. Changes only while the credit is locked.
+    follows: AtomicBool,
     more: Condvar,
     looks: Arc<Looks>,
 }
@@ -60,6 +61,8 @@ struct Due {
     over: bool,
     /// Whoever listens can read a folder whose name is no text.
     any_folder: bool,
+    /// It takes a state in parts.
+    parts: bool,
 }
 
 fn lock<T: ?Sized>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,6 +80,7 @@ impl Passing {
             line: line.clone(),
             screen: Mutex::new(ori_vt::Terminal::new(cells(size), LINES)),
             credit: Mutex::new(Some(CREDIT)),
+            follows: AtomicBool::new(false),
             more: Condvar::new(),
             looks: looks.clone(),
         };
@@ -102,13 +106,41 @@ impl Passing {
     fn give(&self, read: usize) {
         if let Some(credit) = &mut *lock(&self.credit) {
             // Nobody can have read more than there was.
-            *credit = credit.saturating_add(read).min(CREDIT);
+            *credit = credit.saturating_add(read).min(if self.follows.load(Ordering::Acquire) { AHEAD } else { CREDIT });
         }
         self.more.notify_all();
     }
 
-    /// Waits until some of so much may be sent, and says how much.
+    /// Sends the rest of a state, which has more credit until all of it was read. Nothing that is
+    /// printed goes out before that.
+    fn follow(&self, mut state: &[u8]) {
+        while !state.is_empty() {
+            let Some(spent) = self.pay(state.len()) else { return };
+            let (part, rest) = state.split_at(spent);
+            if self.say(&News::More { last: rest.is_empty() }, part).is_err() {
+                return;
+            }
+            state = rest;
+        }
+        let mut credit = self.more.wait_while(lock(&self.credit), |c| c.is_some_and(|c| c < AHEAD)).unwrap_or_else(PoisonError::into_inner);
+        *credit = credit.map(|_| CREDIT);
+        self.follows.store(false, Ordering::Release);
+        drop(credit);
+        self.more.notify_all();
+    }
+
+    /// Waits until some of so much may be sent that is printed, and says how much.
     fn spend(&self, wanted: usize) -> Option<usize> {
+        self.waits();
+        self.pay(wanted)
+    }
+
+    /// Until the state is there, or nobody listens.
+    fn waits(&self) {
+        drop(self.more.wait_while(lock(&self.credit), |c| c.is_some() && self.follows.load(Ordering::Acquire)));
+    }
+
+    fn pay(&self, wanted: usize) -> Option<usize> {
         let mut credit = self.more.wait_while(lock(&self.credit), |c| *c == Some(0)).unwrap_or_else(PoisonError::into_inner);
         let left = credit.as_mut()?;
         let spent = wanted.min(*left).min(PIECE);
@@ -139,6 +171,7 @@ impl Sink for Reader {
     }
 
     fn exited(&mut self, code: u32) {
+        self.0.waits();
         let _ = self.0.say(&News::Exited { code }, &[]);
     }
 }
@@ -216,7 +249,8 @@ impl Shown {
     fn leave(self) {
         self.passing.hush();
         let Self { source, passing, .. } = self;
-        source.leave(&mut || lock(&passing.screen).again(LINES));
+        let parts = source.takes_parts();
+        source.leave(&mut || state_of(&mut lock(&passing.screen), parts));
     }
 }
 
@@ -246,10 +280,12 @@ impl Relay<'_> {
 
     fn obey(&self, shell: u64, order: Order) -> Result<()> {
         match order {
-            Order::Hello { language, any_folder, .. } => {
-                lock(&self.looks.due).any_folder = any_folder;
+            Order::Hello { language, any_folder, parts, .. } => {
+                let mut due = lock(&self.looks.due);
+                (due.any_folder, due.parts) = (any_folder, parts);
+                drop(due);
                 // Both sides look, so that each can name the older one.
-                self.line.write(say(shell, &News::Hello { language: LANGUAGE, version: env!("CARGO_PKG_VERSION").into() }, &[])?);
+                self.line.write(say(shell, &News::Hello { language: LANGUAGE, version: env!("CARGO_PKG_VERSION").into(), clears: true, holds: true }, &[])?);
                 if language != LANGUAGE {
                     bail!("app versions on this computer and the remote host do not match. Use the same version.");
                 }
@@ -269,9 +305,37 @@ impl Relay<'_> {
                 let give = given.clone();
                 let source = self.host.take(number, Box::new(move |state, _| {
                     let passing = Passing::new(shell, state.size, &line, &looks);
-                    lock(&passing.screen).go_on(state.bytes);
+                    let mut screen = lock(&passing.screen);
+                    // As many as there were, until it is said how many there are to be.
+                    screen.set_scrollback(usize::MAX);
+                    screen.go_on(state.bytes);
+                    let held = screen.grid().scrollback();
+                    screen.set_scrollback(held.max(LINES));
+                    drop(screen);
                     // Before anything that is printed from now on.
-                    let _ = passing.say(&News::Taken { number, size: state.size, blank: state.blank }, state.bytes);
+                    let taken = |more| News::Taken { number, size: state.size, blank: state.blank, more };
+                    if state.bytes.len() <= AHEAD {
+                        let _ = passing.say(&taken(false), state.bytes);
+                    } else if lock(&passing.looks.due).parts {
+                        let _ = passing.say(&taken(true), &[]);
+                        *lock(&passing.credit) = Some(AHEAD);
+                        passing.follows.store(true, Ordering::Release);
+                        let (sends, rest) = (passing.clone(), state.bytes.to_vec());
+                        // A thread for as long as that takes, as whoever listens must not wait for credit.
+                        let begun = thread::Builder::new().name("state".into()).stack_size(128 << 10).spawn(move || sends.follow(&rest));
+                        if begun.is_err() {
+                            // It is there at least, and nobody waits for the rest.
+                            let _ = passing.say(&News::More { last: true }, &[]);
+                            *lock(&passing.credit) = Some(CREDIT);
+                            passing.follows.store(false, Ordering::Release);
+                        }
+                    } else if state.bytes.len() <= PART {
+                        let _ = passing.say(&taken(false), state.bytes);
+                    } else {
+                        // One of before takes as much as one message holds.
+                        let fits = state_of(&mut lock(&passing.screen), false);
+                        let _ = passing.say(&taken(false), &fits);
+                    }
                     *lock(&give) = Some(passing.clone());
                     Box::new(Reader(passing))
                 }))?;
@@ -282,6 +346,18 @@ impl Relay<'_> {
                 if let Some(shown) = lock(&self.shells).get(&shell) {
                     shown.passing.resize(size);
                     shown.source.resize(size)?;
+                }
+            }
+            Order::Clear { screen_too } => {
+                if let Some(shown) = lock(&self.shells).get(&shell) {
+                    lock(&shown.passing.screen).clear(screen_too);
+                    shown.source.clear(screen_too);
+                }
+            }
+            Order::Hold { lines } => {
+                if let Some(shown) = lock(&self.shells).get(&shell) {
+                    lock(&shown.passing.screen).set_scrollback(lines);
+                    shown.source.hold(lines);
                 }
             }
             Order::Leave => {

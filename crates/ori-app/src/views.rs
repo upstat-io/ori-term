@@ -431,8 +431,8 @@ impl App {
 }
 
 pub fn commands() -> Vec<Declared> {
-    let id = || Schema::default().required("id", Kind::Text, "Name of the text or panel. Replaces any existing one with the same name.");
-    let show = id()
+    let id = |help| Schema::default().required("id", Kind::Text, help);
+    let show = id("Name of the text or panel. Replaces any existing one with the same name.")
         .required("place", Kind::choice(&PLACES), "Placement: `status_start` or `status_end` in the status bar, `bar` in the tab bar, `left` or `right` as a side panel, or `over` centered above the panes.")
         .required("view", Kind::Any, "String or table: `text`, `row`, or `column`; styles like `color`, `fill`, `bold`, `size`, `padding`, `gap`, `grow`, `length`; and `click` to run an action.")
         .with_default("order", Kind::Integer { min: -1000, max: 1000 }, 0, "Sort order when several share the same place, lowest first.")
@@ -443,7 +443,7 @@ pub fn commands() -> Vec<Declared> {
             app.show_view(given)?;
             Ok(Outcome::DONE)
         }).guarded(own_view),
-        act("view.hide", "Removes plugin text or a panel from the window", "View", Effect::Arranges, id(), |app, _, _, given| {
+        act("view.hide", "Removes plugin text or a panel from the window", "View", Effect::Arranges, id("Name of the text or panel to remove. Use the same name it was shown under."), |app, _, _, given| {
             let id = given.get("id").and_then(Value::as_str).context("No view was given. Pass the ID of the view to remove.")?;
             if !app.views.hide(|s| s.id == id) {
                 bail!("No view with ID {id} is on screen. Check the ID and try again.");

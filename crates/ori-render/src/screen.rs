@@ -123,6 +123,8 @@ pub struct Screen {
     resting: bool,
     /// How thick a cursor is that is a bar or a line, in pixels; 0 goes by the text.
     pub thick: i32,
+    /// How much a ground that a program colours covers, of 255, if not all.
+    through: Option<u8>,
 }
 
 /// The whole pixels that a part of a line makes.
@@ -152,7 +154,8 @@ impl Screen {
         let from = (terminal.palette().stamp(), terminal.mode(Mode::ReverseScreen), view.bold_is_bright, view.contrast);
         if self.colors.is_none() || self.colored_from != from {
             self.colored_from = from;
-            let colors = Colors::new(terminal.palette(), from.1, from.2, from.3);
+            let mut colors = Colors::new(terminal.palette(), from.1, from.2, from.3);
+            colors.through = self.through;
             if self.colors.as_ref() != Some(&colors) {
                 self.colors = Some(colors);
                 self.lines.iter_mut().for_each(|l| l.stale = true);
@@ -294,7 +297,19 @@ impl Screen {
     /// Gives back what was made for a view that nobody sees now. The next copy makes all of it
     /// anew, which takes as long as a page of new text.
     pub fn rest(&mut self) {
-        *self = Self { thick: self.thick, user: self.user.take(), resting: self.resting || self.is_made(), ..Self::default() };
+        *self = Self { thick: self.thick, through: self.through, user: self.user.take(), resting: self.resting || self.is_made(), ..Self::default() };
+    }
+
+    /// Has the grounds that programs colour cover only so much of 255 of what is behind the
+    /// window, as the plain one does, or all of it.
+    pub fn let_through(&mut self, through: Option<u8>) {
+        if self.through != through {
+            self.through = through;
+            if let Some(colors) = &mut self.colors {
+                colors.through = through;
+                self.lines.iter_mut().for_each(|l| l.stale = true);
+            }
+        }
     }
 
     /// Whether it had a picture and gave it back. The next copy must not be put off then, or
@@ -347,11 +362,16 @@ impl Screen {
     /// Adds everything inside `clip`, which is filled first where the cells do not cover it. `origin` is where
     /// the first line starts; `opacity` is that of the plain background.
     pub fn draw(&self, origin: (i32, i32), clip: Rect, opacity: u8, out: &mut Vec<Quad>) {
+        self.draw_part(origin, (clip, clip), opacity, out);
+    }
+
+    /// The same where not all of the text has room: it is seen in `clip` only, and what else there
+    /// is of `whole` is filled.
+    pub fn draw_part(&self, origin: (i32, i32), (clip, whole): (Rect, Rect), opacity: u8, out: &mut Vec<Quad>) {
         let (Some(colors), Some(cells)) = (&self.colors, &self.cells) else { return };
         let [r, g, b] = colors.ground();
         let ground = [r, g, b, opacity];
         let hidden = shift(self.part, cells.height);
-        let whole = clip;
         // A cut line ends where lines begin and end, and not at the edge of the padding,
         // where it would vanish at once when all of it is out of view.
         let clip = if hidden > 0 {
@@ -361,6 +381,9 @@ impl Screen {
             clip
         };
         let origin = (origin.0, origin.1 - hidden);
+        if self.through.is_some() {
+            self.around(origin, (clip, whole), cells, |r| out.push(Quad::solid(r, ground)));
+        }
         // Pictures and videos made of cells cover it, and are what comes with the most frames.
         let mut holes = Vec::new();
         let mut row = 0;
@@ -371,7 +394,9 @@ impl Screen {
             }
             row += lines.len() as i32;
         }
-        out.extend(whole.without(holes).into_iter().map(|r| Quad::solid(r, ground)));
+        if self.through.is_none() {
+            out.extend(whole.without(holes).into_iter().map(|r| Quad::solid(r, ground)));
+        }
         let pictures = |layer: std::ops::Range<i64>, out: &mut Vec<Quad>| {
             let seen = self.pieces.iter().filter(|p| layer.contains(&(p.z as i64)));
             let first = self.lines[0].number;
@@ -410,6 +435,42 @@ impl Screen {
         pictures(UNDER_ALL..0, out);
         add(|line| &line.front, out);
         pictures(0..i64::MAX, out);
+    }
+}
+
+impl Screen {
+    /// Brings what was drawn of it closer to its ground, by a share of 255, or less where its plain
+    /// text would get hard to read.
+    pub fn fade(&self, share: u8, drawn: &mut [Quad]) {
+        let Some(colors) = &self.colors else { return };
+        let (ground, share) = (colors.ground(), colors.fading(share));
+        drawn.iter_mut().for_each(|q| q.fade(ground, share));
+    }
+
+    /// The plain ground where no cell has one of its own. Two that let something through would
+    /// let less through where they lie over each other, and mix their colours.
+    fn around(&self, origin: (i32, i32), (clip, whole): (Rect, Rect), cells: &Cells, mut plain: impl FnMut(Rect)) {
+        let lines = self.shown_lines();
+        let text = Rect { x: origin.0, y: origin.1, width: self.columns as i32 * cells.width, height: lines.len() as i32 * cells.height };
+        whole.without([text.within(clip)]).into_iter().for_each(&mut plain);
+        let mut plain = |x: i32, y: i32, right: i32, bottom: i32| {
+            let part = Rect { x, y, width: right - x, height: bottom - y }.within(clip);
+            if part.width > 0 && part.height > 0 {
+                plain(part);
+            }
+        };
+        let (mut y, right) = (origin.1, text.x + text.width);
+        // Lines with nothing but the plain ground make one piece.
+        for same in lines.chunk_by(|a, b| a.back.is_empty() && b.back.is_empty()) {
+            let bottom = y + same.len() as i32 * cells.height;
+            let mut x = text.x;
+            for own in same[0].back.iter().map(Quad::rect) {
+                plain(x, y, text.x + own.x, bottom);
+                x = text.x + own.x + own.width;
+            }
+            plain(x, y, right, bottom);
+            y = bottom;
+        }
     }
 }
 
@@ -458,6 +519,178 @@ mod tests {
     use super::*;
     use crate::text::TextOptions;
     use ori_vt::grid::Size;
+
+    /// How much each pixel is covered by grounds, and by how many, with half of 255 as the
+    /// opacity of the plain one and `through` as that of others.
+    fn grounds(said: &str, marks: &[Mark], cursor: Option<Cursor>, part: f64, through: Option<u8>) -> (Vec<Quad>, Cells) {
+        let mut terminal = Terminal::new(Size { rows: 4, columns: 8 }, 0);
+        terminal.advance(said.as_bytes());
+        let mut text = Text::new(TextOptions::default(), 4096);
+        let cells = text.cells(16.0, 1.0);
+        let mut screen = Screen::default();
+        screen.let_through(through);
+        screen.copy(&terminal, &View { first: 0, part, rows: 3, marks, folds: Folds::NONE, labels: &[], cursor, extra: None, preedit: "", blink: true, bold_is_bright: false, contrast: 1.0 });
+        screen.build(&mut text, &cells);
+        let mut quads = Vec::new();
+        screen.draw((5, 5), Rect { x: 0, y: 0, width: 8 * cells.width + 10, height: 3 * cells.height + 10 }, 128, &mut quads);
+        quads.retain(|q| q.fill == crate::quad::Fill::Solid as u32);
+        (quads, cells)
+    }
+
+    #[test]
+    fn grounds_that_let_something_through_never_lie_over_each_other() {
+        let said = "\x1b[41mab\x1b[mcd\x1b[42mef\x1b[m\r\n\r\n\x1b[7m        \x1b[m\r\n\x1b[44m x";
+        for part in [0.0, 0.4] {
+            let (quads, cells) = grounds(said, &[], None, part, Some(128));
+            for (y, x) in (0..3 * cells.height + 10).flat_map(|y| (0..8 * cells.width + 10).map(move |x| (y, x))) {
+                let on: Vec<_> = quads.iter().filter(|q| { let r = q.rect(); (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y) }).collect();
+                assert_eq!(on.len(), 1, "at {x}, {y}, {part} of a line out of view");
+                assert_eq!(on[0].color[3], 128);
+            }
+        }
+    }
+
+    /// The first rows of what a program says, as quads with all that draws them, and how large it is.
+    fn drawn(said: &str, (rows, columns): (usize, usize), underline: f32, size: f32, contrast: f64) -> (Screen, Text, Vec<Quad>, Rect) {
+        let mut terminal = Terminal::new(Size { rows, columns }, 0);
+        terminal.advance(said.as_bytes());
+        let mut text = Text::new(TextOptions { underline, ..TextOptions::default() }, 4096);
+        let cells = text.cells(size, 1.0);
+        let cursor = Some(Cursor { line: 0, column: columns - 1, look: CursorLook::Hollow });
+        let mut screen = Screen::default();
+        screen.copy(&terminal, &View { first: 0, part: 0.0, rows, marks: &[], folds: Folds::NONE, labels: &[], cursor, extra: None, preedit: "", blink: true, bold_is_bright: false, contrast });
+        screen.build(&mut text, &cells);
+        let whole = Rect { x: 0, y: 0, width: columns as i32 * cells.width, height: rows as i32 * cells.height };
+        let mut quads = Vec::new();
+        screen.draw((0, 0), whole, 255, &mut quads);
+        (screen, text, quads, whole)
+    }
+
+    fn pixels(text: &Text, quads: &[Quad], whole: Rect) -> crate::capture::Shot {
+        crate::software::capture((whole.width as u32, whole.height as u32), text, quads)
+    }
+
+    #[test]
+    fn a_part_leaves_nothing_of_the_text_around_it() {
+        use crate::software::{Bands, Past};
+        let said = "\x1b[44mabcdefghijkl\x1b[mmnop\r\n\x1b[7mABCDEFGHIJKLMNOP\x1b[m\r\n0123456789\x1b[41m012345\r\n█▓▒░█▓▒░█▓▒░█▓▒░\x1b[m\r\nqrstuvwxyz\r\nQRSTUVWXYZ\r\n!?!?!?\r\n========";
+        for see_through in [None, Some(255)] {
+            let (mut screen, text, _, all) = drawn(said, (8, 16), 1.0, 16.0, 1.0);
+            screen.let_through(see_through);
+            let (width, height) = (all.width / 16, all.height / 8);
+            // Six columns and five rows, with a padding that is nearly a letter wide.
+            let clip = Rect { x: width - 1, y: 7, width: 6 * width, height: 5 * height };
+            let whole = Rect { x: 0, y: 0, width: clip.width + 2 * clip.x, height: clip.height + 2 * clip.y };
+            let [r, g, b] = screen.colors.as_ref().unwrap().ground();
+            let of = |x: i32, y: i32| {
+                let mut quads = Vec::new();
+                screen.draw_part((clip.x - x * width, clip.y - y * height), (clip, whole), 255, &mut quads);
+                quads
+            };
+            let mut full = Vec::new();
+            screen.draw((0, 0), all, 255, &mut full);
+            let full = pixels(&text, &full, all);
+            let size = (whole.width as u32, whole.height as u32);
+            // The processor moves what it has where it can, and must not leave any of it behind.
+            let (mut held, mut past) = (vec![0; (size.0 * size.1) as usize], Past::default());
+            for (n, (x, y)) in [(0, 0), (3, 0), (10, 0), (10, 1), (4, 3), (4, 0), (0, 0)].into_iter().enumerate() {
+                let quads = of(x, y);
+                let shot = pixels(&text, &quads, whole);
+                for (px, py) in (0..whole.width).flat_map(|px| (0..whole.height).map(move |py| (px, py))) {
+                    let inside = (clip.x..clip.x + clip.width).contains(&px) && (clip.y..clip.y + clip.height).contains(&py);
+                    let wanted = if inside { *full.at((px - clip.x + x * width) as u32, (py - clip.y + y * height) as u32).first_chunk::<3>().unwrap() } else { [r, g, b] };
+                    assert_eq!(*shot.at(px as u32, py as u32).first_chunk::<3>().unwrap(), wanted, "{px}, {py} of {x}, {y}");
+                }
+                past.draw(&mut held, u8::from(n > 0), Bands::of(size, (clip.y, height), &quads, 0), &text, &quads);
+                let mut fresh = vec![0; held.len()];
+                crate::software::draw(&mut fresh, size, &text, &quads);
+                assert!(held == fresh, "{x}, {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn thicker_lines_under_text_change_no_other_line() {
+        // Large enough that two lines have the room to be thicker.
+        let shows = |said: &str, underline: f32| {
+            let (_, text, quads, whole) = drawn(said, (1, 16), underline, 24.0, 1.0);
+            pixels(&text, &quads, whole).pixels
+        };
+        let others = "┌─┬╌╮ ⎯╱▔ \x1b[9mstr\x1b[m\x1b[53mo\x1b[m \x1b[51mbox";
+        assert!(shows(others, 1.0) == shows(others, 4.0));
+        for kind in ["4", "21", "4:3", "4:4", "4:5", "60", "61"] {
+            let said = format!("\x1b[{kind}m agH");
+            assert!(shows(&said, 1.0) != shows(&said, 4.0), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_faded_screen_looks_as_if_its_ground_lay_over_it() {
+        for ground in ["", "\x1b]11;#f4f0e0\x07\x1b]10;#202020\x07"] {
+            let said = format!("{ground}\x1b[31mred\x1b[m plain\r\n\x1b[44mon blue\x1b[7mturned\x1b[m\r\n█▓▒ 😀 \x1b[4:3mwavy");
+            let (screen, text, plain, whole) = drawn(&said, (3, 14), 1.0, 16.0, 1.0);
+            let (mut faded, mut covered) = (plain.clone(), plain.clone());
+            screen.fade(100, &mut faded);
+            let [r, g, b] = screen.colors.as_ref().unwrap().ground();
+            covered.push(Quad::solid(whole, [r, g, b, 100]));
+            let [plain, faded, covered] = [plain, faded, covered].map(|quads| pixels(&text, &quads, whole).pixels);
+            assert!(faded != plain);
+            // Each rounds in its own way, once for each layer.
+            let apart = faded.iter().zip(&covered).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(apart <= 2, "differs by {apart}");
+        }
+    }
+
+    #[test]
+    fn a_faded_screen_can_still_be_read() {
+        let left = |ink: &str, ground: &str, least: f64, share: u8| {
+            let (screen, text, mut quads, whole) = drawn(&format!("\x1b]10;{ink}\x07\x1b]11;{ground}\x07█"), (1, 3), 1.0, 16.0, least);
+            screen.fade(share, &mut quads);
+            let shot = pixels(&text, &quads, whole);
+            let at = |x: i32| *shot.at(x as u32, 4).first_chunk::<3>().unwrap();
+            ori_vt::palette::contrast(at(whole.width / 6), at(whole.width / 2))
+        };
+        let (white, black) = ("#ffffff", "#000000");
+        for (ink, ground) in [(white, black), (black, white), ("#839496", "#002b36"), ("#657b83", "#fdf6e3")] {
+            assert!((3.0..3.1).contains(&left(ink, ground, 1.0, 255)), "{ink} on {ground}");
+        }
+        // Less than that is as asked for, and the least contrast that is set counts if it is more.
+        assert!(left(white, black, 1.0, 50) > 10.0);
+        assert!((7.0..7.2).contains(&left(white, black, 7.0, 255)));
+        // What is hard to read already stays as it is.
+        assert_eq!(left("#666666", "#444444", 1.0, 255), left("#666666", "#444444", 1.0, 0));
+    }
+
+    #[test]
+    fn what_marks_something_lets_nothing_through() {
+        let mark = Mark { line: 0, columns: 1..3, text: None, back: Some([9, 8, 7]), under: None };
+        // Even in the colour of the ground beside it.
+        let red = Mark { line: 1, back: Some(Colors::new(&ori_vt::palette::Palette::default(), false, false, 1.0).ground()), ..mark.clone() };
+        let cursor = Cursor { line: 2, column: 0, look: CursorLook::Block };
+        let (quads, cells) = grounds("\x1b[41mabcd\r\nabcd\r\nabcd", &[mark, red], Some(cursor), 0.0, Some(128));
+        let solid: Vec<_> = quads.iter().filter(|q| q.is_opaque()).map(Quad::rect).collect();
+        let cell = |row: i32, column: i32, columns: i32| Rect { x: 5 + column * cells.width, y: 5 + row * cells.height, width: columns * cells.width, height: cells.height };
+        assert_eq!(solid, [cell(0, 1, 2), cell(1, 1, 2), cell(2, 0, 1)]);
+    }
+
+    #[test]
+    fn grounds_of_programs_are_opaque_unless_said_and_change_back() {
+        let said = "\x1b[41mab\x1b[m";
+        let (quads, _) = grounds(said, &[], None, 0.0, None);
+        assert_eq!(quads.iter().filter(|q| q.is_opaque()).count(), 1);
+        let mut terminal = Terminal::new(Size { rows: 1, columns: 4 }, 0);
+        terminal.advance(said.as_bytes());
+        let mut text = Text::new(TextOptions::default(), 4096);
+        let cells = text.cells(16.0, 1.0);
+        let mut screen = Screen::default();
+        screen.copy(&terminal, &View { first: 0, part: 0.0, rows: 1, marks: &[], folds: Folds::NONE, labels: &[], cursor: None, extra: None, preedit: "", blink: true, bold_is_bright: false, contrast: 1.0 });
+        // Without another copy, as while a program holds back what it draws.
+        for (through, alpha) in [(None, 255), (Some(40), 40), (None, 255)] {
+            screen.let_through(through);
+            screen.build(&mut text, &cells);
+            assert_eq!(screen.lines[0].back[0].color[3], alpha);
+        }
+    }
 
     #[test]
     fn a_screen_that_rested_looks_the_same_afterwards() {

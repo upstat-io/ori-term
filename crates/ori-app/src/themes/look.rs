@@ -1,12 +1,12 @@
-//! What the theme that is being made looks like while it is: a panel at the side, so that
-//! the panes and the bars beside it wear the colors at once.
+//! What the theme that is being made looks like while it is: a panel at the side. Its sample
+//! alone wears the colors, as nothing else does before they are saved.
 
 use super::live::{Making, Spot};
-use super::maker::{Part, ROWS, WELL};
+use super::maker::{Part, ROWS};
 use crate::theme::{Chrome, Theme};
 use ori_render::ori_font::Font;
 use ori_render::quad::{Rgba, opaque};
-use ori_theme::Shade;
+use ori_theme::{READABLE, Shade};
 use ori_theme::color::{contrast, from_hsv, hex, mix};
 use ori_ui::{Blend, Border, Field, Icon, Length, Line, Ruler, View};
 
@@ -17,7 +17,7 @@ const HIGH: f64 = 28.0;
 const SMALL: f64 = 11.0;
 const PLAIN: f64 = 12.0;
 /// The second is what WCAG 2 asks of large text.
-const READS: [(f64, &str); 3] = [(WELL, "easy to read"), (3.0, "hard to read"), (0.0, "unreadable")];
+const READS: [(f64, &str); 3] = [(READABLE, "easy to read"), (3.0, "hard to read"), (0.0, "unreadable")];
 
 struct Pen<'a, I> {
     /// What a place is called where the panel stands, and without one the panel itself.
@@ -112,7 +112,7 @@ impl Making {
         let color = named.of(scheme);
         let told = named.contrast(scheme).map(|by| (by, READS.iter().find(|r| by >= r.0).map_or("", |r| r.1)));
         let words = told.map_or(hex(color), |(by, words)| format!("{by:.1}:1, {words}"));
-        let ink = if told.is_some_and(|t| t.0 < WELL) { c.danger } else { c.text_muted };
+        let ink = if told.is_some_and(|t| t.0 < READABLE) { c.danger } else { c.text_muted };
         body.push(View::row(vec![View::text(named.title(), PLAIN, c.text_bright).length(Length::Share(1.0)), View::text(words, SMALL, ink)]).gap(8.0).length(Length::Fixed(24.0)));
         // Always there, so that nothing moves with the pointer.
         let follows = named.leader().filter(|_| !named.is_set(scheme)).map_or(String::new(), |l| format!("Based on {l}"));

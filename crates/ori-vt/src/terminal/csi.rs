@@ -10,11 +10,8 @@ use crate::macros::Macros;
 use crate::mode::{Mode, Space};
 use crate::parser::Params;
 use crate::sgr;
-use crate::width::{columns, columns_as};
+use crate::width::{columns, columns_as, is_no_character};
 use std::ops::Range;
-
-/// What the terminal can do, for DA1 and for DECID, which asked the same before it.
-pub(super) const ATTRIBUTES: &str = "\x1b[?62;4;6;21;22;28;43;52c";
 
 /// The number of this unit, which nobody gave it.
 const UNIT: &str = "\x1bP!|00000000\x1b\\";
@@ -28,6 +25,9 @@ const KNOWN_NAME: &str = "\x1bP>|kitty(0.47.1)\x1b\\";
 /// that say how such keys are sent here. Nothing changes them.
 const MODIFIED: [(u16, u8); 6] = [(0, 0), (1, 2), (2, 2), (3, 0), (6, 0), (7, 0)];
 const OTHER_KEYS: u16 = 4;
+
+/// The largest number that DECSR gives back.
+const MOST_SAID: u16 = 16383;
 
 /// The most lines that DECSNLS takes, as xterm has it.
 const MOST_LINES: usize = 255;
@@ -110,15 +110,19 @@ impl Machine {
             (b"?", b'r') => self.restore_modes(p),
             (b"$", b'p') => self.report_mode(Space::Ansi, p.get(0, 0)),
             (b"?$", b'p') => self.report_mode(Space::Dec, p.get(0, 0)),
-            (b"", b'c') if p.get(0, 0) == 0 => self.reply(ATTRIBUTES),
+            (b"", b'c') if p.get(0, 0) == 0 => self.report_attributes(),
             (b">", b'c') if p.get(0, 0) == 0 => self.reply("\x1b[>1;1;0c"),
             (b"=", b'c') if p.get(0, 0) == 0 => self.reply(UNIT),
             (b"> ", b'q') => self.further_cursors(p),
             (b">", b'q') if p.get(0, 0) == 0 => self.tell_name(),
             (b"", b'n') => self.report_status(p.get(0, 0)),
             (b"?", b'n') => self.report_dec_status(p.get(0, 0), p.get(1, 0)),
+            (b"", b'x') if p.get(0, 0) <= 1 => self.report_line(p.get(0, 0)),
             (b"*", b'z') => self.call_macro(p.get(0, 0)),
             (b"&", b'u') => self.report_preferred(),
+            (b"$", b'w') => self.report_presentation(p.get(0, 0)),
+            (b"$", b'u') if p.get(0, 0) == 2 => self.report_color_table(p.get(1, 0)),
+            (b"+", b'p') => self.reset_and_say(p),
             (b"", b't') => self.on_page(|m| m.window_operation(p)),
             (b"$", b'|') => self.on_page(|m| m.wish_columns(p.get(0, 0))),
             (b"*", b'|') if p.count(0) <= MOST_LINES => self.on_page(|m| m.wish_rows(n)),
@@ -204,6 +208,10 @@ impl Machine {
     }
 
     fn set_top_and_bottom(&mut self, p: &Params) {
+        // With four numbers it is the window of SCO's console, whose first two are a corner.
+        if p.groups().nth(2).is_some() {
+            return;
+        }
         if let Some(rows) = margin(p, self.size().rows) {
             self.rows = rows;
             self.move_to(0, 0);
@@ -227,6 +235,14 @@ impl Machine {
         self.soft_reset();
         self.level = p.get(0, 0);
         self.single = self.level > 61 && p.get(1, 0) != 1;
+    }
+
+    /// DECSR, which says with the number it was given that it is done.
+    fn reset_and_say(&mut self, p: &Params) {
+        self.reset();
+        if !p.is_empty() && p.get(0, 0) <= MOST_SAID {
+            self.reply(format!("\x1b[{}*q", p.get(0, 0)));
+        }
     }
 
     fn shape_cursor(&mut self, style: u16) {
@@ -281,7 +297,7 @@ impl Machine {
             n if n > 255 && !self.eight_bit => char::from_u32(n.into()).filter(|&c| !self.ambiguous_wide || columns_as::<true>(c) == 1),
             _ => None,
         };
-        if let Some(c) = c.filter(|&c| columns(c) == 1) {
+        if let Some(c) = c.filter(|&c| columns(c) == 1 && !is_no_character(c)) {
             self.rectangle(p, 1, |m, rows, columns| m.fill_rectangle(rows, columns, c));
         }
     }
@@ -326,6 +342,12 @@ impl Machine {
             // The locator: there is one, and it is a mouse.
             55 => self.reply("\x1b[?50n"),
             56 => self.reply("\x1b[?57;1n"),
+            // No printer, which language the keys are for is not told, and they are a PC's.
+            15 => self.reply("\x1b[?13n"),
+            26 => self.reply("\x1b[?27;0;0;5n"),
+            // Nothing got lost on the way, and there are no sessions to share the line with.
+            75 => self.reply("\x1b[?70n"),
+            85 => self.reply("\x1b[?83n"),
             996 => self.report_color_scheme(),
             998 => self.report_visibility(),
             _ => {}
@@ -385,17 +407,28 @@ impl Machine {
     }
 
     fn report_key_option(&mut self, option: u16) {
-        let known = MODIFIED.iter().find(|o| o.0 == option).map(|o| o.1).or((option == OTHER_KEYS).then_some(self.modify_other_keys.level));
-        if let Some(value) = known {
-            self.reply(format!("\x1b[>{option};{value}m"));
+        if let Some(value) = self.key_option(option) {
+            self.reply(format!("\x1b[{value}"));
         }
     }
 
     fn report_key_format(&mut self, option: u16) {
+        if let Some(value) = self.key_format(option) {
+            self.reply(format!("\x1b[{value}"));
+        }
+    }
+
+    /// The end of a sequence that would set what holds.
+    pub(super) fn key_option(&self, option: u16) -> Option<String> {
+        let known = MODIFIED.iter().find(|o| o.0 == option).map(|o| o.1).or((option == OTHER_KEYS).then_some(self.modify_other_keys.level));
+        known.map(|value| format!(">{option};{value}m"))
+    }
+
+    pub(super) fn key_format(&self, option: u16) -> Option<String> {
         match option {
-            OTHER_KEYS if self.modify_other_keys.short => self.reply("\x1b[>4;1f"),
-            0..=4 | 6 | 7 => self.reply(format!("\x1b[>{option}f")),
-            _ => {}
+            OTHER_KEYS if self.modify_other_keys.short => Some(">4;1f".into()),
+            0..=4 | 6 | 7 => Some(format!(">{option}f")),
+            _ => None,
         }
     }
 

@@ -42,8 +42,7 @@ pub fn marked(spec: &Spec, home: &Path) -> io::Result<Spec> {
         marked.command = [vec![program.to_string()], text(before), login.clone().into_iter().collect(), arguments.to_vec(), text(after)].concat();
     };
     match name.as_str() {
-        // The one that comes with macOS reads nothing of ours.
-        "bash" if cfg!(unix) && plain(&["-l", "--login", "-i"]) && !(cfg!(target_os = "macos") && program == "/bin/bash") => {
+        "bash" if cfg!(unix) && plain(&["-l", "--login", "-i"]) && !is_of_macos(program, known("PATH").as_deref()) => {
             let script = placed(home, folder, "ori.bash", BASH)?;
             run(&["--posix"], &[]);
             marked.environment.insert("ORI_ENV".into(), known("ENV"));
@@ -89,6 +88,17 @@ pub fn marked(spec: &Spec, home: &Path) -> io::Result<Spec> {
         _ => {}
     }
     Ok(marked)
+}
+
+/// Whether a name leads to the bash that comes with macOS. It is so old that it reads nothing of
+/// ours, and started as for ours it would not read the person's own files either.
+fn is_of_macos(program: &str, path: Option<&str>) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let first = || std::env::split_paths(path?).map(|d| d.join(program)).find(|p| p.is_file());
+    let file = if program.contains('/') { Some(program.into()) } else { first() };
+    file.and_then(|f| f.canonicalize().ok()).is_some_and(|f| f == Path::new("/bin/bash"))
 }
 
 pub fn is_of_git(program: &str) -> bool {
@@ -153,6 +163,26 @@ mod tests {
         for command in [&["bash", "-c", "ls"][..], &["zsh", "-f"], &["vim"], &["powershell", "-File", "a.ps1"], &["cmd", "/c", "dir"], &["bash", "--norc"]] {
             assert_eq!(marked(&spec(command), nowhere).unwrap(), spec(command));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_bash_of_macos_is_left_alone_by_any_name_and_a_newer_one_is_not() {
+        let home = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../.local/test/newer-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::write(home.join("bin/bash"), "").unwrap();
+        std::fs::create_dir(home.join("linked")).unwrap();
+        std::os::unix::fs::symlink("/bin/bash", home.join("linked/bash")).unwrap();
+        let named = |name: &str, path: String| {
+            let mut spec = spec(&[name, "-l"]);
+            spec.environment.insert("PATH".into(), Some(path));
+            marked(&spec, &home.join("run")).unwrap().command.len() > 2
+        };
+        let newer = home.join("bin").to_string_lossy().into_owned();
+        let linked = home.join("linked/bash").to_string_lossy().into_owned();
+        assert_eq!(["/bin/bash", "bash", &linked].map(|n| named(n, "/usr/bin:/bin".into())), [false; 3]);
+        assert!(named("bash", format!("{newer}:/bin")) && !named("bash", format!("/bin:{newer}")));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -238,6 +268,10 @@ mod tests {
         fn talk_as(home: &Home, mut spec: Spec, lines: &[&str]) -> Option<(Terminal, String)> {
             if !["/bin", "/usr/bin"].iter().any(|d| Path::new(d).join(&spec.command[0]).exists()) {
                 eprintln!("there is no {} here", spec.command[0]);
+                return None;
+            }
+            if is_of_macos(&spec.command[0], std::env::var("PATH").ok().as_deref()) {
+                eprintln!("skipped: the bash of macOS reads nothing of ours");
                 return None;
             }
             spec.environment.insert("HOME".into(), Some(home.0.to_string_lossy().into_owned()));

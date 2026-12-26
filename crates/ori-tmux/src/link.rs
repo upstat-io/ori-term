@@ -74,7 +74,16 @@ impl Link {
     /// Takes what came over the line. Once the talk is over it gives what belongs to the
     /// terminal that the line had before.
     pub fn feed(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        self.feed_through(bytes, None)
+    }
+
+    /// The same. `console` is where the cursor of that terminal stands, by row and column, if
+    /// what stands between tmux and us is a console that asks for it.
+    pub fn feed_through(&self, bytes: &[u8], console: Option<(usize, usize)>) -> Option<Vec<u8>> {
         let mut speaker = locked(&self.speaker);
+        if let Some(cursor) = console {
+            speaker.talk.between(cursor);
+        }
         let Speaker { talk, heard, left, .. } = &mut *speaker;
         let rest = talk.feed(bytes, heard).map(|rest| [std::mem::take(left), rest].concat());
         speaker.send();
@@ -197,6 +206,10 @@ impl Drop for Shown {
 
 impl Speaker {
     fn send(&mut self) {
+        let answer = self.talk.take_answer();
+        if !answer.is_empty() {
+            self.to.answer(answer);
+        }
         let lines = self.talk.take_lines();
         if !lines.is_empty() {
             self.to.write(lines);
@@ -251,6 +264,18 @@ mod tests {
     fn begin(link: &Link) {
         assert_eq!(link.feed(FIRST), None);
         assert_eq!(link.feed(&answers(7 + crate::pane::PARTS)), None);
+    }
+
+    #[test]
+    fn a_console_that_asks_for_the_cursor_is_told_and_the_talk_goes_on() {
+        let (link, out, _news) = line();
+        begin(&link);
+        all(&out);
+        let bytes = b"\x1b[6n\x1b[3;5H%output %7 x\r\n\x1b[6n";
+        assert_eq!(link.feed_through(bytes, Some((2, 4))), None);
+        assert_eq!(all(&out), "\x1b[3;5R\x1b[3;5R");
+        // Whoever has the terminal next gets what is not of the talk.
+        assert_eq!(link.feed_through(b"\x1b[3;5H\x1b[?25h$ ", Some((2, 4))).unwrap(), b"\x1b[?25h$ ");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use crate::keys::Chord;
 use crate::picker::{Action, Choice, Did, Item, Picker};
 use crate::plugins::Done;
 use crate::screen::{Act, Screen};
+use crate::settings::Store;
 use crate::themes::live::{self as theming, Making};
 use crate::views::{self, Preview};
 use anyhow::{Context, Result, bail};
@@ -46,8 +47,6 @@ pub struct Overlay {
 struct Trying {
     id: &'static str,
     profile: Option<String>,
-    /// A change to it that waited to be saved.
-    before: Option<Change>,
     now: Value,
 }
 
@@ -187,9 +186,8 @@ impl App {
     pub fn open_trial(&mut self, at: usize, mut picker: Picker, id: &'static str, profile: Option<String>, now: Value) {
         picker.point_at(|choice| *choice == Choice::Value(now.clone()));
         self.open_overlay(at, Open::list(picker), None);
-        let before = self.settings.drafted(id, profile.as_deref()).cloned();
         if let Some(overlay) = &mut self.windows[at].overlay {
-            overlay.trying = Some(Trying { id, profile, before, now });
+            overlay.trying = Some(Trying { id, profile, now });
         }
     }
 
@@ -203,21 +201,17 @@ impl App {
         trying.now = value.clone();
         let change = Change { id: trying.id.into(), profile: trying.profile.clone(), value: Some(value.clone()) };
         self.follow_settings(|store, registry| {
-            store.propose(change);
+            store.tried = Some(change);
             store.load(registry);
         });
     }
 
     /// Takes back what was tried with a list that is gone.
     pub fn end_trial(&mut self, overlay: Option<&mut Overlay>) {
-        if overlay.as_ref().is_some_and(|o| o.making().is_some()) {
-            return self.change_clothes();
+        if overlay.and_then(|o| o.trying.take()).is_none() || self.settings.tried.take().is_none() {
+            return;
         }
-        let Some(trying) = overlay.and_then(|o| o.trying.take()) else { return };
-        self.follow_settings(|store, registry| {
-            store.take_back(trying.id, trying.profile.as_deref(), trying.before);
-            store.load(registry);
-        });
+        self.follow_settings(Store::load);
     }
 
     /// Closes what is open, with nothing chosen.
@@ -251,7 +245,12 @@ impl App {
         self.windows[at].refresh();
         if let (Some(trying), Choice::Value(value)) = (overlay.trying.take(), &choice) {
             let given = Values::from_iter([("id".to_string(), json!(trying.id)), ("profile".to_string(), json!(trying.profile))]);
+            // From here on it counts by the file or not at all.
+            self.settings.tried = None;
             let result = self.set(&given, Some(value.clone())).map(drop);
+            if result.is_err() {
+                self.follow_settings(Store::load);
+            }
             return self.note(result);
         }
         match choice {
@@ -431,7 +430,9 @@ pub fn commands() -> Vec<Declared> {
         act("palette.open", "Open command palette", "View", Effect::Arranges, Schema::default(), |app, _, at, _| {
             // The same key closes it again.
             if app.windows[at].overlay.is_some() {
-                app.close_overlay(at);
+                if !app.asks_to_leave(at, None) {
+                    app.close_overlay(at);
+                }
             } else {
                 let picker = app.palette(at);
                 app.open_overlay(at, Open::list(picker), None);

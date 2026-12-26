@@ -276,6 +276,17 @@ mod tests {
     }
 
     #[test]
+    fn an_address_after_a_tab_is_found_where_it_stands() {
+        for columns in [80, 30] {
+            let t = terminal(columns, "\r\nTo sign in, visit:\r\n\r\n\thttps://login.example.com/a/1a2b3c4d5e6f\r\n\r\n");
+            assert_eq!(all(&t), ["https://login.example.com/a/1a2b3c4d5e6f"], "{columns}");
+            let link = address(t.grid(), Place { line: 3, column: 8 }, &kinds()).unwrap();
+            assert_eq!(link.place.start, Place { line: 3, column: 8 });
+            assert_eq!(address(t.grid(), Place { line: 3, column: 7 }, &kinds()), None);
+        }
+    }
+
+    #[test]
     fn an_address_cut_by_the_width_is_whole_from_each_of_its_rows() {
         let t = terminal(20, "at https://a.example/one/two/three-and-four/five on\r\nhttps://b.example");
         assert_eq!(all(&t), ["https://a.example/one/two/three-and-four/five", "https://b.example"]);

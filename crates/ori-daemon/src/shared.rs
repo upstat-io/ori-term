@@ -1,7 +1,8 @@
 //! A shell that several windows show. The daemon reads it and passes on what it prints, each
 //! view by a thread of its own, so that one that reads slowly keeps nobody waiting.
 
-use crate::server::{LINES, cell, cells};
+use crate::server::{cell, cells, screen};
+use crate::state_of;
 use crate::system::Note;
 use crate::views::{Counts, Due, News, Views};
 use crate::wire::{ShellId, Tell};
@@ -46,15 +47,18 @@ pub struct Now {
     /// What all of them show, for one that comes or could not keep up.
     screen: ori_vt::Terminal,
     lines: HashMap<u64, Sender<Out>>,
+    /// All that ever showed it take what comes in parts.
+    parts: bool,
     /// It is about to be read by somebody else, who gets the rest of what was read here.
     over: Option<Vec<u8>>,
 }
 
 impl Now {
     /// The window that showed it alone until now, and lacks nothing.
-    pub fn begin(&mut self, id: u64, line: Sender<Out>, size: Size, watches: bool, counts: Counts) {
+    pub fn begin(&mut self, id: u64, line: Sender<Out>, parts: bool, size: Size, watches: bool, counts: Counts) {
         let _ = line.send(Tell::Joined { shell: self.shell, pid: None }.into());
         self.lines.insert(id, line);
+        self.parts &= parts;
         // It has the size of that one already.
         self.views.count(counts);
         for (id, news) in self.views.begin(id, size, watches).tell {
@@ -109,17 +113,16 @@ pub struct Rest {
     pub state: Vec<u8>,
     /// What the terminal has not taken of what was typed.
     pub typed: Vec<u8>,
+    /// It was cleared since, and whether the screen was too.
+    pub cleared: Option<bool>,
 }
 
 impl Shared {
     /// Reads it from here on. `state` is what it held when it was read last. Nothing is passed on
     /// before `first` is done, which is told how to add a view.
-    pub fn new(shell: ShellId, terminal: &Terminal, pid: Option<u32>, size: Size, state: &[u8], first: impl FnOnce(&mut Now)) -> Result<Arc<Self>> {
-        let mut screen = ori_vt::Terminal::new(cells(size), LINES);
-        screen.set_redrawn(cfg!(windows));
-        screen.resize(cells(size), cell(size));
-        screen.go_on(state);
-        let now = Now { shell, views: Views::new(size, Counts::default(), AHEAD), screen, lines: HashMap::new(), over: None };
+    pub fn new(shell: ShellId, terminal: &Terminal, pid: Option<u32>, size: Size, state: &[u8], lines: usize, first: impl FnOnce(&mut Now)) -> Result<Arc<Self>> {
+        let screen = screen(size, cell(size), state, lines);
+        let now = Now { shell, views: Views::new(size, Counts::default(), AHEAD), screen, lines: HashMap::new(), parts: true, over: None };
         let (tell, code) = channel();
         let shared = Arc::new(Self { terminal: terminal.copy()?, now: Mutex::new(now), more: Condvar::new(), session: Mutex::default(), code: Mutex::new(Some(tell)) });
         let reader = Reader(shared.clone());
@@ -148,7 +151,7 @@ impl Shared {
                 News::Bytes => Out { rest: printed.get_or_insert_with(|| Arc::from(piece)).clone(), ..Tell::Printed.into() },
                 News::State => {
                     let size = now.views.size();
-                    let state = state.get_or_insert_with(|| Arc::from(now.screen.again(LINES)));
+                    let state = state.get_or_insert_with(|| Arc::from(state_of(&mut now.screen, now.parts)));
                     Out { rest: state.clone(), ..Tell::Again { size }.into() }
                 }
                 News::Size(size) => Tell::Resized { size }.into(),
@@ -168,8 +171,11 @@ impl Shared {
         self.more.notify_all();
     }
 
-    pub fn join(&self, id: u64, line: Sender<Out>, with: impl FnOnce(&mut Views) -> Due) {
-        self.now().lines.insert(id, line);
+    pub fn join(&self, id: u64, line: Sender<Out>, parts: bool, with: impl FnOnce(&mut Views) -> Due) {
+        let mut now = self.now();
+        now.lines.insert(id, line);
+        now.parts &= parts;
+        drop(now);
         self.change(with);
     }
 
@@ -205,6 +211,22 @@ impl Shared {
         writer.into_iter().for_each(|w| w.write(bytes));
     }
 
+    /// The person has cleared it in a view, which has done so itself. Whoever only watches clears
+    /// nothing for others.
+    pub fn clear(&self, id: u64, screen_too: bool) {
+        let mut now = self.now();
+        if !now.views.may_type(id) {
+            return;
+        }
+        now.screen.clear(screen_too);
+        let due = now.views.changed(id);
+        self.tell(&mut now, due, &[]);
+    }
+
+    pub fn hold(&self, lines: usize) {
+        self.now().screen.set_scrollback(lines);
+    }
+
     /// The program has ended. The views are told once all that it printed is there.
     pub fn ended(&self, code: u32) {
         let _ = lock(&self.code).take().map(|tell| tell.send(code));
@@ -229,9 +251,9 @@ impl Shared {
             let due = due.into_iter().filter(|d| d.1 == News::State || !rest.is_empty()).collect();
             self.tell(&mut now, Due { size: None, tell: due }, &rest);
         }
-        let state = now.screen.again(LINES);
+        let state = state_of(&mut now.screen, true);
         let typed = std::mem::take(&mut *lock(&typed));
-        Rest { state, typed }
+        Rest { state, typed, cleared: None }
     }
 }
 

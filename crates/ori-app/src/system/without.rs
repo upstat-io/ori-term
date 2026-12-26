@@ -2,12 +2,14 @@
 
 use crate::app::Signal;
 use crate::giving::{Giving, Hears};
+use crate::graphics::Shows;
+#[cfg(windows)]
 use anyhow::Result;
 use accesskit::{ActionHandler, ActivationHandler, DeactivationHandler, TreeUpdate};
 use std::sync::Arc;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, EventLoopProxy};
-use winit::raw_window_handle::HasDisplayHandle;
+use winit::raw_window_handle::{HasDisplayHandle, RawWindowHandle};
 use winit::window::Window;
 
 /// The system hides what it has not shown yet, so windows can wait until readers find them.
@@ -55,14 +57,16 @@ impl Carrier {
         match *self {}
     }
 
-    pub fn give(&mut self, _: &Window, _: Arc<Giving>, _: Hears) -> Option<Gift> {
+    pub fn give(&mut self, _: &Window, _: Arc<Giving>, _: Hears) -> Option<super::Gift> {
         match *self {}
     }
 }
 
 /// Nothing goes out of a window yet.
+#[cfg(windows)]
 pub enum Gift {}
 
+#[cfg(windows)]
 impl Gift {
     pub fn is_for(_: &Window) -> bool {
         false
@@ -84,6 +88,11 @@ impl SurfaceId {
     pub fn of(_: &Window) -> Option<Self> {
         None
     }
+}
+
+/// Here a driver that can have a window mixed with what is behind it says so.
+pub fn mixes(_: RawWindowHandle) -> Shows {
+    Shows::No
 }
 
 /// Brings a window forward. No token is needed.

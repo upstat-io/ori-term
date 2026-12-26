@@ -6,11 +6,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+ori-pty = { path = "../ori-pty" }
 serde.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-ori-pty = { path = "../ori-pty" }
 
 [lints]
 workspace = true

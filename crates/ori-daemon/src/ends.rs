@@ -95,10 +95,24 @@ mod together {
             }
             let ended: Vec<bool> = fds[1..].iter().map(|f| !f.revents().is_empty()).collect();
             drop(fds);
-            while woken.read(&mut [0; 64]).is_ok_and(|n| n > 0) {}
+            let over = loop {
+                match woken.read(&mut [0; 64]) {
+                    Ok(0) => break true,
+                    Ok(_) => {}
+                    Err(_) => break false,
+                }
+            };
             let mut ended = ended.into_iter();
             for one in all.extract_if(.., |_| ended.next() == Some(true)) {
                 (one.then)(one.program.wait());
+            }
+            if over {
+                // Nobody adds one any more, and to look on here would never wait.
+                all.append(&mut new.lock().unwrap_or_else(PoisonError::into_inner));
+                for one in all {
+                    let _ = alone(one.program, one.then);
+                }
+                return;
             }
         }
     }
@@ -107,8 +121,9 @@ mod together {
     mod tests {
         use super::super::Ends;
         use ori_pty::{Program, Size, Spec};
+        use std::cell::RefCell;
         use std::collections::HashSet;
-        use std::sync::mpsc::channel;
+        use std::sync::mpsc::{Sender, channel};
         use std::time::Duration;
 
         #[test]
@@ -133,6 +148,43 @@ mod together {
                 threads.insert(thread);
             }
             assert_eq!(threads.len(), 1);
+        }
+
+        /// Says that its thread has ended.
+        struct Last(Sender<u32>);
+
+        impl Drop for Last {
+            fn drop(&mut self) {
+                let _ = self.0.send(u32::MAX);
+            }
+        }
+
+        thread_local!(static LAST: RefCell<Option<Last>> = const { RefCell::new(None) });
+
+        #[test]
+        fn the_thread_ends_with_whoever_asked_and_forgets_no_program() {
+            let ends = Ends::default();
+            let (tell, told) = channel();
+            let [ended, runs] = [3_u32, 4].map(|code| {
+                let spec = Spec { command: ["/bin/sh".into(), "-c".into(), format!("read a; exit {code}")].into(), ..Spec::default() };
+                let (program, terminal) = Program::start(&spec, Size { rows: 24, columns: 80, width: 0, height: 0 }, None).unwrap();
+                let tell = tell.clone();
+                let then = move |ended| {
+                    if code == 3 {
+                        LAST.set(Some(Last(tell.clone())));
+                    }
+                    tell.send(ended).unwrap();
+                };
+                assert!(ends.together.wait(program, Box::new(then)).is_none(), "this system cannot do that");
+                terminal
+            });
+            let hear = |what| assert_eq!(told.recv_timeout(Duration::from_secs(60)), Ok(what));
+            rustix::io::write(&ended, b"\n").unwrap();
+            hear(3);
+            drop(ends);
+            hear(u32::MAX);
+            rustix::io::write(&runs, b"\n").unwrap();
+            hear(4);
         }
     }
 }

@@ -30,6 +30,7 @@ mod shapes;
 mod sixel;
 mod sized;
 mod stacks;
+mod state;
 mod status;
 mod titles;
 pub mod transfer;
@@ -310,6 +311,13 @@ impl Terminal {
     /// scrollback would stand there and be lost, so they stay in it.
     pub fn set_redrawn(&mut self, on: bool) {
         self.state.primary_mut().grid.redrawn = on;
+    }
+
+    /// Whether the cursor stays on its row when the size changes, with lines of the scrollback
+    /// above it. The newer console of Windows takes its place from here, and PowerShell goes on
+    /// typing on the row where its prompt was.
+    pub fn set_steady(&mut self, on: bool) {
+        self.state.primary_mut().grid.steady = on;
     }
 
     /// How the cursor looks while no program says so.
@@ -843,6 +851,10 @@ impl Handler for Machine {
         self.put_text(text)
     }
 
+    fn lines(&mut self, text: &[u8]) -> usize {
+        self.pass_lines(text)
+    }
+
     fn takes_bytes(&self) -> bool {
         self.eight_bit
     }
@@ -917,7 +929,7 @@ impl Handler for Machine {
             (b"", b'>') => self.modes.set(Mode::KeypadApplication, false),
             // The bell that is seen: how a bell is told is for the person to say.
             (b"", b'g') => self.ring(),
-            (b"", b'Z') => self.reply(csi::ATTRIBUTES),
+            (b"", b'Z') => self.report_attributes(),
             (b"", b'n') => self.cursor().letters.invoke_left(2),
             (b"", b'o') => self.cursor().letters.invoke_left(3),
             (b"", b'~') => self.cursor().letters.invoke_right(1),
@@ -960,6 +972,8 @@ impl Handler for Machine {
     fn dcs(&mut self, params: &Params, intermediates: &[u8], action: u8, data: &[u8]) {
         match (intermediates, action) {
             (b"$", b'q') => self.report_setting(data),
+            (b"$", b't') => self.restore_presentation(params.get(0, 0), data),
+            (b"$", b'p') if params.get(0, 0) == 2 => self.restore_color_table(data),
             (b"+", b'q') => self.report_capabilities(data),
             (b"+", b'Q') => self.report_resources(data),
             (b"!", b'u') => self.prefer(params.get(0, 0) == 1, data),

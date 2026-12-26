@@ -33,6 +33,12 @@ pub trait Handler {
         }
         done
     }
+    /// Whole lines of which nobody will see the first, as more follow than there are rows. The
+    /// handler may take those at once, and says how many bytes they were. It is asked where a
+    /// line has just ended, and not for every one.
+    fn lines(&mut self, _text: &[u8]) -> usize {
+        0
+    }
     /// Whether bytes above 7F are each a character of their own, and no UTF-8.
     fn takes_bytes(&self) -> bool {
         false
@@ -258,7 +264,7 @@ impl Params {
 
 /// One and the top bit in each of eight bytes.
 const EACH: u64 = u64::from_le_bytes([1; 8]);
-const TOP: u64 = EACH << 7;
+pub(crate) const TOP: u64 = EACH << 7;
 
 /// The top bit of the first of eight bytes that is a control, the lowest that is set here. Those
 /// after it may be told wrongly, as it borrows from them.
@@ -287,8 +293,9 @@ fn before(bytes: &[u8], bits: impl Fn(u64) -> u64) -> usize {
 /// How many letters of ASCII there are at the start. Programs that draw a screen print a few at
 /// a time, so the first are looked at by themselves, and the others in blocks that the compiler
 /// turns into vector instructions.
-#[inline]
-fn letters_len(bytes: &[u8]) -> usize {
+// Every piece of text begins with it, so it costs no call.
+#[inline(always)]
+pub(crate) fn letters_len(bytes: &[u8]) -> usize {
     const FIRST: usize = 16;
     const BLOCK: usize = 32;
     let others = |eight| controls(eight) | eight & TOP;
@@ -301,6 +308,9 @@ fn letters_len(bytes: &[u8]) -> usize {
     let whole = rest.chunks_exact(BLOCK).take_while(|block| !block.iter().fold(false, |any, &b| any | is_other(b))).count() * BLOCK;
     FIRST + whole + before(&rest[whole..], others)
 }
+
+/// Bytes between two looks at whether many lines follow.
+const LINES_APART: usize = 4096;
 
 /// How many leading bytes are text rather than controls. Works in blocks that
 /// the compiler turns into vector instructions.
@@ -483,6 +493,8 @@ impl Parser {
     /// `in_bytes` is whether the text was no UTF-8 at the start. When that begins, it stops.
     fn read_on<H: Handler>(&mut self, handler: &mut H, bytes: &[u8], in_bytes: bool) -> usize {
         let mut i = 0;
+        // Where lines are next looked at together.
+        let mut lines = if in_bytes { usize::MAX } else { 0 };
         while i < bytes.len() {
             match self.state {
                 State::Ground if self.utf8_len == 0 && bytes[i] == 0x1b => {
@@ -508,6 +520,10 @@ impl Parser {
                     while let Some(&control @ (0..=0x1a | 0x1c..=0x1f)) = bytes.get(i) {
                         handler.execute(control);
                         i += 1;
+                        if control == b'\n' && i >= lines {
+                            i += handler.lines(&bytes[i..]);
+                            lines = i + LINES_APART;
+                        }
                     }
                     if i == before {
                         // Bytes that are not whole valid UTF-8, or DEL.

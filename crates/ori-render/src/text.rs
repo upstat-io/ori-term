@@ -17,13 +17,24 @@ use unicode_bidi::ParagraphBidiInfo;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextOptions {
     pub font: Options,
     /// Those of the interface.
     pub interface: Options,
     pub antialias: Antialias,
     pub hint: bool,
+    /// How thick lines under text are, as a share of what the font says.
+    pub underline: f32,
+    /// How wide a column is, as a share of the room that the font gives a letter. The letters
+    /// stay as large as they are.
+    pub letter_spacing: f32,
+}
+
+impl Default for TextOptions {
+    fn default() -> Self {
+        Self { font: Options::default(), interface: Options::default(), antialias: Antialias::default(), hint: false, underline: 1.0, letter_spacing: 1.0 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,7 +43,7 @@ enum Key {
     /// glyph of double width.
     Glyph { face: FaceId, id: u16, size: u32, shift: u8 },
     Sprite { c: char, width: u16, height: u16, light: u16 },
-    Underline { pattern: Pattern, width: u16, light: u16 },
+    Underline { pattern: Pattern, width: u16, height: u16, thick: u16 },
     Ring { width: u16, height: u16, light: u16 },
     /// By the number of the drawing.
     Drawing { id: u64, side: u16, tint: Option<Rgba> },
@@ -113,6 +124,8 @@ pub struct Cells {
     /// The thickness of a light line.
     pub light: i32,
     pub underline: i32,
+    /// The thickness of a line under text.
+    pub under: i32,
     pub strike: i32,
 }
 
@@ -121,6 +134,42 @@ impl Cells {
     /// it goes by the text.
     pub fn thin(&self, wanted: i32) -> i32 {
         if wanted > 0 { wanted } else { self.light + 1 }
+    }
+
+    /// The room for lines under text, which keep off the letters.
+    fn below(&self) -> i32 {
+        self.height - self.underline.min(self.baseline + 1)
+    }
+
+    /// The tops of two lines under text and how thick each is, with as much between them if there
+    /// is room.
+    pub(crate) fn double(&self) -> ([i32; 2], i32) {
+        let (light, room) = (self.light, self.below());
+        let (mut thick, mut apart, mut lower) = (light, light, self.underline + light);
+        if self.under != light {
+            thick = self.under.min(light.max((room - light) / 2));
+            apart = thick.min(room - 2 * thick).max(light);
+            lower = (self.underline + thick).max(self.height - room + thick + apart);
+        }
+        let lower = lower.min(self.height - thick);
+        ([lower - thick - apart, lower], thick)
+    }
+
+    /// How high a patterned line under text is, and how thick.
+    fn patterned(&self, pattern: Pattern) -> (i32, i32) {
+        let wave = |thick: i32| thick * 3 + 1;
+        match pattern {
+            Pattern::Curly if self.under == self.light => (wave(self.light), self.light),
+            Pattern::Curly => {
+                // Flatter where there is no room to swing, but never straight.
+                let room = self.below().max(wave(self.light));
+                let thick = self.under.min(room - 2);
+                (wave(thick).min(room), thick)
+            }
+            // Dots that are wider than half a column would run into each other.
+            Pattern::Dotted => [self.under.min(self.light.max(self.width / 2)); 2].into(),
+            Pattern::Dashed => (self.under, self.under),
+        }
     }
 
     /// Those of a line whose letters are as large as said. An upper or a lower half has cells of
@@ -137,6 +186,7 @@ impl Cells {
                 baseline: self.baseline * 2,
                 light: self.light * 2,
                 underline: self.underline * 2,
+                under: self.under * 2,
                 strike: self.strike * 2,
             },
         }
@@ -160,6 +210,7 @@ impl Cells {
             baseline: scaled(self.baseline, by),
             light: scaled(self.light, by).max(1),
             underline: scaled(self.underline, by),
+            under: scaled(self.under, by).max(1),
             strike: scaled(self.strike, by),
         };
         let taken = columns * self.width as f32 * by * fit;
@@ -234,6 +285,9 @@ pub struct Text {
     fonts: Fonts,
     rasterizer: Rasterizer,
     options: TextOptions,
+    /// The room that the font gives a letter, for the size 1, where columns are narrower than
+    /// that, and else 0. A letter may stand out of its columns by as much.
+    least: f32,
     words: Words,
     /// The glyph of each ASCII letter that stands alone, by style, where that is one. Pictures made of
     /// letters give each cell a colour of its own, and so ask for them one by one.
@@ -264,12 +318,27 @@ const fn across(twice: bool) -> f32 {
     if twice { 2.0 } else { 1.0 }
 }
 
+fn least(fonts: &Fonts, options: &TextOptions) -> f32 {
+    if options.letter_spacing < 1.0 { fonts.metrics(1.0).advance } else { 0.0 }
+}
+
+/// How large a letter is drawn that is wider than its columns, and how far from their left side,
+/// where `own` is the room that the font would give it. Apart, as letters seldom are.
+#[cold]
+fn fit(advance: f32, room: f32, own: f32) -> (f32, f32) {
+    let most = room.max(own);
+    let scale = if advance > most + 0.5 { most / advance } else { 1.0 };
+    (scale, ((room - advance * scale) / 2.0).round())
+}
+
 impl Text {
     /// `limit` is the longest side of a texture the GPU takes.
     pub fn new(options: TextOptions, limit: u32) -> Self {
         let limit = limit.min(MOST);
+        let fonts = Fonts::new(options.font.clone(), options.interface.clone());
         Self {
-            fonts: Fonts::new(options.font.clone(), options.interface.clone()),
+            least: least(&fonts, &options),
+            fonts,
             rasterizer: Rasterizer::default(),
             options,
             words: Words::default(),
@@ -309,6 +378,7 @@ impl Text {
             self.unlearn();
         }
         if options != self.options {
+            self.least = least(&self.fonts, &options);
             self.options = options;
             self.forget();
         }
@@ -329,6 +399,12 @@ impl Text {
             self.generation += 1;
         }
         changed
+    }
+
+    /// The families named for ranges of characters that are not there, once one was needed. Ask
+    /// when the thread says that something came.
+    pub fn absent(&self) -> impl Iterator<Item = &str> {
+        self.fonts.absent()
     }
 
     /// Whether the place of something is empty that may yet be found, which a picture of the
@@ -397,7 +473,9 @@ impl Text {
         let m = self.fonts.metrics(size);
         let Heights { height, baseline, light, underline } = Heights::of(&m, line);
         let strike = (baseline as f32 - m.strikeout).round() as i32;
-        Cells { size, width: m.advance.round().max(1.0) as i32, height, baseline, light, underline, strike }
+        let cells = Cells { size, width: (m.advance * self.options.letter_spacing).round().max(1.0) as i32, height, baseline, light, underline, under: light, strike };
+        let under = ((m.stroke * self.options.underline).round() as i32).clamp(1, light.max(cells.below()));
+        if self.options.underline == 1.0 { cells } else { Cells { under, underline: underline.min(height - under), ..cells } }
     }
 
     /// The sizes of a line in one of the fonts, for a font size in pixels.
@@ -489,7 +567,7 @@ impl Text {
                 draw(&mut self.rasterizer, face, id, f32::from_bits(size), (shift & !WIDE) as f32 / 4.0, self.options.hint, self.options.antialias)
             }
             Key::Sprite { c, width, height, light } => sprite::draw(c, width as i32, height as i32, light as i32).map(mask),
-            Key::Underline { pattern, width, light } => Some(mask(sprite::underline(pattern, width as i32, light as i32))),
+            Key::Underline { pattern, width, height, thick } => Some(mask(sprite::underline(pattern, (width as i32, height as i32), thick as i32))),
             Key::Ring { width, height, light } => Some(mask(sprite::ring(width as i32, height as i32, light as i32))),
             // Only who has it can draw it.
             Key::Drawing { .. } => None,
@@ -571,8 +649,11 @@ impl Text {
         let room = (columns.end.max(columns.start + 1) - columns.start) as f32 * width;
         let advance = group.iter().map(|g| g.advance).sum::<f32>() * cells.size * across(TWICE);
         // A fallback font has its own widths: shrink to fit, or centre.
-        let scale = if advance > room + 0.5 { room / advance } else { 1.0 };
-        let inset = if advance > 0.0 && advance < room - 1.0 { ((room - advance) / 2.0).round() } else { 0.0 };
+        let (scale, inset) = if advance > room + 0.5 {
+            fit(advance, room, room / width * self.least * cells.size * across(TWICE))
+        } else {
+            (1.0, if advance > 0.0 && advance < room - 1.0 { ((room - advance) / 2.0).round() } else { 0.0 })
+        };
         let pen = left + columns.start as f32 * width + inset;
         self.set::<TWICE>(group, (pen, top + cells.baseline, cells.size * scale), colors, out);
     }
@@ -667,8 +748,9 @@ impl Text {
 
     /// The same for a cell whose top left is there.
     pub fn underline_at(&mut self, cells: &Cells, pattern: Pattern, (x, top): (i32, i32), (color, under): (Rgba, Rgba), out: &mut Vec<Quad>) {
-        let y = top + cells.underline.min(cells.height - sprite::pattern_height(pattern, cells.light));
-        let key = Key::Underline { pattern, width: cells.width as u16, light: cells.light as u16 };
+        let (height, thick) = cells.patterned(pattern);
+        let y = top + cells.underline.min(cells.height - height);
+        let key = Key::Underline { pattern, width: cells.width as u16, height: height as u16, thick: thick as u16 };
         self.stamp(key, x, y, color, under, out);
     }
 
@@ -730,6 +812,67 @@ mod tests {
                 assert_eq!((q.x as i32 - i as i32 * cells.width, q.u, q.v), (quads[0].x as i32, quads[0].u, quads[0].v), "size {size}");
             }
             assert!(cells.underline + cells.light <= cells.height && cells.strike < cells.baseline);
+        }
+    }
+
+    #[test]
+    fn letters_keep_their_size_and_the_middle_of_their_columns_whatever_room_they_have() {
+        for size in [11.0, 14.5, 16.0, 27.0] {
+            let mut usual = Text::new(TextOptions::default(), 4096);
+            let own = usual.cells(size, 1.0);
+            let wanted = run(&mut usual, &own, "nMg-");
+            for spacing in [0.5, 0.8, 0.9, 1.2, 2.0] {
+                let mut text = Text::new(TextOptions { letter_spacing: spacing, ..TextOptions::default() }, 4096);
+                let cells = text.cells(size, 1.0);
+                assert_eq!(Cells { width: own.width, ..cells }, own);
+                assert!((cells.width as f32 - own.width as f32 * spacing).abs() <= 1.0, "{size} {spacing}: {}", cells.width);
+                let quads = run(&mut text, &cells, "nMg-");
+                assert_eq!(quads.len(), wanted.len());
+                for (at, (is, was)) in quads.iter().zip(&wanted).enumerate() {
+                    assert_eq!((is.width, is.height, is.y), (was.width, was.height, was.y), "{size} {spacing}");
+                    let middle = |x: i16, width: i32| x as f32 - (at as f32 + 0.5) * width as f32;
+                    assert!((middle(is.x, cells.width) - middle(was.x, own.width)).abs() <= 1.0, "{size} {spacing} {at}");
+                }
+                // What makes up lines still reaches from one side of its cell to the other.
+                let mut lines = Vec::new();
+                text.sprite(&cells, '─', 3, [255; 4], [0; 4], &mut lines);
+                assert_eq!((lines[0].x as i32, lines[0].width as i32), (3 * cells.width, cells.width));
+            }
+        }
+    }
+
+    #[test]
+    fn lines_under_text_get_thicker_downwards_and_leave_all_else_as_it_is() {
+        for size in [8.0, 11.0, 15.0, 22.5, 40.0] {
+            for line in [0.5, 0.8, 1.0, 1.5] {
+                let usual = Text::new(TextOptions::default(), 4096).cells(size, line);
+                assert_eq!(usual.under, usual.light);
+                let mut last = 0;
+                for thick in [0.5, 1.0, 1.5, 2.0, 3.0, 5.0] {
+                    let cells = Text::new(TextOptions { underline: thick, ..TextOptions::default() }, 4096).cells(size, line);
+                    let about = format!("{size} px, line {line}, {thick}: {cells:?}");
+                    assert_eq!(Cells { under: usual.under, underline: usual.underline, ..cells }, usual, "{about}");
+                    if thick == 1.0 {
+                        assert_eq!(cells, usual);
+                    }
+                    assert!(cells.under >= last.max(1), "{about}");
+
+                    last = cells.under;
+                    let (tops, each) = cells.double();
+                    let mut all = vec![(cells.underline, cells.under), (tops[0], tops[1] + each - tops[0])];
+                    all.extend([Pattern::Curly, Pattern::Dotted, Pattern::Dashed].map(|p| (cells.underline.min(cells.height - cells.patterned(p).0), cells.patterned(p).0)));
+                    let own = [(usual.underline, usual.light), (usual.double().0[0], usual.light * 3), (usual.underline.min(usual.height - usual.patterned(Pattern::Curly).0), 0)];
+                    // Where the font leaves less room than this, they are where they always were.
+                    let least = own.iter().map(|o| o.0).fold(cells.baseline + 1, i32::min);
+                    assert!(all.iter().all(|(top, high)| *top >= least && top + high <= cells.height.max(usual.underline + usual.light)), "{all:?} {least} {about}");
+                    if line >= 1.0 && size >= 15.0 {
+                        assert!(cells.underline > cells.baseline, "{about}");
+                    }
+                    let (high, thick) = cells.patterned(Pattern::Curly);
+                    assert!(high > thick, "a wave without room: {about}");
+                    assert!(cells.patterned(Pattern::Dotted).1 <= usual.light.max(cells.width / 2), "{about}");
+                }
+            }
         }
     }
 

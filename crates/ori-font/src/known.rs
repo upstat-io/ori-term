@@ -74,8 +74,9 @@ impl Source {
 #[derive(Default)]
 pub(crate) struct Known {
     fonts: Vec<(Source, OnceLock<Option<Arc<Face>>>)>,
-    /// By the place of the font, in the order they were found.
-    scripts: Vec<(Script, usize)>,
+    /// By the place of the font, in the order they were found. A font may be slanted or thickened
+    /// for the style that it was looked for in, and is right for no other.
+    scripts: Vec<((Script, Style), usize)>,
     /// The signs that belong to no script, and the families that were asked for by name.
     /// Such a family may be known not to be there.
     others: HashMap<(Wanted, Style), Option<usize>>,
@@ -97,7 +98,11 @@ pub fn folders() -> Vec<PathBuf> {
 /// are installed. A folder is as old as the last font that came or went.
 pub(crate) fn head(options: &Options, folders: &[PathBuf]) -> String {
     let times: Vec<_> = folders.iter().map(|f| stamp(f).map_or(0, |s| s.1)).collect();
-    format!("1 {:?}", (&options.families, options.weight, options.bold_weight, times))
+    format!("2 {:?}", (&options.families, options.weight, options.bold_weight, times))
+}
+
+fn read_style(index: &str) -> Option<Style> {
+    Style::ALL.get(index.parse::<usize>().ok()?).copied()
 }
 
 impl Known {
@@ -121,10 +126,13 @@ impl Known {
                         known.fonts.len() - 1
                     });
                 }
-                Some(("script", name)) => known.scripts.extend(Script::from_short_name(name).zip(font)),
+                Some(("script", rest)) => {
+                    let script = rest.split_once('\t').and_then(|(style, name)| Some((Script::from_short_name(name)?, read_style(style)?)));
+                    known.scripts.extend(script.zip(font));
+                }
                 Some((kind @ ("sign" | "family" | "absent"), rest)) => {
                     let what: fn(Box<str>) -> Wanted = if kind == "sign" { Wanted::Text } else { Wanted::Family };
-                    let other = rest.split_once('\t').and_then(|(style, text)| Some((what(text.into()), *Style::ALL.get(style.parse::<usize>().ok()?)?)));
+                    let other = rest.split_once('\t').and_then(|(style, text)| Some((what(text.into()), read_style(style)?)));
                     let place = if kind == "absent" { Some(None) } else { font.map(Some) };
                     known.others.extend(other.zip(place));
                 }
@@ -147,7 +155,7 @@ impl Known {
         let Wanted::Text(cluster) = what else { return other() };
         let serves = |face: &Arc<Face>| fits(face, cluster) || is_icon(face, cluster);
         match script(cluster) {
-            Some(script) => self.scripts.iter().filter(|s| s.0 == script).find_map(|s| open(s.1).filter(serves)).map(Some),
+            Some(script) => self.scripts.iter().filter(|s| s.0 == (script, style)).find_map(|s| open(s.1).filter(serves)).map(Some),
             None => other().filter(|face| face.as_ref().is_some_and(serves)),
         }
     }
@@ -170,8 +178,9 @@ impl Known {
                 known.fonts.len() - 1
             });
             if let Some(script) = script(text).filter(|_| matches!(what, Wanted::Text(_))) {
-                if !known.scripts.contains(&(script, at)) {
-                    known.scripts.push((script, at));
+                let script = ((script, *style), at);
+                if !known.scripts.contains(&script) {
+                    known.scripts.push(script);
                     changed = true;
                 }
             } else if is_kept {
@@ -193,8 +202,8 @@ impl Known {
         }
         for (at, (source, _)) in self.fonts.iter().enumerate() {
             source.write(&mut text);
-            for (script, _) in self.scripts.iter().filter(|s| s.1 == at) {
-                let _ = writeln!(text, "script\t{}", script.short_name());
+            for ((script, style), _) in self.scripts.iter().filter(|s| s.1 == at) {
+                let _ = writeln!(text, "script\t{}\t{}", style.index(), script.short_name());
             }
             for ((what, style), _) in self.others.iter().filter(|o| *o.1 == Some(at)) {
                 let (kind, name) = match what {
@@ -221,7 +230,7 @@ mod tests {
     #[test]
     fn a_memory_that_makes_no_sense_is_as_good_as_none() {
         let options = Options::default();
-        let font = "font\t9\t9\t0\tfalse\t\twght=700\t/nowhere/a\tb.ttf\nscript\tHani\nsign\t1\t★\n";
+        let font = "font\t9\t9\t0\tfalse\t\twght=700\t/nowhere/a\tb.ttf\nscript\t2\tHani\nsign\t1\t★\n";
         let whole = Known::parse(&format!("{}\n{font}", head(&options, &[])), &head(&options, &[]));
         assert_eq!((whole.fonts.len(), whole.scripts.len(), whole.others.len()), (1, 1, 1));
         assert_eq!((&whole.fonts[0].0.path, whole.fonts[0].0.variations[0].value), (&PathBuf::from("/nowhere/a\tb.ttf"), 700.0));

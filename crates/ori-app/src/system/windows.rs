@@ -13,14 +13,14 @@ mod shells;
 
 pub use board::Board;
 pub use folder::{Folder, permissions, read_same, settle_file};
-pub use super::bare::{OWN_FRAME, reveal};
+pub use super::bare::{OWN_FRAME, direct, reveal};
 pub use frame::Native;
 pub use keys::Claim;
 pub use notices::Service;
 pub use play::{play, ring};
 pub use shells::{containers, shells};
 pub use font::{GUESSES_FONTS, font_rules, fonts};
-pub use super::without::{Adapter, Carrier, Gift, READERS_ASK, SHOWN_AT_ONCE, SurfaceId, ask_for_token, raise};
+pub use super::without::{Adapter, Carrier, Gift, READERS_ASK, SHOWN_AT_ONCE, SurfaceId, ask_for_token, mixes, raise};
 
 use super::{Area, without};
 use crate::app::Signal;

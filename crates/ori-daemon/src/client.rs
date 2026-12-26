@@ -8,6 +8,8 @@ use crate::view::{Bodies, Body};
 #[cfg(unix)]
 use crate::views::Counts;
 use anyhow::{Context, Result, bail};
+#[cfg(windows)]
+use ori_pty::Clears;
 use ori_pty::{Hear, HearOn, Host, Late, Session, Sink, Size, Source, Spec, State, Terminal, Writer};
 use serde::Serialize;
 use serde_json::json;
@@ -36,13 +38,28 @@ struct Link {
     /// What it speaks.
     protocol: u32,
     began: Option<u32>,
+    /// It can be told how much its copies hold.
+    holds: AtomicBool,
+    /// It says that a shell can be shown by several without harm.
+    shares: AtomicBool,
     #[cfg(unix)]
     bodies: Arc<Bodies>,
 }
 
-/// The oldest that is still understood. Of 3, only what tells of windows is another in 4, and the
-/// start of a shell, which is asked of no older one.
+/// The oldest that is still understood. Of 3, only what tells of windows is another in those after
+/// it, and the start of a shell, which is asked of no older one.
 const OLDEST: u32 = 3;
+
+/// Why a shell is not shown in two windows at once.
+#[cfg(unix)]
+const OLD: &str = "background sessions are still running an older version. Close all tabs and background sessions, then quit and open the app again.";
+
+/// Whether several may show a shell of a daemon that says so or does not. Elsewhere than on a Mac
+/// nothing is known to go wrong with those of before.
+#[cfg(unix)]
+fn may_share(says: bool, mac: bool) -> bool {
+    says || !mac
+}
 
 /// How many numbers after our own are looked for.
 const AHEAD: u32 = 8;
@@ -79,9 +96,14 @@ impl Older {
 
     /// Tells those with shells that are held here how the windows are, and lets go of others.
     pub fn keep(&self, windows: &str) {
-        let mut held = self.held();
-        held.retain(|_, d| Arc::strong_count(&d.0) > 1 && !d.0.gone.load(Ordering::Acquire));
-        held.values().for_each(|d| d.keep(windows));
+        self.let_go();
+        self.held().values().for_each(|d| d.keep(windows));
+    }
+
+    /// Lets go of those that have died, and of those without a shell that is held here. They end
+    /// if nobody else needs them.
+    pub fn let_go(&self) {
+        self.held().retain(|_, d| Arc::strong_count(&d.0) > 1 && !d.0.gone.load(Ordering::Acquire));
     }
 
     /// Tells them of windows whose shells were just left. It goes the same way as the shells
@@ -165,11 +187,13 @@ impl Daemon {
             // One that this process started leaves its number behind until it is asked for.
             child.map(|mut c| c.wait())
         })?;
-        let daemon = Self(Arc::new(Link { sending: Mutex::new(stream), answers: Mutex::new(answers), wanted, gone, protocol, began, #[cfg(unix)] bodies }));
+        let daemon = Self(Arc::new(Link { sending: Mutex::new(stream), answers: Mutex::new(answers), wanted, gone, protocol, began, holds: AtomicBool::new(false), shares: AtomicBool::new(false), #[cfg(unix)] bodies }));
         match daemon.0.ask(&hello(protocol, None), &[])?.tell {
-            Tell::Hello { protocol: theirs, line: _line, .. } if theirs == protocol => {
+            Tell::Hello { protocol: theirs, line: _line, clears: _clears, holds, shares, .. } if theirs == protocol => {
+                daemon.0.holds.store(holds, Ordering::Relaxed);
+                daemon.0.shares.store(shares, Ordering::Relaxed);
                 #[cfg(unix)]
-                daemon.0.bodies.window(_line);
+                daemon.0.bodies.window(_line, _clears);
                 Ok(daemon)
             }
             other => bail!("background session service is a different app version and replied {other:?}"),
@@ -239,7 +263,7 @@ impl Daemon {
 impl Host for Daemon {
     fn start(&self, spec: &Spec, size: Size, hear: Hear) -> Result<Box<dyn Source>> {
         let answer = self.0.ask(&Ask::Start { spec: spec.clone(), size }, &pack(&system::variables()))?;
-        let Tell::Started { shell, pid } = answer.tell else { bail!("the daemon said {:?}", answer.tell) };
+        let Tell::Started { shell, pid, .. } = answer.tell else { bail!("the daemon said {:?}", answer.tell) };
         self.shell(shell, pid, size, answer.handed, answer.code, hear)
     }
 
@@ -251,12 +275,15 @@ impl Host for Daemon {
     fn take(&self, number: u64, hear: HearOn) -> Result<Box<dyn Source>> {
         let shell = ShellId(number);
         let answer = self.0.ask(&Ask::Take { shell }, &[])?;
-        let Tell::Taken { pid, size, blank, .. } = answer.tell else { bail!("the daemon said {:?}", answer.tell) };
-        self.shell(shell, pid, size, answer.handed, answer.code, |writer| hear(State { bytes: &answer.state, size, blank, redraws: cfg!(windows) }, writer))
+        let Tell::Taken { pid, size, blank, redraws, .. } = answer.tell else { bail!("the daemon said {:?}", answer.tell) };
+        self.shell(shell, pid, size, answer.handed, answer.code, |writer| hear(State { bytes: &answer.state, size, blank, redraws }, writer))
     }
 
     #[cfg(unix)]
     fn join(&self, number: u64, size: Size, watches: bool, hear: HearOn) -> Result<Box<dyn Source>> {
+        if !may_share(self.0.shares.load(Ordering::Relaxed), cfg!(target_os = "macos")) {
+            bail!(OLD);
+        }
         let id = ShellId(number);
         let (body, input) = self.0.bodies.join(id, size, watches, hear)?;
         Ok(Box::new(Shell { id, input, body, link: self.0.clone(), left: false }))
@@ -312,6 +339,13 @@ impl Link {
         }
     }
 
+    fn hold(&self, shell: ShellId, lines: usize) {
+        if self.holds.load(Ordering::Relaxed) {
+            // If it is gone, so are its copies.
+            let _ = self.send(&Ask::Hold { shell, lines }, &[]);
+        }
+    }
+
     fn close(&self) {
         let _ = self.sending.lock().unwrap_or_else(PoisonError::into_inner).shutdown(Shutdown::Both);
     }
@@ -319,17 +353,22 @@ impl Link {
 
 /// `beside` is the line that the same window has already.
 pub fn hello(protocol: u32, beside: Option<u64>) -> Ask {
-    Ask::Hello { protocol, version: env!("CARGO_PKG_VERSION").into(), shares: cfg!(unix), beside }
+    Ask::Hello { protocol, version: env!("CARGO_PKG_VERSION").into(), shares: cfg!(unix), beside, parts: true }
 }
 
-/// Runs the daemon and waits for its word that it is there.
+/// Runs the daemon and waits for its word that it is there. One that is silent but keeps its
+/// output open is waited for however long it takes, as a busy machine may start it slowly.
 fn launch(mut command: Command) -> Result<Child> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = system::spawn(command).map_err(|why| anyhow::anyhow!("Could not start the background session service: {why}"))?;
     let said = BufReader::new(child.stdout.take().context("the daemon has no output")?);
     if !said.lines().map_while(Result::ok).any(|line| line == "ready") {
+        // One that says no more may live on, and would be waited for without end.
+        let _ = child.kill();
         let done = child.wait_with_output()?;
-        bail!("Could not start the background session service: {}", String::from_utf8_lossy(&done.stderr).trim());
+        let why = String::from_utf8_lossy(&done.stderr);
+        let why = if why.trim().is_empty() { "it stopped before it was ready and gave no reason" } else { why.trim() };
+        bail!("Could not start the background session service: {why}");
     }
     child.stderr = None;
     Ok(child)
@@ -375,7 +414,14 @@ fn listen(stream: &Line, told: &Sender<Answer>, wanted: &Wanted, #[cfg(unix)] bo
             }
             _ => None,
         };
-        if told.send(Answer { tell, state: received.rest, handed: received.handed, code }).is_err() {
+        let handed = received.handed;
+        #[cfg(windows)]
+        let handed = match tell {
+            // Only who has the console knows which one it is.
+            Tell::Started { redraws, clears, .. } | Tell::Taken { redraws, clears, .. } => handed.map(|(terminal, note)| (terminal.that_redraws(redraws).that_clears(clears), note)),
+            _ => handed,
+        };
+        if told.send(Answer { tell, state: received.rest, handed, code }).is_err() {
             return;
         }
     }
@@ -444,8 +490,20 @@ impl Source for Shell {
         self.body.watch(on);
     }
 
+    fn hold(&self, lines: usize) {
+        self.link.hold(self.id, lines);
+    }
+
+    fn takes_parts(&self) -> bool {
+        self.link.holds.load(Ordering::Relaxed)
+    }
+
     fn choose(&self) {
         self.body.say(&Ask::Choose);
+    }
+
+    fn clear(&self, screen_too: bool) -> bool {
+        self.body.clear(screen_too)
     }
 
     fn leave(mut self: Box<Self>, state: &mut dyn FnMut() -> Vec<u8>) -> bool {
@@ -509,6 +567,14 @@ impl Source for Shell {
         self.session.as_ref().is_some_and(|s| s.redraws())
     }
 
+    fn clears(&self) -> Clears {
+        self.session.as_ref().map_or(Clears::Nothing, |s| s.clears())
+    }
+
+    fn clear(&self, screen_too: bool) -> bool {
+        !screen_too || self.clears() == Clears::Around && self.link.send(&Ask::ClearAround { shell: self.id }, &[]).is_ok()
+    }
+
     /// None once it can no longer go on without its window.
     fn number(&self) -> Option<u64> {
         (!self.link.gone.load(Ordering::Acquire)).then_some(self.id.0)
@@ -517,6 +583,14 @@ impl Source for Shell {
     fn note(&self, manner: &[u8]) {
         // Without it a shell is only less at home after its window died.
         let _ = self.note.write(manner);
+    }
+
+    fn hold(&self, lines: usize) {
+        self.link.hold(self.id, lines);
+    }
+
+    fn takes_parts(&self) -> bool {
+        self.link.holds.load(Ordering::Relaxed)
     }
 
     fn leave(mut self: Box<Self>, state: &mut dyn FnMut() -> Vec<u8>) -> bool {
@@ -549,27 +623,81 @@ mod tests {
     use serde_json::Value;
     use std::os::unix::net::UnixListener;
 
-    /// Answers as a daemon of the first number that is understood, and gives all it was asked.
-    fn old(socket: &Path) -> thread::JoinHandle<Vec<Value>> {
+    /// Answers as a daemon of an older number with one shell, for so many lines one after the
+    /// other, and gives all it was asked.
+    fn old(folder: &Path, protocol: u32, shell: u64, kept: &'static str, lines: usize) -> thread::JoinHandle<Vec<Value>> {
+        let socket = &folder.join(name(protocol));
         private(socket).unwrap();
         let listener = UnixListener::bind(socket).unwrap();
         thread::spawn(move || {
             let mut asked = Vec::new();
-            // Two that look and leave, and one that takes a shell.
-            for line in listener.incoming().take(3).map(Result::unwrap) {
+            for line in listener.incoming().take(lines).map(Result::unwrap) {
                 while let Some(received) = receive::<Value>(&line).unwrap() {
                     let ask = received.message.unwrap();
                     if ask.get("hello").is_some() {
-                        send(&line, &Tell::Hello { protocol: 3, version: "0.8.0".into(), line: None }, With::default()).unwrap();
+                        send(&line, &Tell::Hello { protocol, version: "old".into(), line: None, clears: false, shares: false, holds: false }, With::default()).unwrap();
                     } else if ask == "list" {
-                        let shells = vec![Listed { shell: ShellId(7), pid: None, held: false }];
-                        send(&line, &Tell::Listed { shells, kept: vec!["windows".into()] }, With::default()).unwrap();
+                        let shells = vec![Listed { shell: ShellId(shell), pid: None, held: false }];
+                        send(&line, &Tell::Listed { shells, kept: vec![kept.into()] }, With::default()).unwrap();
                     }
                     asked.push(ask);
+                    if !received.rest.is_empty() {
+                        asked.push(String::from_utf8(received.rest).unwrap().into());
+                    }
                 }
             }
             asked
         })
+    }
+
+    #[test]
+    fn what_each_older_version_left_is_reached_beside_that_of_the_others() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/test");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap().join(format!("both-{}", std::process::id()));
+        let older = Older::new(&Daemon::socket(&folder));
+        // The first is looked at three times, the other twice, and a shell of it is taken then.
+        let (three, four) = (old(&folder, 3, 7, "of 3", 3), old(&folder, 4, 8, "of 4", 2));
+        let all = older.all();
+        assert_eq!(all.iter().map(|d| (d.left(), d.kept())).collect::<Vec<_>>(), [(vec![7], vec!["of 3".to_string()]), (vec![8], vec!["of 4".into()])]);
+        drop(all);
+        let holds = older.with(8).unwrap();
+        assert_eq!((holds.0.protocol, holds.left()), (4, vec![8]));
+        // The one that is held is not reached anew, or it would have two lines of one window.
+        assert_eq!(older.all().iter().map(|d| d.left()).collect::<Vec<_>>(), [[7], [8]]);
+        older.keep("w");
+        drop(holds);
+        older.set_down("w", &[8]);
+        older.keep("later");
+        assert!(older.held().is_empty(), "it would keep the daemon from ending");
+        let (three, four) = (three.join().unwrap(), four.join().unwrap());
+        assert_eq!(four[four.len() - 4..], [json!("keep"), json!("w"), json!({ "set_down": { "shells": [8] } }), json!("w")]);
+        // It has no shell of this window, and is not asked to begin one.
+        assert!(three.iter().all(|a| a == "list" || a.get("hello").is_some()), "{three:?}");
+        assert!([three, four].concat().iter().all(|a| a.get("start").is_none()));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_older_daemon_is_let_go_once_its_last_shell_is_gone() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/test");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap().join(format!("gone-{}", std::process::id()));
+        let older = Older::new(&Daemon::socket(&folder));
+        let asked = old(&folder, 4, 8, "of 4", 1);
+        // What a shell has of its daemon.
+        let shell = older.with(8).unwrap();
+        older.keep("w");
+        older.let_go();
+        assert_eq!(older.held().len(), 1);
+        drop(shell);
+        // It hears nothing more of the windows, which are as they were.
+        older.let_go();
+        assert!(older.held().is_empty());
+        // That ends only once the line is closed.
+        let asked = asked.join().unwrap();
+        assert_eq!(asked[asked.len() - 2..], [json!("keep"), json!("w")]);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -581,12 +709,16 @@ mod tests {
         let own = Daemon::socket(&folder);
         let older = Older::new(&own);
         assert!(older.all().is_empty());
-        let asked = old(&folder.join("shells-3"));
+        // Two look and leave, and one takes a shell.
+        let asked = old(&folder, 3, 7, "windows", 3);
         let all = older.all();
         assert_eq!((all.len(), all[0].left(), all[0].kept()), (1, vec![7], vec!["windows".to_string()]));
         drop(all);
         assert!(older.with(8).is_none());
         let holds = older.with(7).unwrap();
+        // It would answer that with a refusal, which would be taken for its next answer.
+        holds.0.hold(ShellId(7), 50_000);
+        assert_eq!(holds.left(), [7]);
         older.keep("w");
         // As if its shell was left.
         drop(holds);
@@ -594,6 +726,7 @@ mod tests {
         older.keep("later");
         assert!(older.held().is_empty(), "it would keep the daemon from ending");
         let asked = asked.join().unwrap();
+        assert!(asked.iter().all(|a| a.get("hold").is_none()), "{asked:?}");
         assert_eq!(asked[0]["hello"]["protocol"], 3);
         assert_eq!(asked[asked.len() - 2..], [json!({ "keep": { "windows": "w" } }), json!({ "set_down": { "windows": "w", "shells": [7] } })]);
         // One of a later number is known to be there, and is told nothing.
@@ -601,6 +734,45 @@ mod tests {
         let _later = UnixListener::bind(folder.join(name(PROTOCOL + 1))).unwrap();
         assert_eq!(Daemon::stranger(&own), Some(PROTOCOL + 1));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_say_that_it_is_ready_is_not_waited_for() {
+        let why = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            launch(command).unwrap_err().to_string()
+        };
+        // It lives on, and does nothing more.
+        let silent = why("echo not ready; exec >&- 2>&-; kill -STOP $$");
+        assert!(silent.ends_with("service: it stopped before it was ready and gave no reason"), "{silent}");
+        let ended = why("echo no room >&2; exit 1");
+        assert!(ended.ends_with("service: no room"), "{ended}");
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_say_that_it_shares_well_is_not_asked_to_on_a_mac() {
+        // As the first with this protocol greets.
+        let old = json!({ "hello": { "protocol": 4, "version": "0.9.1", "line": 1, "clears": true } });
+        let Tell::Hello { shares, .. } = serde_json::from_value(old).unwrap() else { panic!("it is no greeting") };
+        assert!(!may_share(shares, true) && may_share(shares, false) && may_share(true, true));
+    }
+
+    #[test]
+    fn a_daemon_and_a_window_of_before_know_nothing_of_a_console_that_clears() {
+        // As one of 0.9.1 tells of a shell: it is not asked for what it does not know.
+        let old = json!({ "started": { "shell": 7, "pid": 8 } });
+        let Tell::Started { clears, .. } = serde_json::from_value(old).unwrap() else { panic!("no shell was started") };
+        assert!(!clears);
+        // As a window of 0.9.1 reads it.
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Old {
+            Started { shell: ShellId, pid: Option<u32> },
+        }
+        let new = serde_json::to_value(Tell::Started { shell: ShellId(7), pid: Some(8), redraws: false, clears: true }).unwrap();
+        let Old::Started { shell, pid } = serde_json::from_value(new).unwrap();
+        assert_eq!((shell, pid), (ShellId(7), Some(8)));
     }
 
     #[test]

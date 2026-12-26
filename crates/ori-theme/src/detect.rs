@@ -12,6 +12,9 @@ use std::collections::HashSet;
 const MOST_SCHEMES: usize = 2000;
 /// What a file whose format nobody named has to reach: four colours.
 const ENOUGH: usize = 40;
+/// The name of the colour for bold text among the extras, where the terminal it is from shows it.
+/// `bold` is there in any case.
+const BOLD_TEXT: &str = "bold_text";
 
 pub fn read(wanted: Option<Format>, name: Option<&str>, bytes: &[u8]) -> Result<Vec<Scheme>, Error> {
     if bytes.len() > MOST_BYTES {
@@ -280,7 +283,7 @@ fn found<'a>(layout: &Layout, index: &'a Index<'a>, place: &Place) -> Vec<Match<
                     push(*slot, false, leaf, Given::Color([r, g, b].into()));
                 }
             }
-            Row::Extras(_) => {}
+            Row::Extras(_) | Row::Bold(..) => {}
         }
     }
     all
@@ -326,6 +329,15 @@ fn meaning(given: &Given) -> Option<Meaning> {
         "cellbackground" | "background" => Some(Meaning::Background),
         "" | "none" | "null" | "nil" | "default" | "auto" | "system" | "unset" | "1" | "no" | "false" => Some(Meaning::Nothing),
         _ => None,
+    }
+}
+
+/// Whether a switch is on. A number in the registry of Windows was read as a colour.
+fn switch(text: &str) -> Option<bool> {
+    match text.trim().trim_matches(['"', '\'']).to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => Some(true),
+        "false" | "no" | "off" => Some(false),
+        number => Some(number).filter(|n| !n.is_empty() && n.trim_start_matches('#').bytes().all(|b| b.is_ascii_digit())).map(|n| n.contains(|c| matches!(c, '1'..='9'))),
     }
 }
 
@@ -447,6 +459,23 @@ fn draft(layout: &Layout, index: &Index, place: &Place, found: Vec<Match>) -> Dr
     for (slot, meaning) in &draft.colors {
         if let (Slot::Extra(name), Meaning::Color(c)) = (slot, meaning) {
             draft.extras.insert(name.to_string(), c.rgb);
+        }
+    }
+    for row in layout.rows.iter().copied().flatten() {
+        let Row::Bold(name, on, unsaid) = row else { continue };
+        let suffixed = format!("{}{name}{}", place.start, place.root.suffix);
+        let leaf = match name.strip_prefix('*') {
+            // Outside the scheme, as it is not about one.
+            Some(name) => index.leaves.iter().rposition(|l| l.path.strip_suffix(name).is_some_and(|before| before.is_empty() || before.ends_with('.'))),
+            None => index.find(&suffixed).or_else(|| index.find(&format!("{}{name}", place.start))),
+        };
+        known.extend(leaf);
+        let shown = leaf.and_then(|leaf| match index.leaves[leaf].value {
+            Value::Text(text) => switch(text),
+            Value::Color(_) => None,
+        });
+        if shown.map_or(*unsaid, |is| is == *on) && let Some(color) = draft.extras.get("bold").copied() {
+            draft.extras.insert(BOLD_TEXT.into(), color);
         }
     }
     let inside = index.under(&place.start);

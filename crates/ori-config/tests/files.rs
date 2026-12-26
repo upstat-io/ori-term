@@ -16,7 +16,7 @@ fn registry() -> Registry<()> {
         ("shell.directory", SettingScope::Profile, Kind::Path.optional(), Value::Null),
         ("input.keys", SettingScope::Global, Kind::Map { of: Box::new(Kind::Any) }, json!({})),
     ] {
-        let setting = Setting { id: id.into(), title: id.into(), help: "What it is for, in more words than one line of a file should have, so that it goes on in the next.".into(), docs: String::new(), page: "Test".into(), scope, kind, default, unit: String::new(), options: Vec::new(), also: String::new(), systems: Vec::new() };
+        let setting = Setting { id: id.into(), title: id.into(), help: "What it is for, in more words than one line of a file should have, so that it goes on in the next.".into(), docs: String::new(), page: "Test".into(), scope, kind, default, unit: String::new(), options: Vec::new(), also: String::new(), systems: Vec::new(), later: None };
         registry.add_setting(&Owner::App, setting).unwrap();
     }
     registry
@@ -207,6 +207,37 @@ fn what_a_link_leads_to_is_watched_too() {
     std::fs::remove_file(&two).unwrap();
     std::os::unix::fs::symlink(&link, &two).unwrap();
     assert!(watch.follow([link.as_path()]).is_ok() && load(&link).is_err());
+}
+
+/// Behind a link at the root of the system, which only its owner can make: the real path is then
+/// one on the volume for data, and that every folder has.
+#[cfg(target_os = "macos")]
+#[test]
+fn settings_whose_real_path_is_on_the_volume_for_data_are_heard() {
+    let scratch = Scratch::new("volume");
+    let volume = Path::new("/System/Volumes/Data");
+    let place = if scratch.0.starts_with(volume) { scratch.0.clone() } else { volume.join(scratch.0.strip_prefix("/").unwrap()) };
+    let link = scratch.0.join("link");
+    std::os::unix::fs::symlink(&place, &link).unwrap();
+    for (n, path) in [place.join("own/settings.toml"), link.join("linked/settings.toml")].into_iter().enumerate() {
+        let (mut watch, changes) = watched(&path);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        assert!(heard(&changes), "{n}: the directory came");
+        watch.follow([path.as_path()]).unwrap();
+        // Neither a neighbour nor what lies deeper is anybody's business; the next word is about the file.
+        std::fs::create_dir(path.with_file_name("deeper")).unwrap();
+        std::fs::write(path.with_file_name("deeper").join("settings.toml"), "x").unwrap();
+        for text in ["a", "b"] {
+            std::fs::write(&path, text).unwrap();
+            assert!(heard_as(&changes, &path, text), "{n}: written in place");
+        }
+        save(&path, "c").unwrap();
+        assert!(heard_as(&changes, &path, "c"), "{n}: another took its place");
+        drop(watch);
+        // Whoever told is gone with the watch, and does not tell of this.
+        std::fs::write(&path, "d").unwrap();
+        assert!(changes.iter().all(|()| true), "{n}: it still tells");
+    }
 }
 
 fn watched(path: &Path) -> (Watch, Receiver<()>) {

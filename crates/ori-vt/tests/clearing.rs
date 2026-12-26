@@ -100,3 +100,35 @@ fn a_place_to_come_back_to_moves_with_its_line() {
     t.advance(b"\x1b8cd");
     assert_eq!(all(&t), ["$ cd"]);
 }
+
+#[test]
+fn one_row_alone_can_stay_and_nothing_below_it() {
+    let mut t = run(6, 20, &format!("1\r\n2\r\n{A}~/src\r\n$ {B}ls\x1b7\r\nlist\r\nmore\x1b8"));
+    let number = t.grid().number(3);
+    t.clear_to_row();
+    assert_eq!((all(&t), t.cursor()), (vec!["$ ls".into()], Point { row: 0, column: 4 }));
+    assert_eq!(t.grid().number(0), number, "lines keep their numbers");
+    t.advance(b" -l\r\nout");
+    assert_eq!(all(&t), ["$ ls -l", "out"]);
+
+    // Of a line that goes on for several rows it is the one with the cursor.
+    let mut t = run(4, 10, "a\r\n$ echo and more");
+    t.clear_to_row();
+    assert_eq!((all(&t), t.cursor()), (vec![" more".into()], Point { row: 0, column: 5 }));
+}
+
+#[test]
+fn with_the_cursor_at_the_top_the_rows_below_stay() {
+    let mut t = run(4, 10, "1\r\n2\r\n3\r\n4\r\n5\x1b[H");
+    t.clear_to_row();
+    assert_eq!(all(&t), ["2", "3", "4", "5"]);
+}
+
+#[test]
+fn one_row_is_kept_behind_no_full_screen_program() {
+    let mut t = run(3, 10, "1\r\n2\r\n3\r\n4\x1b[?1049h\x1b[2;1Hpicture");
+    t.clear_to_row();
+    assert_eq!(all(&t), ["", "picture"]);
+    t.advance(b"\x1b[?1049l");
+    assert_eq!(all(&t), ["2", "3", "4"]);
+}

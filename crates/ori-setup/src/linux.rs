@@ -2,6 +2,7 @@
 //! `current` there leads to the one in use. So a version is put in place by exchanging one
 //! link, which the system does whole or not at all, and a program that runs keeps its files.
 
+use crate::folder::BESIDE;
 use crate::pack::Pack;
 use crate::place::{self, Installed};
 use crate::{Asked, Result, words};
@@ -15,7 +16,6 @@ const SETUP: &str = "ori-setup";
 const CURRENT: &str = "current";
 /// The link to the version that was in use before.
 const BEFORE: &str = "before";
-const UPDATE: &str = ".update";
 /// What an installation that broke off leaves.
 const UNFINISHED: &str = ".new-";
 
@@ -89,7 +89,7 @@ fn ours() -> Result<Places> {
 /// Exchanges the version in use for the one before it, which stays to come back to.
 pub fn back() -> Result<()> {
     let places = ours()?;
-    let folder = places.lib.join(UPDATE);
+    let folder = places.lib.join(BESIDE);
     let (_update, _lock) = (crate::update::hold(&folder)?, places.lock()?);
     let now = places.current();
     let before = places.led(BEFORE).filter(|b| Some(b) != now.as_ref()).ok_or(words::NO_BEFORE)?;
@@ -100,7 +100,7 @@ pub fn back() -> Result<()> {
 
 pub fn update(itself: bool) -> Result<()> {
     let places = ours()?;
-    crate::update::run(&places.lib.join(UPDATE), itself, |package, _| crate::update::start(std::process::Command::new("sh").arg(package).arg("--quiet")))
+    crate::update::run(&places.lib.join(BESIDE), itself, |package, _| crate::update::start(std::process::Command::new("sh").arg(package).arg("--quiet")))
 }
 
 /// Asks where the person is, even if this was started by a script that reads a file.
@@ -133,7 +133,7 @@ fn install(places: &Places, asked: &Asked) -> Result<()> {
         println!("{}", words::STOPPED);
         return Ok(());
     }
-    let folder = places.lib.join(UPDATE);
+    let folder = places.lib.join(BESIDE);
     let updates = if !asked.quiet && crate::update::is_open(&folder) {
         println!("\n{}", words::UPDATES_TEXT);
         Some(!matches!(asks(words::UPDATES, "[Y/n]")?.as_str(), "n" | "N" | "no"))
@@ -294,14 +294,22 @@ fn starting(entry: &str, command: &Path) -> String {
     entry.lines().map(line).collect()
 }
 
+/// The files of all programs that run from this folder, named from it. The system names a program
+/// by its real path, and a home may be reached through a link.
+fn running(lib: &Path) -> Vec<PathBuf> {
+    let real = fs::canonicalize(lib).unwrap_or_else(|_| lib.into());
+    let programs = fs::read_dir("/proc").into_iter().flatten().flatten();
+    programs.filter_map(|p| Some(fs::read_link(p.path().join("exe")).ok()?.strip_prefix(&real).ok()?.into())).collect()
+}
+
 /// Deletes versions and unfinished ones, but for those to keep and those that still run.
 fn clear(places: &Places, keep: &[&Path]) {
-    let running: Vec<PathBuf> = fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|p| fs::read_link(p.path().join("exe")).ok()).collect();
+    let running = running(&places.lib);
     for folder in fs::read_dir(&places.lib).into_iter().flatten().flatten() {
         let (path, name) = (folder.path(), folder.file_name());
         let unfinished = name.to_string_lossy().starts_with(UNFINISHED);
         let is_version = path.join(APP).is_file() && folder.file_type().is_ok_and(|t| t.is_dir());
-        let wanted = keep.contains(&path.as_path()) || running.iter().any(|r| r.starts_with(&path));
+        let wanted = keep.contains(&path.as_path()) || running.iter().any(|r| r.starts_with(&name));
         if unfinished || (is_version && !keep.is_empty() && !wanted) {
             let _ = fs::remove_dir_all(path);
         }
@@ -324,7 +332,7 @@ fn remove(places: &Places, asked: &Asked) -> Result<()> {
     // A place that something else has taken meanwhile is not ours any more.
     let ours = |f: &PathBuf| *f != places.command || fs::read_link(f).is_ok_and(|to| to.starts_with(&places.lib));
     let list = Installed { files: installed.files.iter().filter(|f| ours(f)).cloned().collect(), folders: Vec::new() };
-    let runs = fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|p| fs::read_link(p.path().join("exe")).ok()).any(|p| p.starts_with(&places.lib) && p.ends_with(APP));
+    let runs = running(&places.lib).iter().any(|p| p.ends_with(APP));
     let mut left = list.remove();
     let own = own.into_iter().filter(|_| settings);
     for folder in own.chain([&places.lib]) {

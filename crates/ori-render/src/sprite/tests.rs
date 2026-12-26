@@ -64,7 +64,7 @@ fn halves_and_parts_cover_the_cell_exactly_once() {
 #[test]
 fn a_curly_line_joins_itself() {
     for (w, _, light) in SIZES {
-        let image = underline(Pattern::Curly, w, light);
+        let image = underline(Pattern::Curly, (w, light * 3 + 1), light);
         let column = |x: i32| -> f32 {
             let ink: Vec<f32> = (0..image.height).map(|y| image.data[(y * w + x) as usize] as f32).collect();
             ink.iter().enumerate().map(|(y, p)| y as f32 * p).sum::<f32>() / ink.iter().sum::<f32>()

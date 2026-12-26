@@ -7,6 +7,7 @@ use crate::system::bare;
 use ori_mux::WindowId;
 use ori_render::quad::Rgba;
 use ori_vt::picture;
+use std::cell::Cell;
 use std::fs::File;
 use std::io::Write;
 use std::ops::Deref;
@@ -31,17 +32,33 @@ const FILE: &[u8] = include_bytes!("../../../../../assets/icon/ori-term.ico");
 const ON_X11: u32 = 64;
 const LARGEST: u32 = 256;
 
+/// The icon is given after this picture of a window. The first shows the window and the next what
+/// the program in it says, and neither waits for the desktop and the unpacking.
+const FOLLOWS: u8 = 2;
+
 /// What a window has from the system besides its handle.
-pub struct Native(bare::Native);
+pub struct Native {
+    all: bare::Native,
+    /// How many pictures it had, up to the one with the icon.
+    drawn: Cell<u8>,
+}
 
 impl Native {
     pub fn new(window: &Window, id: WindowId, proxy: &EventLoopProxy<Signal>, ground: Rgba) -> Self {
-        if window.xdg_toplevel().is_some() {
+        Self { all: bare::Native::new(window, id, proxy, ground), drawn: Cell::new(0) }
+    }
+
+    pub fn was_drawn(&self, window: &Window) {
+        if self.drawn.get() == FOLLOWS {
+            return;
+        }
+        self.drawn.set(self.drawn.get() + 1);
+        if self.drawn.get() < FOLLOWS {
+        } else if window.xdg_toplevel().is_some() {
             give(window);
         } else {
             window.set_window_icon(own());
         }
-        Self(bare::Native::new(window, id, proxy, ground))
     }
 }
 
@@ -49,7 +66,7 @@ impl Deref for Native {
     type Target = bare::Native;
 
     fn deref(&self) -> &bare::Native {
-        &self.0
+        &self.all
     }
 }
 

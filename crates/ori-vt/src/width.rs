@@ -2,7 +2,7 @@
 
 use crate::cell::may_turn;
 use std::cmp::Ordering;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -11,6 +11,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// the wrong cells. So these follow glibc 2.43. All others that it can print agree.
 #[inline]
 pub(crate) fn columns(c: char) -> usize {
+    if is_picture(c) {
+        return 2;
+    }
     whole_block(c).or_else(|| like_c(c)).unwrap_or_else(|| c.width().unwrap_or(0))
 }
 
@@ -41,6 +44,25 @@ fn whole_block(c: char) -> Option<usize> {
     }
 }
 
+/// The blocks that most emoji are in. All of them take two columns, and each is a picture to
+/// Unicode, which one after a joiner is joined to. The skin tones are not among them.
+#[inline]
+pub(crate) fn is_picture(c: char) -> bool {
+    matches!(c, '\u{1f400}'..='\u{1f43e}' | '\u{1f442}'..='\u{1f4fc}' | '\u{1f5fb}'..='\u{1f64f}' | '\u{1f680}'..='\u{1f6c5}' | '\u{1f90c}'..='\u{1f93a}' | '\u{1f947}'..='\u{1f9ff}')
+}
+
+/// Whether a text is one letter by a look at its pictures alone: a picture, and then selectors,
+/// skin tones, and further pictures that each follow a joiner. False says nothing.
+pub(crate) fn is_joined_picture(text: &str) -> bool {
+    let mut joined = true;
+    text.chars().all(|c| {
+        let joins = c == '\u{200d}';
+        let fits = joined == is_picture(c) && (joined || joins || matches!(c, '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}'));
+        joined = joins;
+        fits
+    })
+}
+
 /// The columns of a character that needs no look at what is beside it: whatever stands there, it
 /// joins none of it, and it runs from left to right. Zero for all others.
 #[inline]
@@ -48,17 +70,18 @@ pub(crate) fn alone<const WIDE: bool>(c: char) -> usize {
     if c.is_ascii() { (' '..='~').contains(&c) as usize } else { alone_beyond_ascii::<WIDE>(c) }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn alone_beyond_ascii<const WIDE: bool>(c: char) -> usize {
     let code = c as usize;
     match code {
-        // Letters of Latin, Greek and Cyrillic. The table says the same, but takes longer.
-        0xae..=0x2ff | 0x370..=0x482 if !WIDE => 1,
         // By far the most of those that are wide.
         0x4e00..=0x9fff => 2,
         0..=0xffff => {
-            let page = PAGES[WIDE as usize][code >> 8].get_or_init(|| page::<WIDE>(code >> 8));
-            (page[code >> 5 & 7] >> (code % 32 * 2) & 3) as usize
+            let known = &COLUMNS[WIDE as usize][code >> 5];
+            match known.load(Relaxed) >> (code % 32 * 2) & 3 {
+                3 => learn::<WIDE>(code, known),
+                columns => columns as usize,
+            }
         }
         // Rare Han.
         0x20000..=0x2fffd | 0x30000..=0x3fffd => 2,
@@ -66,19 +89,17 @@ pub(crate) fn alone_beyond_ascii<const WIDE: bool>(c: char) -> usize {
     }
 }
 
-/// What [`alone`] says, in two bits for each character. A page is made when text first has a
-/// character of it, and most never are.
-type Page = [u64; 8];
-static PAGES: [[OnceLock<Page>; 256]; 2] = [const { [const { OnceLock::new() }; 256] }; 2];
+/// What [`alone`] says of the characters of two or three bytes, in two bits for each and 32 to a
+/// number, or three where nobody has asked yet. One look says it of all of them, however many
+/// blocks a text is made of. Threads that ask at once find out the same, so none has to wait.
+static COLUMNS: [[AtomicU64; 0x10000 / 32]; 2] = [const { [const { AtomicU64::new(!0) }; 0x10000 / 32] }; 2];
 
 #[cold]
-fn page<const WIDE: bool>(number: usize) -> Page {
-    let mut page = [0; 8];
-    for low in 0..256 {
-        let c = char::from_u32((number << 8 | low) as u32).filter(|c| stands_alone(*c));
-        page[low / 32] |= (c.map_or(0, columns_as::<WIDE>) as u64) << (low % 32 * 2);
-    }
-    page
+#[inline(never)]
+fn learn<const WIDE: bool>(code: usize, known: &AtomicU64) -> usize {
+    let columns = |low: usize| char::from_u32((code & !31 | low) as u32).filter(|c| stands_alone(*c)).map_or(0, columns_as::<WIDE>);
+    known.store((0..32).fold(0, |all, low| all | (columns(low) as u64) << (low * 2)), Relaxed);
+    columns(code % 32)
 }
 
 fn stands_alone(c: char) -> bool {
@@ -86,6 +107,7 @@ fn stands_alone(c: char) -> bool {
         // By far the most, and known to join nothing.
         (Some(2), _) => return true,
         (_, '\0'..='\u{9f}') => return false,
+        _ if is_no_character(c) => return false,
         _ => {}
     }
     let columns = columns(c);
@@ -135,6 +157,13 @@ const AMBIGUOUS: &[(char, char)] = &[
     ('\u{3248}', '\u{324f}'), ('\u{fffd}', '\u{fffd}'), ('\u{1f100}', '\u{1f10a}'), ('\u{1f110}', '\u{1f12d}'), ('\u{1f130}', '\u{1f169}'),
     ('\u{1f170}', '\u{1f18d}'), ('\u{1f18f}', '\u{1f190}'), ('\u{1f19b}', '\u{1f1ac}'),
 ];
+
+/// Whether Unicode keeps the number for programs' own use and promises never to give it to a
+/// character. The C library has no width for these, and they are not printed.
+#[inline]
+pub(crate) fn is_no_character(c: char) -> bool {
+    matches!(c, '\u{fdd0}'..='\u{fdef}') || c as u32 & 0xfffe == 0xfffe
+}
 
 #[rustfmt::skip]
 fn like_c(c: char) -> Option<usize> {
@@ -186,16 +215,59 @@ mod tests {
         }
     }
 
+    /// Every character, in both settings by turns, and again once all of them are known.
+    #[test]
+    fn the_table_says_of_every_character_what_it_was_made_from() {
+        let rare_han = |c: char| matches!(c, '\u{20000}'..='\u{2fffd}' | '\u{30000}'..='\u{3fffd}');
+        for _ in 0..2 {
+            for c in '\u{80}'..=char::MAX {
+                let alone = if c < '\u{10000}' { stands_alone(c) } else { rare_han(c) };
+                let known = [alone_beyond_ascii::<false>(c), alone_beyond_ascii::<true>(c)];
+                assert_eq!(known, if alone { [columns(c), columns_as::<true>(c)] } else { [0, 0] }, "{c:?}");
+            }
+        }
+        let letters = ('\u{ae}'..='\u{2ff}').chain('\u{370}'..='\u{482}');
+        assert!(letters.into_iter().all(|c| alone_beyond_ascii::<false>(c) == 1), "letters of Latin, Greek and Cyrillic");
+    }
+
+    #[test]
+    fn threads_that_ask_at_once_all_learn_the_same() {
+        let all = || ('\u{80}'..'\u{10000}').map(|c| alone_beyond_ascii::<true>(c) as u8).collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            let others = [(); 4].map(|_| scope.spawn(all));
+            let known = all();
+            others.into_iter().for_each(|other| assert!(other.join().unwrap() == known));
+        });
+    }
+
     #[test]
     fn what_is_ambiguous_has_a_column_and_may_have_two() {
         assert!(AMBIGUOUS.windows(2).all(|w| w[0].1 < w[1].0) && AMBIGUOUS.iter().all(|(a, b)| a <= b));
         for c in ('\0'..=char::MAX).filter(|c| is_ambiguous(*c)) {
             assert!(columns(c) > 0 && columns_as::<true>(c) == 2, "{c:?}");
         }
-        let one = "a~\u{e4}\u{ad}\u{e0b0}\u{f0001}\u{10ffff}\u{27c0}";
+        let one = "a~\u{e4}\u{ad}\u{e0b0}\u{f0001}\u{10fffd}\u{27c0}";
         assert!(one.chars().all(|c| columns_as::<true>(c) == 1));
         assert!("\u{300}\u{fe0f}\u{e0100}".chars().all(|c| columns_as::<true>(c) == 0));
         assert_eq!(["\u{3b1}", "\u{3b1}\u{301}", "\u{e4}", "\u{1f44d}\u{1f3fd}"].map(|l| (columns_of_letter(l, false), columns_of_letter(l, true))), [(1, 2), (1, 2), (1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn pictures_are_wide_and_joined_as_unicode_has_it() {
+        for c in ('\0'..=char::MAX).filter(|c| is_picture(*c)) {
+            assert_eq!((whole_block(c), like_c(c), c.width()), (None, None, Some(2)), "{c:?}");
+            assert_eq!(format!("{c}\u{200d}{c}\u{fe0f}\u{1f3fd}\u{200d}{c}").graphemes(true).count(), 1, "{c:?}");
+        }
+        // Every order of these, up to seven.
+        let signs = ['\u{1f468}', '\u{200d}', '\u{fe0f}', '\u{1f3fd}', 'a'];
+        let mut texts = vec![String::new()];
+        for _ in 0..7 {
+            texts = texts.iter().flat_map(|t| signs.map(|c| format!("{t}{c}"))).collect();
+            let one = |t: &str| t.starts_with(signs[0]) && t.graphemes(true).count() == 1;
+            assert!(texts.iter().all(|t| !is_joined_picture(t) || one(t)));
+            assert!(texts.iter().filter(|t| is_joined_picture(t)).count() > 0);
+        }
+        assert!(is_joined_picture("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"));
     }
 
     #[test]

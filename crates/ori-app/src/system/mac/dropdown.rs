@@ -46,6 +46,8 @@ pub fn hung(window: &Window, _: (f64, f64)) -> Option<Hung> {
     // SAFETY: the view is that of the window that is borrowed here, on the main thread.
     let own = unsafe { handle.ns_view.cast::<NSView>().as_ref() }.window()?;
     own.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace | NSWindowCollectionBehavior::FullScreenAuxiliary);
+    // Its place is reckoned from the screen, so the system is not to arrange it.
+    own.setMovable(false);
     let before = NSWorkspace::sharedWorkspace().frontmostApplication();
     Some(Hung(before.filter(|b| b.processIdentifier() != std::process::id() as i32)))
 }

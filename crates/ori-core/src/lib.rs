@@ -8,5 +8,5 @@
 mod registry;
 mod schema;
 
-pub use registry::{Command, Effect, Event, Id, Meaning, Owner, Registry, RegistryError, Right, Setting, SettingScope, System};
+pub use registry::{Command, Effect, Event, Id, Later, Meaning, Owner, Registry, RegistryError, Right, Setting, SettingScope, System};
 pub use schema::{Field, Invalid, Kind, Schema, Values};

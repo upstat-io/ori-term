@@ -2,6 +2,7 @@
 //! pointer, the wheel and the text selection. Points are pixels of the window.
 
 use crate::doing;
+use crate::find::Match;
 use crate::flags::{self, Flags};
 use crate::gliding::Gliding;
 use crate::handing::Handing;
@@ -36,6 +37,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use winit::event::{MouseScrollDelta, TouchPhase};
 
@@ -52,22 +54,63 @@ pub struct Site {
     pub padding: i32,
     /// The same at the right, where the scrollbar is.
     pub beside: i32,
+    /// Whether what no whole cell has room in is shared out to both sides.
+    pub centered: bool,
     pub cells: Cells,
     /// The columns and rows that somebody else gave it, whatever room there is.
     pub given: Option<(u16, u16)>,
+    /// The columns and rows out of view at the left and above, where not all have room.
+    pub past: (u16, u16),
+}
+
+/// What the part in view went along with last.
+#[derive(Debug, Default, Clone, Copy)]
+struct Followed {
+    /// The line and column of the cursor.
+    at: Option<(u64, usize)>,
+    found: Option<Match>,
+    /// The first line of the view then.
+    first: u64,
+}
+
+/// The first cell in view of so many, moved no further than it takes to have those in it.
+fn nearest(first: u16, from: usize, to: usize, count: u16) -> u16 {
+    let least = (to + 1).saturating_sub(count as usize);
+    (first as usize).max(least).min(from) as u16
 }
 
 impl Site {
-    /// The grid that fits or was given, at least one cell each way.
-    fn grid(&self) -> ori_pty::Size {
+    /// The columns and rows that there is room for, at least one each way.
+    fn room(&self) -> (u16, u16) {
         let room = |length: u32, cell: i32| (length as i32 / cell).clamp(1, 4096) as u16;
         let (width, height) = (self.area.width.saturating_sub((self.padding + self.beside) as u32), self.area.height.saturating_sub(2 * self.padding as u32));
-        let (columns, rows) = self.given.map_or_else(|| (room(width, self.cells.width), room(height, self.cells.height)), |(columns, rows)| (columns.max(1), rows.max(1)));
+        (room(width, self.cells.width), room(height, self.cells.height))
+    }
+
+    /// The grid that fits or was given, at least one cell each way.
+    fn grid(&self) -> ori_pty::Size {
+        let (columns, rows) = self.given.map_or_else(|| self.room(), |(columns, rows)| (columns.max(1), rows.max(1)));
         ori_pty::Size { rows, columns, width: columns.saturating_mul(self.cells.width as u16), height: rows.saturating_mul(self.cells.height as u16) }
     }
 
+    /// Where the first cell is, which may be out of view.
     pub fn origin(&self) -> (i32, i32) {
-        (self.area.x + self.padding, self.area.y + self.padding)
+        let (x, y) = self.corner();
+        (x - self.past.0 as i32 * self.cells.width, y - self.past.1 as i32 * self.cells.height)
+    }
+
+    /// Where the first cell in view is.
+    pub fn corner(&self) -> (i32, i32) {
+        if !self.centered {
+            return (self.area.x + self.padding, self.area.y + self.padding);
+        }
+        // By what there is room for, so that a grid of any other size begins at the same place.
+        let (columns, rows) = self.room();
+        let from = |length: u32, count: u16, cell: i32, after: i32| {
+            let free = length as i32 - count as i32 * cell;
+            (free / 2).min(free - after).max(self.padding)
+        };
+        (self.area.x + from(self.area.width, columns, self.cells.width, self.beside), self.area.y + from(self.area.height, rows, self.cells.height, self.padding))
     }
 }
 
@@ -126,6 +169,9 @@ pub struct Console {
     /// By which printed lines are told apart from those that were there.
     pub turn: Turn,
     size: ori_pty::Size,
+    /// The size that it would have by itself, which is another while others lead it.
+    room: ori_pty::Size,
+    followed: Followed,
     pointer: (f64, f64),
     /// The pointer is over it.
     over: bool,
@@ -192,14 +238,31 @@ pub enum Clicked {
     Tells,
 }
 
+static MADE: AtomicU64 = AtomicU64::new(0);
+
 impl Console {
+    /// How many there ever were.
+    pub fn made() -> u64 {
+        MADE.load(Ordering::Relaxed)
+    }
+
     pub fn spawn(host: &dyn ori_pty::Host, begin: &Begin, site: Site, rules: Rules, theme: &Arc<Theme>, wake: impl Wake) -> Result<Self> {
-        let spec = begin.spec;
+        Ok(Self::with(Pane::spawn(host, begin, site.grid(), rules, theme, wake)?, begin.spec, site, rules, theme))
+    }
+
+    /// The same for the program of a pane that is here already, which goes on there too.
+    pub fn join(host: &dyn ori_pty::Host, begin: &Begin, site: Site, rules: Rules, theme: &Arc<Theme>, wake: impl Wake) -> Result<Self> {
+        Ok(Self::with(Pane::join(host, begin, site.grid(), rules, theme, wake)?, begin.spec, site, rules, theme))
+    }
+
+    fn with(pane: Pane, spec: &ori_pty::Spec, site: Site, rules: Rules, theme: &Arc<Theme>) -> Self {
         let program = spec.command.first().map_or_else(ori_pty::shell, Into::into);
         let program = Path::new(&program).file_stem().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-        let size = site.grid();
-        Ok(Self {
-            pane: Pane::spawn(host, begin, size, rules, theme, wake)?,
+        let room = site.grid();
+        let site = Site { given: site.given.or(pane.common()), ..site };
+        MADE.fetch_add(1, Ordering::Relaxed);
+        Self {
+            pane,
             profile: None,
             dress: (theme.clone(), rules),
             notch: 3.0,
@@ -227,7 +290,9 @@ impl Console {
             site,
             steps: 0.0,
             tmux: None,
-            size,
+            size: site.grid(),
+            room,
+            followed: Followed::default(),
             pointer: (0.0, 0.0),
             over: false,
             held: None,
@@ -238,7 +303,7 @@ impl Console {
             gliding: Gliding::default(),
             motion: Motion::Nothing,
             left_at: (None, 0.0),
-        })
+        }
     }
 
     /// Goes on with a program that ran before, of which the last title is known.
@@ -295,12 +360,16 @@ impl Console {
 
     /// Takes on a new place, and tells the program if its grid changed.
     pub fn settle(&mut self, site: Site) -> Result<()> {
-        let (size, cells) = (site.grid(), self.site.cells);
-        self.site = site;
-        if size != self.size || site.cells != cells {
+        let (room, cells) = (site.grid(), self.site.cells);
+        self.site = Site { given: site.given.or(self.pane.common()), past: self.site.past, ..site };
+        let size = self.site.grid();
+        // What was told is no wish, or two windows would answer each other for ever.
+        if room != self.room || size != self.size || site.cells != cells {
             let wider = size.columns != self.size().0;
-            self.size = size;
-            self.pane.resize(size, (site.cells.width, site.cells.height))?;
+            (self.size, self.room, self.followed) = (size, room, Followed { first: self.followed.first, ..Followed::default() });
+            let most = self.most_past();
+            self.site.past = (self.site.past.0.min(most.0), self.site.past.1.min(most.1));
+            self.pane.resize(room, (site.cells.width, site.cells.height))?;
             if wider {
                 let mut turn = self.turn;
                 self.pane.with(|t| turn.next(t));
@@ -317,6 +386,80 @@ impl Console {
             self.pane.set_window(around);
             self.around = around;
         }
+    }
+
+    /// Whether others gave it a size, or gave it back, since it was put in its place.
+    pub fn is_misplaced(&self) -> bool {
+        self.tmux.is_none() && self.site.given != self.pane.common()
+    }
+
+    /// How many columns and rows there is room for.
+    pub fn room(&self) -> (u16, u16) {
+        (self.room.columns, self.room.rows)
+    }
+
+    /// How many columns and rows of it are in view.
+    fn in_view(&self) -> (u16, u16) {
+        let most = self.most_past();
+        (self.size.columns - most.0, self.size.rows - most.1)
+    }
+
+    /// How many columns and rows can be out of view, which is so only where others lead its size.
+    fn most_past(&self) -> (u16, u16) {
+        let of = |size: u16, room: u16| if self.pane.common().is_some() { size.saturating_sub(room) } else { 0 };
+        (of(self.size.columns, self.room.columns), of(self.size.rows, self.room.rows))
+    }
+
+    /// The part of its area that text is drawn in: nothing that is cut off stands in the padding.
+    pub fn part_of(&self, area: quad::Rect) -> quad::Rect {
+        let (most, (x, y), cells) = (self.most_past(), self.site.corner(), &self.site.cells);
+        let (columns, rows) = self.in_view();
+        let (x, width) = if most.0 > 0 { (x, columns as i32 * cells.width) } else { (area.x, area.width) };
+        let (y, height) = if most.1 > 0 { (y, rows as i32 * cells.height) } else { (area.y, area.height) };
+        quad::Rect { x, y, width, height }.within(area)
+    }
+
+    /// Has the part in view go along with the cursor, or with what a search finds, if not all of
+    /// it has room. Says whether that is another part now.
+    pub fn go_along(&mut self) -> bool {
+        let most = self.most_past();
+        // What is being selected stays under the pointer.
+        if most == (0, 0) || self.held.is_some() {
+            return false;
+        }
+        let ((columns, rows), cells, before, was) = (self.in_view(), self.site.cells, self.site.past, self.followed);
+        let finding = self.pane.finding.as_ref();
+        let found = finding.and_then(|f| f.here().copied());
+        let (past, followed) = self.pane.with(|t| {
+            let (grid, folds, first) = (t.grid(), self.pane.folds(t), self.pane.first_line(t));
+            let back = first < self.pane.latest(t);
+            let cursor = (!back && t.mode(Mode::CursorVisible)).then(|| (grid.number(t.cursor().row), t.cursor().column));
+            let at = self.pane.caret.map(|c| (c.at.line, c.at.column)).or(cursor);
+            // Output must not carry off what was found while a person searches.
+            let stays = found.is_some() && finding.is_some_and(|f| f.typing);
+            // Each counts once: a cursor that rests lets a person look at another part.
+            let new = found.filter(|f| was.found != Some(*f)).map(|f| (f.start.line, f.columns(f.start.line, self.size.columns as usize)));
+            let new = new.or(at.filter(|_| at != was.at && !stays).map(|(line, column)| (line, column..column + 1)));
+            let ((mut across, mut down), mut least) = (before, 0);
+            if let Some((line, on)) = &new {
+                let width = grid.line(*line).map_or(cells.width, |row| cells.large(row.size()).width) as usize;
+                let (from, to) = (on.start * width / cells.width as usize, (on.end.max(on.start + 1) * width - 1) / cells.width as usize);
+                // Lines begin at the left, and there the prompt is.
+                across = if to < columns as usize { 0 } else { nearest(across, from, to, columns) };
+                let row = folds.rows(first, *line).clamp(0, self.size.rows as i64 - 1) as usize;
+                (down, least) = (nearest(down, row, row, rows), nearest(0, row, row, rows));
+            }
+            if back && (new.is_some() || first != was.first) {
+                // Whoever scrolls up has to see the first lines of all too.
+                let above = folds.rows(grid.numbers().start, first).clamp(0, u16::MAX as i64) as u16;
+                down = down.min(above.max(least));
+            }
+            // Back at the end the cursor counts again. One that is hidden says nothing.
+            let at = if back && self.pane.caret.is_none() { None } else if stays && new.is_none() { was.at } else { at.or(was.at) };
+            ((across.min(most.0), down.min(most.1)), Followed { at, found, first })
+        });
+        (self.site.past, self.followed) = (past, followed);
+        past != before
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -349,7 +492,7 @@ impl Console {
         let directory = self.whereabouts().map(|d| d.to_string_lossy().into_owned());
         self.pane.with(|t| {
             json!({
-                "title": self.title(), "tab_title": self.tab_title(), "program": self.program, "contexts": contexts(t), "running": self.pane.running(), "variables": self.variables, "flags": flags::state(&self.flags), "doing": doing::state(t), "tmux": self.tmux.as_ref().map(Tie::state), "directory": directory, "news": self.news, "done": self.done,
+                "title": self.title(), "tab_title": self.tab_title(), "program": self.program, "contexts": contexts(t), "running": self.pane.running(), "variables": self.variables, "flags": flags::state(&self.flags), "doing": doing::state(t), "tmux": self.tmux.as_ref().map(Tie::state), "directory": directory, "watches": self.pane.watches(), "news": self.news, "done": self.done,
                 "area": { "x": area.x, "y": area.y, "width": area.width, "height": area.height }, "origin": { "x": x, "y": y },
                 "rows": t.grid().size().rows, "columns": t.grid().size().columns, "first_line": self.pane.first_line(t), "text_steps": self.steps, "shift": self.shift(), "lines": t.grid().numbers().end,
                 "cursor": { "row": t.cursor().row, "column": t.cursor().column, "visible": t.mode(Mode::CursorVisible) },
@@ -376,8 +519,13 @@ impl Console {
     /// large letters are as wide as all others.
     pub fn spot_at(&self, point: (f64, f64)) -> Spot {
         let ((left, top), cells) = (self.site.origin(), &self.site.cells);
-        let within = |at: f64, cell: i32, count: u16| (at.max(0.0) as usize).min(cell as usize * count as usize - 1);
-        let (x, y) = (within(point.0 - left as f64, cells.width, self.size.columns), within(point.1 - top as f64, cells.height, self.size.rows));
+        let (past, (columns, rows)) = (self.site.past, self.in_view());
+        // The nearest is one of those in view.
+        let within = |at: f64, cell: i32, past: u16, count: u16| {
+            let cell = cell as usize;
+            (at.max(0.0) as usize).clamp(cell * past as usize, cell * (past as usize + count as usize) - 1)
+        };
+        let (x, y) = (within(point.0 - left as f64, cells.width, past.0, columns), within(point.1 - top as f64, cells.height, past.1, rows));
         let row = y / cells.height as usize;
         Spot { column: self.pane.stored(row, x / cells.width as usize), row, x, y }
     }
@@ -385,9 +533,23 @@ impl Console {
     /// The room at the right that no text is in.
     pub fn strip(&self) -> Rect {
         let area = self.site.area;
-        let text = self.site.origin().0 + self.size.columns as i32 * self.site.cells.width;
+        let text = self.site.corner().0 + self.in_view().0 as i32 * self.site.cells.width;
         let from = text.min(area.right() - self.site.beside).max(area.x);
         Rect { x: from, width: (area.right() - from) as u32, ..area }
+    }
+
+    /// The lines at the right of the text and below it, where others have given it a size
+    /// that leaves room there.
+    pub fn edges(&self, area: Rect) -> Option<[Rect; 2]> {
+        self.pane.common()?;
+        let (x, y) = self.site.origin();
+        let right = x + self.size.columns as i32 * self.site.cells.width;
+        let below = y + self.size.rows as i32 * self.site.cells.height;
+        let (wide, high) = (self.size.columns < self.room.columns && right < area.right(), self.size.rows < self.room.rows && below < area.bottom());
+        let (end, bottom) = (if wide { right + 1 } else { area.right() }, if high { below + 1 } else { area.bottom() });
+        let beside = Rect { x: right, y: area.y, width: u32::from(wide), height: (bottom - area.y) as u32 };
+        let under = Rect { x: area.x, y: below, width: (end - area.x) as u32, height: u32::from(high) };
+        Some([beside, under])
     }
 
     /// How many pixels of the first line are out of view.
@@ -446,10 +608,20 @@ impl Console {
         Place { line: self.line(row), column: column + past as usize }
     }
 
-    /// Whether the pointer belongs to the program. Shift keeps it for the
-    /// terminal.
+    /// Whether the pointer belongs to the program.
     pub fn gives_pointer(&self, mods: Mods) -> bool {
-        !mods.has(Mods::SHIFT) && self.pane.with(input::wants_clicks)
+        !self.is_kept(mods) && self.pane.with(input::wants_clicks)
+    }
+
+    /// Whether a held Shift keeps the mouse for the terminal, as it does unless the program
+    /// asked for Shift too.
+    pub fn is_kept(&self, mods: Mods) -> bool {
+        mods.has(Mods::SHIFT) && !self.pane.with(|t| t.wants_shift())
+    }
+
+    /// Whether typing hides the pointer. What the program said of it counts before what is usual.
+    pub fn hides_pointer(&self, usual: bool) -> bool {
+        self.pane.with(|t| t.hides_pointer().map_or(usual, |when| when > 1 || when == 1 && !input::wants_mouse(t)))
     }
 
     /// Sends a mouse event to the program if it wants it. Says whether what the mouse does is
@@ -462,6 +634,7 @@ impl Console {
 
     /// The terminal hears of the pointer even when the program does not, as that may ask later.
     fn send(&self, event: Mouse, mods: Mods, reported: bool) {
+        let kept = self.is_kept(mods);
         let bytes = self.pane.tell(|t| {
             let mut spot = self.spot();
             let folds = self.pane.folds(t);
@@ -471,13 +644,15 @@ impl Console {
                 (spot.y, spot.row) = (spot.y + row * self.site.cells.height as usize - spot.row * self.site.cells.height as usize, row);
             }
             let mut bytes = if reported { input::mouse(t, event, mods, spot) } else { Vec::new() };
-            bytes.extend(t.locate(event, spot, !mods.has(Mods::SHIFT)));
+            bytes.extend(t.locate(event, spot, !kept));
             bytes
         });
         if bytes.is_empty() {
             return;
         }
-        if may_be_missed(event) {
+        if may_be_missed(event) && self.pane.common().is_some() {
+            self.pane.mention(bytes);
+        } else if may_be_missed(event) {
             let _ = self.pane.offer(bytes);
         } else {
             self.pane.write(bytes);
@@ -522,26 +697,42 @@ impl Console {
         }
     }
 
-    /// How many lines to go on by while a selection is held beyond the text, more the
-    /// further away the pointer is. Those above count down from nothing.
+    /// How many cells a selection that is held beyond the text goes on by, more the further away
+    /// the pointer is.
     pub fn beyond(&self) -> i64 {
+        let (across, down) = self.steps();
+        across.abs() + down.abs()
+    }
+
+    /// The same as columns and lines. Those at the left and above count down from nothing.
+    fn steps(&self) -> (i64, i64) {
         if self.held != Some(Button::Left) || self.pane.selection.is_none() {
-            return 0;
+            return (0, 0);
         }
-        let (top, height) = (self.site.origin().1 as f64, self.site.cells.height as f64);
-        let bottom = top + height * self.size.rows as f64;
-        let lines = |away: f64| 1 + (away / height).min(FASTEST) as i64;
-        match self.pointer.1 {
-            y if y < top => -lines(top - y),
-            y if y >= bottom => lines(y - bottom),
-            _ => 0,
-        }
+        let ((left, top), cells, (columns, rows)) = (self.site.corner(), &self.site.cells, self.in_view());
+        let steps = |at: f64, from: i32, cell: i32, count: u16| {
+            let (from, cell) = (from as f64, cell as f64);
+            let to = from + cell * count as f64;
+            let steps = |away: f64| 1 + (away / cell).min(FASTEST) as i64;
+            match at {
+                at if at < from => -steps(from - at),
+                at if at >= to => steps(at - to),
+                _ => 0,
+            }
+        };
+        let (past, most) = (self.site.past.0 as i64, self.most_past().0 as i64);
+        // Columns only come into view, and lines come from the scrollback too.
+        let across = steps(self.pointer.0, left, cells.width, columns).clamp(-past, most - past);
+        (across, steps(self.pointer.1, top, cells.height, rows))
     }
 
     /// Goes on by one step. False if it is at the end, or the pointer is back.
     pub fn pull(&mut self) -> bool {
-        let lines = self.beyond();
-        let on = lines != 0 && self.pane.scroll(lines);
+        let ((across, lines), most, past) = (self.steps(), self.most_past(), self.site.past);
+        let down = (past.1 as i64 + lines).clamp(0, most.1 as i64);
+        self.site.past = ((past.0 as i64 + across) as u16, down as u16);
+        let rest = lines - (down - past.1 as i64);
+        let on = (rest != 0 && self.pane.scroll(rest)) | (self.site.past != past);
         if on {
             self.extend();
         }
@@ -654,7 +845,7 @@ impl Console {
 
     fn wheel_at(&mut self, delta: MouseScrollDelta, phase: TouchPhase, mods: Mods, now: Instant) -> bool {
         // The locator tells nothing of the wheel, so that a program with only that leaves it to us.
-        let reports = !mods.has(Mods::SHIFT) && self.pane.with(input::wants_mouse);
+        let reports = !self.is_kept(mods) && self.pane.with(input::wants_mouse);
         let key = self.pane.with(|t| input::wheel_key(t, true).zip(input::wheel_key(t, false)));
         if let Some(across) = sideways(delta) {
             // Our own text has nothing to the side.
@@ -718,7 +909,7 @@ impl Console {
     }
 
     pub fn focus(&self, focused: bool) {
-        self.pane.write(self.pane.with(|t| input::focus(t, focused)));
+        self.pane.mention(self.pane.with(|t| input::focus(t, focused)).to_vec());
     }
 }
 
@@ -881,16 +1072,201 @@ pub mod mouse {
         fn start(&self, _: &Spec, _: Size, _: Hear) -> Result<Box<dyn Source>> {
             Ok(Box::new(Line(Writer::to(Reads(self.0.clone()))?)))
         }
+        /// Of a program that others show as large as it says, in columns and rows.
+        fn join(&self, both: u64, _: Size, _: bool, hear: ori_pty::HearOn) -> Result<Box<dyn Source>> {
+            let writer = Writer::to(Reads(self.0.clone()))?;
+            let size = Size { columns: (both / 100) as u16, rows: (both % 100) as u16, width: 0, height: 0 };
+            hear(ori_pty::State { bytes: b"\x1b[?1000h\x1b[?1006h", size, blank: false, redraws: false }, writer.clone());
+            Ok(Box::new(Line(writer)))
+        }
     }
 
     /// Ten by five cells of 10 by 20 pixels, at the corner of the window.
     pub fn console(setup: &str) -> (Console, Receiver<Vec<u8>>) {
         let (sender, read) = channel();
-        let cells = Cells { size: 16.0, width: 10, height: 20, baseline: 15, light: 1, underline: 17, strike: 10 };
-        let site = Site { area: Rect { x: 0, y: 0, width: 100, height: 100 }, padding: 0, beside: 0, cells, given: None };
+        let cells = Cells { size: 16.0, width: 10, height: 20, baseline: 15, light: 1, underline: 17, under: 1, strike: 10 };
+        let site = Site { area: Rect { x: 0, y: 0, width: 100, height: 100 }, padding: 0, beside: 0, centered: false, cells, given: None, past: (0, 0) };
         let console = Console::spawn(&Nobody(sender), &Begin::from(&Spec::default()), site, Rules { scrollback: 100, ..Rules::default() }, &Arc::new(Theme::built_in()), |_| ()).unwrap();
         console.pane.tell(|t| t.advance(setup.as_bytes()));
         (console, read)
+    }
+
+    #[test]
+    fn a_pane_of_another_size_shows_the_upper_left_and_a_click_finds_its_cell() {
+        // Ten by five cells have room.
+        let edge = |x, y, width, height| Rect { x, y, width, height };
+        for (both, edges, last) in [(604, [edge(60, 0, 1, 81), edge(0, 80, 61, 1)], (6, 4)), (2009, [edge(200, 0, 0, 100), edge(0, 180, 100, 0)], (10, 5)), (1003, [edge(100, 0, 0, 61), edge(0, 60, 100, 1)], (10, 3))] {
+            let (sender, read) = channel();
+            let (one, _) = console("");
+            let spec = Spec::default();
+            let begin = Begin { left: Some(both), ..Begin::from(&spec) };
+            let mut console = Console::join(&Nobody(sender), &begin, one.site, Rules::default(), &Arc::new(Theme::built_in()), |_| ()).unwrap();
+            console.settle(one.site).unwrap();
+            assert_eq!((console.size(), console.room()), (((both / 100) as u16, (both % 100) as u16), (10, 5)));
+            assert_eq!(console.edges(one.site.area).unwrap(), edges, "{both}");
+            for (at, (column, row)) in [((35.0, 45.0), (4, 3)), ((99.0, 99.0), last)] {
+                console.moved(at, Mods::default());
+                console.clicked(Button::Left, true, Mods::default(), &mut Clipboards::default());
+                assert_eq!(sent(&console, &read), format!("^[<0;{column};{row}M"), "{both}");
+            }
+        }
+    }
+
+    /// One of 20 by 9 cells, with room for ten by five.
+    fn larger(setup: &str) -> (Console, Receiver<Vec<u8>>) {
+        let ((sender, read), (one, _)) = (channel(), console(""));
+        let spec = Spec::default();
+        let begin = Begin { left: Some(2009), ..Begin::from(&spec) };
+        let mut console = Console::join(&Nobody(sender), &begin, one.site, Rules { scrollback: 100, ..Rules::default() }, &Arc::new(Theme::built_in()), |_| ()).unwrap();
+        console.settle(one.site).unwrap();
+        console.pane.tell(|t| t.advance(setup.as_bytes()));
+        (console, read)
+    }
+
+    #[test]
+    fn the_part_in_view_goes_along_with_the_cursor() {
+        let (mut console, read) = larger("");
+        // Where the cursor goes, what is out of view then, and the cell of a click at the fourth
+        // column and the third row in view.
+        for (to, past, cell) in [
+            ("\x1b[5;10H", (0, 0), "4;3"),
+            ("\x1b[9;20H", (10, 4), "14;7"),
+            // No further than it must.
+            ("\x1b[6;15H", (10, 4), "14;7"),
+            ("\x1b[4;12H", (10, 3), "14;6"),
+            // As far as it can at the left, where lines begin.
+            ("\x1b[4;10H", (0, 3), "4;6"),
+            // While a program draws it hides the cursor, which is anywhere then.
+            ("\x1b[?25l\x1b[H", (0, 3), "4;6"),
+            ("\x1b[?25h", (0, 0), "4;3"),
+            // Large letters take two columns each.
+            ("\x1b[2;1H\x1b#6\x1b[2;8H", (6, 0), "10;3"),
+        ] {
+            console.pane.tell(|t| t.advance(to.as_bytes()));
+            let before = console.site.past;
+            assert_eq!((console.go_along(), console.site.past), (before != past, past), "{to:?}");
+            console.moved((35.0, 45.0), Mods::default());
+            console.clicked(Button::Left, true, Mods::default(), &mut Clipboards::default());
+            assert_eq!(sent(&console, &read).split("^[<0;").nth(1).unwrap(), format!("{cell}M"), "{to:?}");
+            console.clicked(Button::Left, false, Mods::default(), &mut Clipboards::default());
+            sent(&console, &read);
+            assert!(!console.go_along());
+        }
+    }
+
+    #[test]
+    fn a_part_ends_where_its_window_leads_the_size() {
+        let (mut console, _) = larger("\x1b[9;20H");
+        assert!(console.go_along());
+        let area = quad::Rect { x: 0, y: 0, width: 100, height: 100 };
+        let site = Site { area: Rect { x: 0, y: 0, width: 130, height: 110 }, padding: 3, ..console.site };
+        console.settle(Site { given: None, past: (0, 0), ..site }).unwrap();
+        // More has room now, and nothing of it lies in the padding.
+        assert_eq!((console.site.past, console.site.origin()), ((8, 4), (3 - 80, 3 - 80)));
+        assert_eq!(console.part_of(quad::Rect { width: 130, height: 110, ..area }), quad::Rect { x: 3, y: 3, width: 120, height: 100 });
+        console.settle(Site { area: Rect { x: 0, y: 0, width: 300, height: 300 }, given: None, past: (0, 0), ..site }).unwrap();
+        assert_eq!(console.site.past, (0, 0));
+        assert_eq!(console.part_of(area), area);
+    }
+
+    #[test]
+    fn all_that_was_printed_comes_into_view() {
+        let lines: String = (0..30).map(|n| format!("{n}\r\n")).collect();
+        let (mut console, _) = larger(&lines);
+        assert!(console.go_along());
+        assert_eq!(console.site.past, (0, 4));
+        // Two lines of 22 are above, and then none.
+        for (by, past) in [(-20, 2), (-2, 0), (2, 0), (100, 4)] {
+            console.pane.scroll(by);
+            console.go_along();
+            assert_eq!(console.site.past, (0, past), "{by}");
+        }
+    }
+
+    #[test]
+    fn what_is_found_comes_into_view() {
+        let printed: String = (0..30).map(|n| format!("{n}\r\n")).collect();
+        let (mut console, _) = larger(&format!("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n{:>16}\r\n{printed}{:>18}\r\n", "far", "far"));
+        let look = |console: &mut Console| {
+            console.pane.copy(crate::pane::Look { focused: true, preedit: "", blink: true, contrast: 1.0 }, Instant::now());
+            console.go_along();
+            let (here, row) = console.pane.finding.as_ref().and_then(|f| f.here().copied()).map(|h| (h, console.pane.with(|t| h.start.line - console.pane.first_line(t)))).unwrap();
+            let past = console.site.past;
+            assert!((past.0 as usize..=past.0 as usize + 7).contains(&here.start.column) && (past.1 as u64..past.1 as u64 + 5).contains(&row), "{here:?} in row {row}, {past:?}");
+            past
+        };
+        console.pane.start_finding(crate::finding::Wanted { text: "far".into(), ..Default::default() }, crate::find::Case::Smart);
+        assert_eq!(look(&mut console), (8, 3));
+        // What is printed meanwhile does not carry it off.
+        console.pane.tell(|t| t.advance(b"\x1b[H"));
+        assert_eq!(look(&mut console), (8, 3));
+        // The next is near the first line of all.
+        console.pane.finding.as_mut().unwrap().step(crate::find::Way::Older);
+        assert_eq!(look(&mut console), (8, 2));
+        assert_eq!(look(&mut console), (8, 2));
+        // And whoever scrolls on from there sees the first.
+        console.pane.scroll(-20);
+        console.go_along();
+        assert_eq!(console.site.past.1, 0);
+        // Its last lines are there again once the search is over.
+        console.pane.stop_finding();
+        console.pane.scroll(100);
+        console.pane.tell(|t| t.advance(b"\x1b[9;1H"));
+        console.go_along();
+        assert_eq!(console.site.past, (0, 4));
+    }
+
+    #[test]
+    fn what_is_left_over_beside_the_text_goes_to_both_sides_and_takes_no_cell() {
+        let (console, _) = console("");
+        for beside in [8, 14] {
+            // Down to less than there is room for at all.
+            for (width, height) in (400..421).zip(300..321).chain([(20, 30), (5, 5)]) {
+                let area = Rect { x: 50, y: 70, width, height };
+                let site = Site { area, padding: 8, beside, ..console.site };
+                let on = Site { centered: true, ..site };
+                assert_eq!(site.corner(), (58, 78));
+                assert_eq!((on.grid().columns, on.grid().rows), (site.grid().columns, site.grid().rows));
+                assert_eq!(Site { given: Some((3, 2)), ..on }.corner(), on.corner(), "another grid begins elsewhere");
+                let ((left, top), grid) = ((on.corner().0 - area.x, on.corner().1 - area.y), on.grid());
+                let (right, below) = (width as i32 - left - i32::from(grid.width), height as i32 - top - i32::from(grid.height));
+                if width < 100 {
+                    assert_eq!((left, top), (8, 8));
+                    continue;
+                }
+                assert!((0..=1).contains(&(right - left)) || left >= 8 && right == beside, "{width}: {left} and {right}");
+                assert!((0..=1).contains(&(below - top)) && top >= 8, "{height}: {top} and {below}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_selection_pulled_past_the_edge_brings_the_rest_into_view() {
+        let (mut console, _) = larger("\x1b[?1000l\x1b[1;1Habcdefghijklmnopqrst\x1b[9;1Habcdefghijklmnopqrst\x1b[1;1H");
+        console.go_along();
+        let to = |console: &mut Console, at| {
+            console.moved(at, Mods::default());
+            while console.pull() {}
+            assert!(!console.go_along());
+            console.site.past
+        };
+        console.moved((1.0, 1.0), Mods::default());
+        console.clicked(Button::Left, true, Mods::default(), &mut Clipboards::default());
+        assert_eq!(to(&mut console, (109.0, 50.0)), (10, 0));
+        assert_eq!(to(&mut console, (99.0, 109.0)), (10, 4));
+        assert_eq!(console.pane.selection.as_ref().map(|s| console.pane.with(|t| s.text(t.grid()))).unwrap().lines().last(), Some("abcdefghijklmnopqrst"));
+        assert_eq!(to(&mut console, (-1.0, -1.0)), (0, 0));
+        // It stays where the person looks until the cursor goes on.
+        assert_eq!(to(&mut console, (109.0, 50.0)), (10, 0));
+        console.clicked(Button::Left, false, Mods::default(), &mut Clipboards::default());
+        assert!(!console.go_along());
+        console.pane.tell(|t| t.advance(b"\x1b[1;2H"));
+        assert!(console.go_along() && console.site.past == (0, 0));
+        // Where all is in view there is nothing at the side to go to.
+        let (mut whole, _) = self::console("");
+        whole.clicked(Button::Left, true, Mods::default(), &mut Clipboards::default());
+        whole.moved((200.0, 50.0), Mods::default());
+        assert_eq!(whole.beyond(), 0);
     }
 
     /// What the program was sent, up to now.
@@ -1032,6 +1408,70 @@ pub mod mouse {
         console.clicked(Button::Right, true, Mods::SHIFT, &mut clipboards);
         console.wheel(MouseScrollDelta::LineDelta(0.0, 1.0), TouchPhase::Moved, Mods::default());
         assert_eq!(sent(&console, &read), "^[6;1;2;2;1&w^[7;0;2;2;1&w");
+    }
+
+    #[test]
+    fn a_program_that_asks_for_shift_has_it_only_while_it_has_the_pointer() {
+        let shift = Mods::SHIFT;
+        let click = |console: &mut Console| {
+            console.clicks = Default::default();
+            for down in [true, false] {
+                console.clicked(Button::Left, down, shift, &mut Clipboards::default());
+            }
+            console.wheel(MouseScrollDelta::LineDelta(0.0, 1.0), TouchPhase::Moved, shift);
+        };
+        let (mut console, read) = console("some text\x1b[?1000;1006h");
+        console.pointer = (12.0, 5.0);
+        click(&mut console);
+        assert!(console.is_kept(shift) && !console.is_kept(Mods::default()));
+        console.pane.tell(|t| t.advance(b"\x1b[>1s"));
+        click(&mut console);
+        // It ended without giving Shift back: the shell after it loses nothing.
+        console.pane.tell(|t| t.advance(b"\x1b[?1000l"));
+        click(&mut console);
+        console.pane.tell(|t| t.advance(b"\x1b[?1000h\x1b[>0s"));
+        click(&mut console);
+        assert_eq!(sent(&console, &read), "^[<4;2;1M^[<4;2;1m^[<68;2;1M");
+    }
+
+    #[test]
+    fn a_program_hears_how_large_window_and_screen_are_and_not_where() {
+        let (mut console, _read) = console("");
+        let mut asks = |around: Around| {
+            console.stand_in(around);
+            let told = console.pane.tell(|t| {
+                t.advance(b"\x1b[11t\x1b[13t\x1b[13;2t\x1b[14;2t\x1b[15t\x1b[19t");
+                t.take_replies()
+            });
+            String::from_utf8(told).unwrap()
+        };
+        let around = Around { iconified: false, places: None, outside: Some((810, 520)), screen: Some((1920, 1080)) };
+        assert_eq!(asks(around), "\x1b[1t\x1b[4;520;810t\x1b[5;1080;1920t\x1b[9;54;192t");
+        assert_eq!(asks(Around { outside: Some((900, 600)), screen: None, ..around }), "\x1b[1t\x1b[4;600;900t");
+    }
+
+    #[test]
+    fn a_tab_has_its_short_name_until_that_is_taken_back() {
+        let (mut console, _read) = console("");
+        console.set_title("me@here: ~/a/b".into());
+        assert_eq!(console.tab_title(), "me@here: ~/a/b");
+        assert!(console.name_tab("b") && !console.name_tab("b"));
+        assert_eq!((console.title(), console.tab_title()), ("me@here: ~/a/b", "b"));
+        assert!(console.name_tab(""));
+        assert_eq!(console.tab_title(), "me@here: ~/a/b");
+    }
+
+    #[test]
+    fn typing_hides_the_pointer_as_the_program_says_and_else_as_usual() {
+        let hides = |said: &str| [false, true].map(|usual| console(said).0.hides_pointer(usual));
+        assert_eq!(hides(""), [false, true]);
+        assert_eq!(hides("\x1b[>0p"), [false; 2]);
+        assert_eq!(hides("\x1b[>1p"), [true; 2]);
+        assert_eq!(hides("\x1b[>1p\x1b[?1000h"), [false; 2]);
+        for always in ["\x1b[>2p\x1b[?1000h", "\x1b[>3p\x1b[?1000h"] {
+            assert_eq!(hides(always), [true; 2]);
+        }
+        assert_eq!(hides("\x1b[>2p\x1b[>p"), [false, true]);
     }
 
     /// Has it glide to its end, and says at which line that is.
