@@ -14,7 +14,7 @@ pub use store::{Store, beside, expanded, home, usual_path};
 use crate::system;
 use crate::app::{App, Signal};
 use crate::bindings::When;
-use crate::commands::{act, Declared, Handler, Outcome};
+use crate::commands::{act, Declared, Gives, Handler, Outcome};
 use crate::graphics::{self, Canvas, Shows};
 use crate::keys::Chord;
 use crate::links::Reading;
@@ -34,7 +34,7 @@ use winit::event_loop::ActiveEventLoop;
 
 pub fn event() -> Event {
     let payload = Schema::default().required("settings", Kind::Text.list(), "IDs of the settings that changed.");
-    Event { id: "settings.changed".into(), help: "Sent when one or more settings change, no matter how they were changed.".into(), payload }
+    Event::new("settings.changed", "Sent when one or more settings change, no matter how they were changed.", payload)
 }
 
 impl App {
@@ -470,20 +470,22 @@ fn named(given: &Values) -> (&str, Option<&str>) {
     (text("id").unwrap_or_default(), text("profile"))
 }
 
-/// Whether secrets are kept in a setting: in the variables of the person's programs, and in the
-/// texts that their keys type, of which some are for where a password is asked for.
-pub fn is_kept(id: &str) -> bool {
-    ["shell.environment", "input.keys", "input.modes"].contains(&id)
+/// What is wrong in the settings file at `path` or in one that it includes. The words may repeat
+/// what the person wrote there, so they are only for those who may know `all`.
+pub fn told_problem(problem: &ori_config::Problem, path: &std::path::Path, all: bool) -> Value {
+    let mut told = json!({ "file": problem.file.as_deref().unwrap_or(path).to_string_lossy(), "line": problem.line, "column": problem.column });
+    if all { told["what"] = json!(problem.what) } else { told["left_out"] = json!(true) }
+    told
 }
 
-fn what_is_read(given: &Values) -> Option<Right> {
-    given.get("id").and_then(Value::as_str).is_some_and(is_kept).then_some(Right::Processes)
+/// Whether a setting is of this plugin, which the registry holds to its own name.
+pub fn is_of(plugin: &str, id: &str) -> bool {
+    id.split_once('.').is_some_and(|(owner, _)| owner == plugin)
 }
 
 /// Settings choose what the shell is, and more that would give rights.
 fn own_setting(plugin: &str, given: &Values) -> Result<(), String> {
-    let id = given.get("id").and_then(Value::as_str).unwrap_or_default();
-    if id.split_once('.').is_some_and(|(owner, _)| owner == plugin) { Ok(()) } else { Err(format!("Plugin `{plugin}` tried to change a setting that is not its own. A plugin can only change its own settings.")) }
+    if is_of(plugin, named(given).0) { Ok(()) } else { Err(format!("Plugin `{plugin}` tried to change a setting that is not its own. A plugin can only change its own settings.")) }
 }
 
 fn unsaved(_: &str, _: &Values) -> Result<(), String> {
@@ -559,20 +561,14 @@ pub fn commands() -> Vec<Declared> {
         act("settings.get", "Returns the current value of one setting", "Settings", Effect::Reads, read(id()), |app, _, _, given| {
             let (id, profile) = named(given);
             Ok(app.settings.file.get(app.setting(id)?, profile).clone().into())
-        }).needs_for(what_is_read),
+        }).gives(Gives::Setting),
         act("settings.set", "Changes one setting and saves it to the settings file", "Settings", Effect::Risks, one().required("value", Kind::Any, "Value to set."), |app, _, _, given| app.set(given, Some(given["value"].clone()))).guarded(own_setting),
         act("settings.reset", "Removes one setting from the settings file and restores its default", "Settings", Effect::Risks, one(), |app, _, _, given| app.set(given, None)).guarded(own_setting),
         act("settings.file", "Returns the path of the settings file, its profiles, and any errors", "Settings", Effect::Reads, none(), |app, _, _, _| {
             let (store, all) = (&app.settings, app.tells_all());
-            let one = |p: &ori_config::Problem| {
-                let mut told = json!({ "file": p.file.as_ref().unwrap_or(&store.path).to_string_lossy(), "line": p.line, "column": p.column });
-                // It may repeat what the person wrote there.
-                if all { told["what"] = json!(p.what) } else { told["left_out"] = json!(true) }
-                told
-            };
-            let problems: Vec<_> = store.problems.iter().map(one).collect();
+            let problems: Vec<_> = store.problems.iter().map(|p| told_problem(p, &store.path, all)).collect();
             Ok(json!({ "path": store.path.to_string_lossy(), "exists": store.path.exists(), "profiles": store.profiles().collect::<Vec<_>>(), "problems": problems }).into())
-        }).unlisted(),
+        }).unlisted().leaves_out(),
         act("settings.defaults", "Returns a full example settings file with all defaults and explanations", "Settings", Effect::Reads, none(), |app, _, _, _| Ok(json!(ori_config::print(&app.registry)).into())).unlisted(),
     ]
 }

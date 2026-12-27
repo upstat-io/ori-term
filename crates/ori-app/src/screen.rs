@@ -899,15 +899,16 @@ impl Screen {
         })
     }
 
-    /// The same for somebody who may not know what is in some settings.
-    pub fn state_but(&self, kept: impl Fn(&str) -> bool) -> Value {
+    /// The same for somebody who may not know what is in the secret ones.
+    pub fn state_for_others(&self) -> Value {
         let mut state = self.state();
-        for row in state["rows"].as_array_mut().into_iter().flatten().filter(|r| r["id"].as_str().is_some_and(&kept)) {
+        let is_secret = |i: usize| self.facts.entries[i].setting.secret;
+        for row in state["rows"].as_array_mut().into_iter().flatten().filter(|r| r["number"].as_u64().is_some_and(|i| is_secret(i as usize))) {
             row["value"] = Value::Null;
             row["left_out"] = json!(true);
         }
         // What is wrong with it may repeat what was typed.
-        if self.edit.as_ref().is_some_and(|e| kept(&self.facts.entries[e.entry].setting.id)) {
+        if self.edit.as_ref().is_some_and(|e| is_secret(e.entry)) {
             state["editing"] = Value::Null;
             state["problem"] = Value::Null;
             state["left_out"] = json!(true);
@@ -1261,8 +1262,7 @@ mod tests {
         s.click(Spot::Half(true));
         s.click(Spot::Item(i, 0));
         assert!(s.screen.state()["editing"].as_str().unwrap().contains("no-secret"));
-        assert_eq!(s.screen.state_but(|_| false), s.screen.state(), "whoever may know has all of it");
-        let told = s.screen.state_but(|id| id == "input.keys");
+        let told = s.screen.state_for_others();
         assert!(!told.to_string().contains("no-secret"), "{told}");
         let row = |id: &str| told["rows"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
         assert_eq!((&row("input.keys")["left_out"], &told["left_out"]), (&json!(true), &json!(true)));

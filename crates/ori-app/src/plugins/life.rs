@@ -8,10 +8,10 @@ use crate::features;
 use crate::manifest::{self, Manifest, Promise, Stamp};
 use crate::settings::Store;
 use anyhow::{Context, Result, bail};
-use ori_core::{Command, Effect, Owner, Registry, Right};
+use ori_core::{Command, Effect, Id, Owner, Registry, Right, Values};
 use ori_lua::{Limits, Plugin, Spec};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -79,7 +79,7 @@ impl App {
             self.settings.refresh(&self.registry);
         }
         let promised = promises.iter().flat_map(|m| &m.commands).map(|c| c.id.clone()).collect();
-        let entry = Entry { run, plugin, source, listens: BTreeSet::new(), log: VecDeque::new(), done, loaded: false, fresh, early, promised, queue: Vec::new(), marks: HashMap::new(), busy: None, shows: Vec::new(), flags: Vec::new(), modes: Vec::new(), last, next: None };
+        let entry = Entry { run, plugin, source, listens: BTreeSet::new(), log: VecDeque::new(), done, loaded: false, fresh, early, promised, queue: Vec::new(), marks: HashMap::new(), busy: None, held: BTreeMap::new(), last, next: None };
         self.plugins.entries.insert(name.into(), entry);
         Ok(())
     }
@@ -124,9 +124,15 @@ impl App {
     /// Takes away all that a plugin added and placed.
     fn clear_of(&mut self, name: &str) {
         drop(self.registry.take_owner(&Owner::Plugin(name.into())));
-        self.leave_mode_of(name);
-        self.change_views(name, &[]);
-        self.change_flags(name, &[]);
+        self.place(name, &BTreeMap::new());
+    }
+
+    /// Puts what a plugin asked for while it was loading in the place of all that it had placed.
+    fn place(&mut self, name: &str, held: &BTreeMap<Id, Vec<Values>>) {
+        let all: Vec<_> = self.registry.commands().filter_map(|(_, c)| Some((held.get(&c.id), c.handler.traits().with_code?))).collect();
+        for (calls, place) in all {
+            place(self, name, calls.map_or(&[], Vec::as_slice));
+        }
     }
 
     /// Has those plugins run that the settings name, as their files are now.
@@ -308,14 +314,11 @@ impl App {
                     Some(last) => last.marks.clone(),
                     None => self.consoles.iter().map(|(content, c)| (*content, c.pane.with(|t| c.turn.now(t)))).collect(),
                 };
-                let (fresh, shows, flags, modes) = (std::mem::take(&mut entry.fresh), std::mem::take(&mut entry.shows), std::mem::take(&mut entry.flags), std::mem::take(&mut entry.modes));
+                let (fresh, held) = (std::mem::take(&mut entry.fresh), std::mem::take(&mut entry.held));
                 drop(self.registry.take_owner(&Owner::Plugin(name.into())));
                 self.registry.take_in(fresh);
                 self.plugins.failed.remove(name);
-                self.leave_mode_of(name);
-                self.change_views(name, &shows);
-                self.change_flags(name, &flags);
-                self.enter_mode_of(name, &modes);
+                self.place(name, &held);
             }
             Err(why) => {
                 let source = entry.source.clone();
@@ -344,7 +347,7 @@ impl App {
         self.follow_plugins();
         for queued in queue {
             match (queued, &result) {
-                (Queued::Event(id, payload), Ok(())) => self.plugins.emit_to(name, &id, &payload),
+                (Queued::Event(id, payload), Ok(())) => self.plugins.emit_to(&self.registry, name, &id, &payload),
                 (Queued::Event(..), Err(_)) => {}
                 (Queued::Command(id, arguments, from, done), Ok(())) => self.ask_plugin(name, &id, arguments, from.as_deref(), done),
                 (Queued::Command(.., done), Err(why)) => done(Err(why.clone())),

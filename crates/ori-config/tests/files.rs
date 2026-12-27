@@ -16,7 +16,7 @@ fn registry() -> Registry<()> {
         ("shell.directory", SettingScope::Profile, Kind::Path.optional(), Value::Null),
         ("input.keys", SettingScope::Global, Kind::Map { of: Box::new(Kind::Any) }, json!({})),
     ] {
-        let setting = Setting { id: id.into(), title: id.into(), help: "What it is for, in more words than one line of a file should have, so that it goes on in the next.".into(), docs: String::new(), page: "Test".into(), scope, kind, default, unit: String::new(), options: Vec::new(), also: String::new(), systems: Vec::new(), later: None };
+        let setting = Setting { id: id.into(), title: id.into(), help: "What it is for, in more words than one line of a file should have, so that it goes on in the next.".into(), docs: String::new(), page: "Test".into(), scope, kind, default, unit: String::new(), options: Vec::new(), also: String::new(), systems: Vec::new(), later: None, secret: false };
         registry.add_setting(&Owner::App, setting).unwrap();
     }
     registry

@@ -387,7 +387,7 @@ const ASKS: &str = "host.asks";
 
 pub fn events() -> Vec<Event> {
     let of = || Schema::default().required("host", Kind::Text, "Name of the remote host.");
-    let event = |id: &str, help: &str, payload| Event { id: id.into(), help: help.into(), payload };
+    let event = Event::new;
     vec![
         event(JOINED, "Sent when a remote host connects and panes can run on it.", of()),
         event(LOST, "Sent when the connection to a remote host is lost or fails.", of().required("why", Kind::Text, "Cause of the failure, as reported by ssh.")),

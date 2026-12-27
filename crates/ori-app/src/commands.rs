@@ -32,6 +32,16 @@ pub enum Ends {
     App,
 }
 
+/// What a command answers with, if one of its arguments names that. Then it takes what the
+/// declaration of the named one says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gives {
+    /// The next event of the kind in `event`.
+    Event,
+    /// The value of the setting in `id`.
+    Setting,
+}
+
 /// What else there is to say about a command. It stands where the command is declared, so
 /// that whoever goes by it knows no command by name.
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +50,7 @@ pub struct Traits {
     pub rights: &'static [Right],
     /// What it needs beyond that, judged by what it is given.
     pub further: fn(&Values) -> Option<Right>,
+    pub gives: Option<Gives>,
     /// Refuses what the plugin of this name may not do, whatever its rights.
     pub guard: fn(&str, &Values) -> Result<(), String>,
     pub ends: Option<Ends>,
@@ -51,11 +62,16 @@ pub struct Traits {
     pub anywhere: bool,
     /// Its answer has passwords in it that are left out for those who may not start programs.
     pub leaves_out: bool,
+    /// What it places comes with the code of the plugin that asks for it: while that loads, calls
+    /// are held back. This puts them in the place of all that the plugin had placed before.
+    pub with_code: Option<fn(&mut App, &str, &[Values])>,
+    /// The command whose calls it takes back, those too that are still held.
+    pub undoes: Option<&'static str>,
 }
 
 impl Default for Traits {
     fn default() -> Self {
-        Self { rights: &[], further: |_| None, guard: |_, _| Ok(()), ends: None, keeps_overlay: false, unlisted: false, anywhere: false, leaves_out: false }
+        Self { rights: &[], further: |_| None, gives: None, guard: |_, _| Ok(()), ends: None, keeps_overlay: false, unlisted: false, anywhere: false, leaves_out: false, with_code: None, undoes: None }
     }
 }
 
@@ -84,6 +100,18 @@ impl Declared {
 
     pub fn needs_for(self, further: fn(&Values) -> Option<Right>) -> Self {
         self.with(|t| t.further = further)
+    }
+
+    pub fn gives(self, what: Gives) -> Self {
+        self.with(|t| t.gives = Some(what))
+    }
+
+    pub fn comes_with_code(self, place: fn(&mut App, &str, &[Values])) -> Self {
+        self.with(|t| t.with_code = Some(place))
+    }
+
+    pub fn undoes(self, command: &'static str) -> Self {
+        self.with(|t| t.undoes = Some(command))
     }
 
     pub fn guarded(self, guard: fn(&str, &Values) -> Result<(), String>) -> Self {

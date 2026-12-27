@@ -31,8 +31,8 @@ fn most(level: usize) -> Option<Effect> {
 
 /// The leave that a call takes. What a plugin has to be allowed beyond seeing the screens is not
 /// given to somebody who may only read either, and some calls need it only for what they ask.
-fn takes(command: &Command<Handler>, given: &Values) -> Effect {
-    let more = plugins::needed(&command.handler.traits(), given).any(|r| r != Right::Screens);
+fn takes(registry: &Registry<Handler>, command: &Command<Handler>, given: &Values) -> Effect {
+    let more = plugins::needed(registry, &command.handler.traits(), given, None).any(|r| r != Right::Screens);
     if command.effect == Effect::Reads && more { Effect::Risks } else { command.effect }
 }
 
@@ -46,6 +46,11 @@ fn held_to(call: &Call) -> usize {
     call.most.as_deref().map_or(LEVELS.len() - 1, |most| LEVELS.iter().position(|l| *l == most).unwrap_or(1))
 }
 
+/// What this word allows, if it is one of the levels and allows anything.
+pub fn allowing(word: &str) -> Option<Effect> {
+    most(LEVELS.iter().position(|l| *l == word)?)
+}
+
 /// The word that holds a call to this and no more, or none if that is everything.
 pub fn holding(effect: Effect) -> Option<Box<str>> {
     (0..LEVELS.len() - 1).find(|l| most(*l) == Some(effect)).map(|l| LEVELS[l].into())
@@ -53,13 +58,26 @@ pub fn holding(effect: Effect) -> Option<Box<str>> {
 
 /// Whether an app that cannot be told what a call is held to might answer with passwords.
 pub fn gives_away(registry: &Registry<Handler>, call: &Call) -> bool {
-    registry.command(&call.command).is_ok_and(|c| c.handler.traits().leaves_out || takes(c, &call.arguments) > c.effect)
+    registry.command(&call.command).is_ok_and(|c| c.handler.traits().leaves_out || takes(registry, c, &call.arguments) > c.effect)
+}
+
+/// Takes out of the state of all windows what may repeat a secret setting, for an app that cannot be
+/// told what a call is held to. Refusing the call would leave most callers with nothing.
+pub fn without_settings(windows: &mut Value) {
+    for window in windows.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+        let screen = window.get_mut("overlay").filter(|o| o.get("settings").is_some());
+        let open = screen.map(|o| *o = json!({ "left_out": true })).is_some();
+        let wrong = window.get_mut("problem").filter(|p| !p.is_null()).map(Value::take).is_some();
+        if open || wrong {
+            window.insert("left_out".into(), json!(true));
+        }
+    }
 }
 
 /// What a call does, or why a caller with this leave may not have it done.
 fn permitted(registry: &Registry<Handler>, now: usize, call: &Call) -> Result<Effect, String> {
     // What is wrong with a call that names nothing is told when it runs.
-    let effect = registry.command(&call.command).map_or(Effect::Reads, |c| takes(c, &call.arguments));
+    let effect = registry.command(&call.command).map_or(Effect::Reads, |c| takes(registry, c, &call.arguments));
     if most(now) < Some(effect) {
         return Err(format!("The call {} was refused because external programs are {}. Change this on the settings screen under permissions.", call.command, if now == 0 { "not allowed access" } else { ["", "only allowed to read", "only allowed to read and move things"][now] }));
     }
@@ -279,12 +297,12 @@ mod tests {
         let registry = crate::commands::registry();
         for (_, command) in registry.commands() {
             // What it says of itself is what a client is shown, so it says no less than it takes.
-            assert_eq!(takes(command, &Values::new()), command.effect, "{}", command.id);
-            if plugins::needed(&command.handler.traits(), &Values::new()).any(|r| r == Right::Files) {
+            assert_eq!(takes(&registry, command, &Values::new()), command.effect, "{}", command.id);
+            if plugins::needed(&registry, &command.handler.traits(), &Values::new(), None).any(|r| r == Right::Files) {
                 assert_eq!(command.effect, Effect::Risks, "{} reaches files", command.id);
             }
         }
-        let get = |id: &str| takes(registry.command("settings.get").unwrap(), &Values::from_iter([("id".into(), json!(id))]));
+        let get = |id: &str| takes(&registry, registry.command("settings.get").unwrap(), &Values::from_iter([("id".into(), json!(id))]));
         assert_eq!(get("text.size"), Effect::Reads);
         // Passwords stand in these.
         for id in ["shell.environment", "input.keys", "input.modes"] {
@@ -321,6 +339,10 @@ mod tests {
         for command in marked {
             let answer = |all: bool| match command.id.as_str() {
                 "keys.list" => keys.iter().map(|b| crate::modes::told(&registry, b, all)).collect::<Value>().to_string(),
+                "settings.file" => {
+                    let problem = ori_config::Problem { file: None, line: 3, column: 1, what: "value \"no-secret\" is the wrong type".into() };
+                    crate::settings::told_problem(&problem, std::path::Path::new("ori-term.toml"), all).to_string()
+                }
                 other => panic!("{other} says that it leaves something out, and nobody looks whether it does"),
             };
             for (leave, level) in LEVELS.iter().enumerate() {
@@ -339,6 +361,8 @@ mod tests {
             assert_eq!(most(held(holding(effect).as_deref())), Some(effect));
         }
         assert_eq!(holding(Effect::Risks), None, "nothing is said that an older app would not know");
+        assert_eq!(["reading", "arranging", "everything"].map(allowing), [Some(Effect::Reads), Some(Effect::Arranges), Some(Effect::Risks)]);
+        assert_eq!(["nothing", "", "all"].map(allowing), [None; 3]);
         let registry = crate::commands::registry();
         let secret = call("settings.get", json!({ "id": "input.keys" }));
         // An older app is not asked for these on behalf of somebody with less leave.

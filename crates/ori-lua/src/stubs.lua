@@ -19,7 +19,9 @@ function ori.command(spec) end
 ---name that does not match an existing ID creates a new page or heading.
 ---`unit` sets the unit shown after a number. `options` sets the name and help text for each
 ---choice value. `also` lists extra words for finding the setting in search.
----@param spec { id: string, title?: string, help?: string, page?: string, scope?: "global"|"profile", kind: string|table, default: any, unit?: string, options?: { word: string, title: string, help?: string }[], also?: string }
+---`secret` marks a setting that holds a password or similar value. Only the plugin itself,
+---other plugins with `processes` permission, and scripts with full access can read it.
+---@param spec { id: string, title?: string, help?: string, page?: string, scope?: "global"|"profile", kind: string|table, default: any, unit?: string, options?: { word: string, title: string, help?: string }[], also?: string, secret?: boolean }
 function ori.setting(spec) end
 
 ---Adds a plugin event that other plugins and scripts can listen for.

@@ -2,7 +2,7 @@
 
 ## Vulnerability reporting
 
-Report a vulnerability through GitHub's private form below, not in a public issue. Only the maintainers of ori-term can read the report. It helps to include the version from `ori-term --version`, the operating system, and what a program must print or do.
+Report a vulnerability through GitHub's private form below, not in a public issue. Only the maintainers of Oriterm can read the report. It helps to include the version from `ori-term --version`, the operating system, and what a program must print or do.
 
 [Private vulnerability report form](https://github.com/upstat-io/ori-term/security/advisories/new)
 

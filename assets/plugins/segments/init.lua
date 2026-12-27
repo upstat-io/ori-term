@@ -42,8 +42,13 @@ local function ask(window, directory)
     end)
 end
 
-local function branch()
+local function every()
     for window, directory in pairs(places()) do ask(window, directory) end
+end
+
+-- Asking where all panes are costs something each time, so only whoever shows the branch pays it.
+local function branch()
+    if wants().branch then every() end
 end
 
 -- A command that ended may have changed it, and so may going somewhere else.
@@ -58,7 +63,8 @@ ori.on("settings.changed", function(e)
     for _, id in ipairs(e.settings) do
         if id:match("^segments%.") then
             clock()
-            return branch()
+            -- One that is no longer wanted has to go from where it stands.
+            return every()
         end
     end
 end)

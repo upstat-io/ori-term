@@ -15,7 +15,7 @@ use crate::theme::{Found, Theme};
 use crate::tmux::Line;
 use anyhow::Result;
 use ori_daemon::state_of;
-use ori_pty::{give_back, Clears, Full, HearOn, Host, Sink, Source, Spec, State, Writer};
+use ori_pty::{give_back, Clears, Full, HearOn, Host, Question, Sink, Source, Spec, State, Writer};
 use ori_tmux::{Link, Talk};
 use ori_render::folds::Folds;
 use ori_render::screen::{Cursor, CursorLook, Screen, View};
@@ -1162,8 +1162,8 @@ impl Pane {
     }
 
     /// The same for those that cannot wait. None if there was no answer in time.
-    pub fn running_within(&self, limit: Duration) -> Option<Option<String>> {
-        self.source.running_within(limit).ok()
+    pub fn running_within(&self, question: &Question) -> Option<Option<String>> {
+        self.source.running_within(question).ok()
     }
 
     /// Whether a line is read there that does not show while it is typed. None if nobody can tell.

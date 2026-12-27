@@ -111,6 +111,17 @@ fn declared_commands_run_with_arguments_and_values_survive_the_way() {
     assert!(s.run("clock.loop", json!({})).unwrap_err().contains("containing itself"));
 }
 
+/// One who writes it must not believe that a password is kept from others when it is not.
+#[test]
+fn a_setting_that_a_plugin_calls_secret_is_declared_so() {
+    let with = |more: &str| format!("ori.setting{{ id = 'clock.token', kind = 'text', default = ''{more} }}");
+    for (more, secret) in [(", secret = true", true), (", secret = false", false), ("", false)] {
+        let declared = Stage::new(&with(more)).next();
+        assert!(declared.contains(&format!("secret: {secret}")), "{more}: {declared}");
+    }
+    assert!(Stage::with(&with(", secret = 'yes'"), &[], Value::Null).is_err());
+}
+
 #[test]
 fn events_reach_every_handler_and_one_that_fails_stops_no_other() {
     let s = Stage::new(
@@ -206,7 +217,7 @@ fn stubs_name_every_command_with_its_arguments() {
     let mut r = Registry::default();
     let arguments = Schema::default().required("name", Kind::Text, "What to call it").with_default("side", Kind::choice(&["left", "right"]), "left", "");
     r.add_command(&Owner::App, Command { id: "tab.rename".into(), title: "Rename the tab".into(), category: "Tabs".into(), effect: Effect::Arranges, arguments, handler: () }).unwrap();
-    r.add_event(&Owner::App, Event { id: "tab.opened".into(), help: "A tab opened".into(), payload: Schema::default().required("id", Kind::Integer { min: 0, max: 9 }, "") }).unwrap();
+    r.add_event(&Owner::App, Event::new("tab.opened", "A tab opened", Schema::default().required("id", Kind::Integer { min: 0, max: 9 }, ""))).unwrap();
     let stubs = ori_lua::stubs(&r);
     for line in ["ori.tab = {}", "---@param arguments { name: string, side?: \"left\"|\"right\" }", "function ori.tab.rename(arguments) end", "---@overload fun(event: \"tab.opened\", run: fun(payload: { id: integer })): fun()"] {
         assert!(stubs.lines().any(|l| l == line), "{line}\n{stubs}");

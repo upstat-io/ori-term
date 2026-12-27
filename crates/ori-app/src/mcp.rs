@@ -32,7 +32,11 @@ fn ask(call: &Call, mut say: impl FnMut(&Call) -> Result<Answer>) -> Result<Answ
     if outside::gives_away(&commands::declared(PARTS), call) {
         bail!("Call was not made: the running app is older than this program and cannot omit possible passwords. Restart the app and try again.");
     }
-    say(&Call { most: None, ..call.clone() })
+    let mut answer = say(&Call { most: None, ..call.clone() })?;
+    if let ("app.state", Answer::Result(windows)) = (call.command.as_str(), &mut answer) {
+        outside::without_settings(windows);
+    }
+    Ok(answer)
 }
 
 impl Terminal for Running {
@@ -58,9 +62,7 @@ pub fn run(arguments: &[String]) -> Result<()> {
     while let Some(word) = arguments.next() {
         match (word, arguments.next()) {
             ("--to", Some(socket)) => path = Some(PathBuf::from(socket)),
-            ("--allow", Some("reading")) => most = Effect::Reads,
-            ("--allow", Some("arranging")) => most = Effect::Arranges,
-            ("--allow", Some("everything")) => most = Effect::Risks,
+            ("--allow", Some(word)) => most = outside::allowing(word).context(USAGE)?,
             _ => bail!(USAGE),
         }
     }
@@ -89,7 +91,7 @@ mod tests {
             for (command, given) in [("app.state", json!({})), ("settings.get", json!({ "id": "text.size" }))] {
                 assert_eq!(older(command, given, effect), (vec![limit(word), None], Ok(Answer::Result(json!("done")))), "{command}");
             }
-            for (command, given) in [("keys.list", json!({})), ("settings.get", json!({ "id": "input.keys" })), ("settings.get", json!({ "id": "shell.environment" }))] {
+            for (command, given) in [("keys.list", json!({})), ("settings.file", json!({})), ("settings.get", json!({ "id": "input.keys" })), ("settings.get", json!({ "id": "shell.environment" }))] {
                 let (heard, answer) = older(command, given, effect);
                 assert_eq!(heard, [limit(word)], "{command} is not asked for a second time");
                 assert!(answer.unwrap_err().contains("older than this program"), "{command}");
@@ -97,5 +99,21 @@ mod tests {
         }
         // Whoever may do everything has no limit to tell of.
         assert_eq!(older("keys.list", json!({}), Effect::Risks), (vec![None], Ok(Answer::Result(json!("done")))));
+    }
+
+    #[test]
+    fn what_an_older_app_says_of_its_windows_repeats_no_setting_to_who_may_only_read() {
+        let windows = json!([
+            { "id": 1, "problem": "line 3: value no-secret", "overlay": { "settings": { "value": "no-secret" } } },
+            { "id": 2, "problem": null, "overlay": { "id": "mine.list", "rows": ["one"] } },
+        ]);
+        let told = |most: Effect| {
+            let call = Call { command: "app.state".into(), arguments: Values::new(), window: None, most: outside::holding(most) };
+            let unheard = Answer::Error("The message could not be read as a call: unknown field `most`, expected one of `command`, `arguments`, `window` at line 1 column 9.".into());
+            ask(&call, |call| Ok(if call.most.is_some() { unheard.clone() } else { Answer::Result(windows.clone()) })).unwrap()
+        };
+        let less = json!([{ "id": 1, "problem": null, "overlay": { "left_out": true }, "left_out": true }, windows[1]]);
+        assert_eq!([Effect::Reads, Effect::Arranges].map(told), [Answer::Result(less.clone()), Answer::Result(less)]);
+        assert_eq!(told(Effect::Risks), Answer::Result(windows.clone()));
     }
 }

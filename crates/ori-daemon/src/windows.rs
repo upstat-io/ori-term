@@ -168,14 +168,16 @@ pub fn word(bytes: &[u8]) -> OsString {
 
 /// Starts the daemon without a console. Where a whole group of processes is ended together, as
 /// after a login from another machine, it leaves the group if it may.
+///
+/// It gets no process group of its own: the first process of one ignores Ctrl+C, and so would
+/// all shells that it starts, and their programs.
 pub fn spawn(mut command: Command) -> std::io::Result<Child> {
     const DETACHED: u32 = 0x8;
-    const OWN_GROUP: u32 = 0x200;
     const AWAY: u32 = 0x0100_0000;
     const NOT_ALLOWED: i32 = 5;
     keep_own_streams();
-    match command.creation_flags(DETACHED | OWN_GROUP | AWAY).spawn() {
-        Err(why) if why.raw_os_error() == Some(NOT_ALLOWED) => command.creation_flags(DETACHED | OWN_GROUP).spawn(),
+    match command.creation_flags(DETACHED | AWAY).spawn() {
+        Err(why) if why.raw_os_error() == Some(NOT_ALLOWED) => command.creation_flags(DETACHED).spawn(),
         other => other,
     }
 }

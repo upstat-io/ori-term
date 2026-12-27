@@ -768,12 +768,11 @@ impl Window {
         }
     }
 
-    /// `all` as it is for what is open over it.
-    pub fn state(&self, window: &ori_mux::Window, consoles: &Consoles, asleep: &std::collections::HashMap<ori_mux::ContentId, crate::restore::Was>, together: &std::collections::BTreeSet<ori_mux::ContentId>, all: bool) -> Value {
+    pub fn state(&self, window: &ori_mux::Window, consoles: &Consoles, asleep: &std::collections::HashMap<ori_mux::ContentId, crate::restore::Was>, together: &std::collections::BTreeSet<ori_mux::ContentId>, tells: &crate::console::Tells) -> Value {
         let size = self.size;
         let rect = |x: i32, y: i32, width: i32, height: i32| json!({ "x": x, "y": y, "width": width, "height": height });
         let pane = |tab: &Tab, pane: &ori_mux::Pane| {
-            let mut state = consoles.get(&pane.content).map_or_else(|| json!(asleep.get(&pane.content)), |c| c.state());
+            let mut state = consoles.get(&pane.content).map_or_else(|| json!(asleep.get(&pane.content)), |c| c.state(tells));
             state["asleep"] = json!(asleep.contains_key(&pane.content));
             state["id"] = json!(pane.id.0);
             state["focused"] = json!(pane.id == tab.focused());
@@ -791,7 +790,7 @@ impl Window {
             "id": self.id.0, "title": self.entitled, "focused": self.focused, "marked": self.mark.map(quad_rect).or_else(|| self.area(Area::Tab(self.held?))).map(|m| [m.x, m.y, m.width, m.height]), "frames": self.frames, "on_gpu": matches!(self.canvas, Some(Canvas::Gpu(_))), "scale": self.handle.scale_factor(), "font_size": self.font_size,
             "position": self.handle.outer_position().ok().map(|p| [p.x, p.y]), "width": size.width, "height": size.height, "cell": { "width": self.cells.width, "height": self.cells.height },
             "pointer_hidden": self.vanished,
-            "overlay": self.overlay.as_ref().map(|o| o.state(all)),
+            "overlay": self.overlay.as_ref().map(|o| o.state(tells.all)),
             "pictured": self.picture.pictured.map(|t| t.0),
             "tabs": window.tabs().iter().map(tab).collect::<Vec<_>>(),
             "dividers": self.layout.dividers.iter().map(|d| rect(d.rect.x, d.rect.y, d.rect.width as i32, d.rect.height as i32)).collect::<Vec<_>>(),

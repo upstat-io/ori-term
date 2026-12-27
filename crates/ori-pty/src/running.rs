@@ -1,6 +1,43 @@
 //! What runs on a terminal besides a shell that waits for a command, for asking before
 //! it is ended.
 
+#[cfg(windows)]
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The number of a process, that of its parent, and its name.
+#[cfg(any(windows, test))]
+type Process = (u32, u32, String);
+
+/// Asks what runs, on one terminal or on several, for somebody who does not wait longer than this
+/// for all of them together. Windows can only list every process there is, and does so once for
+/// each question.
+#[derive(Debug, Clone)]
+pub struct Question {
+    until: Instant,
+    #[cfg(windows)]
+    all: Arc<OnceLock<Option<Vec<Process>>>>,
+}
+
+impl Question {
+    pub fn within(limit: Duration) -> Self {
+        Self {
+            until: Instant::now() + limit,
+            #[cfg(windows)]
+            all: Arc::default(),
+        }
+    }
+
+    pub fn left(&self) -> Duration {
+        self.until.saturating_duration_since(Instant::now())
+    }
+
+    #[cfg(windows)]
+    fn processes(&self) -> Option<&[Process]> {
+        self.all.get_or_init(processes).as_deref()
+    }
+}
+
 const SHELLS: [&str; 17] = ["sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "csh", "tcsh", "nu", "elvish", "xonsh", "ion", "pwsh", "powershell", "cmd"];
 
 /// The name of a program, of the path or the name it was started by. Login shells have
@@ -21,7 +58,7 @@ fn at_work(name: &str, arguments: &[String], first: bool) -> Option<String> {
 
 /// What is in the foreground, where `first` is what the terminal was opened for.
 #[cfg(unix)]
-pub fn on(first: Option<u32>, foreground: u32) -> Option<String> {
+pub fn on(first: Option<u32>, foreground: u32, _: &Question) -> Option<String> {
     let arguments = arguments(foreground)?;
     at_work(arguments.first()?, &arguments, first == Some(foreground))
 }
@@ -56,26 +93,25 @@ fn arguments(_: u32) -> Option<Vec<String>> {
     None
 }
 
-/// The name of what a program started last, of all processes with their number, their
-/// parent's and their name. Only children count: numbers are used again there, so the
-/// parents of parents can be a ring.
+/// The name of what a program started last, of all processes. Only children count: numbers are
+/// used again there, so the parents of parents can be a ring.
 #[cfg(any(windows, test))]
-fn started_by(first: u32, all: impl Iterator<Item = (u32, u32, String)>) -> Option<String> {
+fn started_by(first: u32, all: &[Process]) -> Option<String> {
     let (mut own, mut child) = (None, None);
     for (number, parent, name) in all {
-        if number == first {
+        if *number == first {
             own = Some(name);
-        } else if parent == first && !name.eq_ignore_ascii_case("conhost.exe") {
+        } else if *parent == first && !name.eq_ignore_ascii_case("conhost.exe") {
             child = Some(name);
         }
     }
-    child.map(|name| stem(&name).to_string()).or_else(|| at_work(&own?, &[], true))
+    child.map(|name| stem(name).to_string()).or_else(|| at_work(own?, &[], true))
 }
 
 /// The names of a process and of all that descend from it, as told by all processes there are.
 /// Empty if it is not among them.
 #[cfg(any(windows, test))]
-fn descent(first: u32, all: &[(u32, u32, String)]) -> Vec<String> {
+fn descent(first: u32, all: &[Process]) -> Vec<String> {
     let (mut names, mut left, mut seen) = (Vec::new(), vec![first], std::collections::BTreeSet::from([first]));
     while let Some(next) = left.pop() {
         match all.iter().find(|(number, ..)| *number == next) {
@@ -104,13 +140,12 @@ pub fn family(_: u32) -> Vec<String> {
 /// Windows has no foreground: whatever the first program has started and still runs is
 /// taken for it, the latest if there are several.
 #[cfg(windows)]
-pub fn on(first: Option<u32>, _: u32) -> Option<String> {
-    started_by(first?, processes()?.into_iter())
+pub fn on(first: Option<u32>, _: u32, question: &Question) -> Option<String> {
+    started_by(first?, question.processes()?)
 }
 
-/// All processes with their number, their parent's and their name.
 #[cfg(windows)]
-fn processes() -> Option<Vec<(u32, u32, String)>> {
+fn processes() -> Option<Vec<Process>> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
     // SAFETY: no pointers are passed.
@@ -159,7 +194,7 @@ mod tests {
 
     #[test]
     fn processes_whose_parents_are_a_ring_are_no_trouble() {
-        let of = |all: &[(u32, u32, &str)]| started_by(1, all.iter().map(|(n, p, name)| (*n, *p, name.to_string())));
+        let of = |all: &[(u32, u32, &str)]| started_by(1, &all.iter().map(|(n, p, name)| (*n, *p, name.to_string())).collect::<Vec<_>>());
         assert_eq!(of(&[(1, 3, "cmd.exe"), (2, 1, "python.exe"), (3, 2, "node.exe")]).as_deref(), Some("python"));
         // One that is its own parent, and one that lost its shell.
         assert_eq!(of(&[(1, 1, "cmd.exe"), (5, 1, "conhost.exe")]), None);
@@ -194,8 +229,14 @@ mod tests {
         assert!(BufReader::new(shell.stdout.take().unwrap()).lines().any(|line| line.unwrap().contains("inner")));
         assert_eq!(super::family(shell.id()), ["cmd", "powershell", "cmd"]);
         assert_eq!(super::family(u32::MAX), [""; 0]);
+        let question = super::Question::within(std::time::Duration::ZERO);
+        let runs = || super::on(Some(shell.id()), 0, &question);
+        assert_eq!(runs().as_deref(), Some("powershell"));
         drop(input);
+        // One question has one answer, however many terminals it is about.
+        assert_eq!(runs().as_deref(), Some("powershell"));
         shell.wait().unwrap();
+        assert_eq!(super::on(Some(shell.id()), 0, &question).as_deref(), Some("powershell"));
     }
 
     #[cfg(unix)]
@@ -206,7 +247,8 @@ mod tests {
         use std::io::{Read, Write};
         child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
         child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
-        assert_eq!(super::on(None, child.id()).as_deref(), Some("cat"));
+        let question = super::Question::within(std::time::Duration::ZERO);
+        assert_eq!(super::on(None, child.id(), &question).as_deref(), Some("cat"));
         child.kill().unwrap();
         child.wait().unwrap();
     }

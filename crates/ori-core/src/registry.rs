@@ -154,6 +154,10 @@ pub struct Setting {
     /// What a change of it counts for, if nothing that is open goes by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub later: Option<Later>,
+    /// Whether passwords may stand in it. Then what it is set to is told only to those who may
+    /// start programs, and to the plugin that it belongs to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
 }
 
 /// What one of the words that a setting may be stands for.
@@ -205,6 +209,50 @@ pub struct Event {
     pub id: Id,
     pub help: String,
     pub payload: Schema,
+    #[serde(default, skip_serializing_if = "Hears::is_anybody")]
+    pub hears: Hears,
+}
+
+/// Who may hear an event. It stands with the event, so that whoever tells it knows none by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hears {
+    #[default]
+    Anybody,
+    /// It repeats what stands on a screen. A plugin that may not read those hears it without these
+    /// fields, and not at all if there are none to leave out.
+    Screens { without: Vec<String> },
+    /// The plugin that has what it is about, as it tells what the person types there.
+    Owner,
+}
+
+impl Hears {
+    fn is_anybody(&self) -> bool {
+        *self == Self::Anybody
+    }
+
+    /// The right that it takes to be told all of it, for whoever is not its owner.
+    pub fn right(&self) -> Option<Right> {
+        match self {
+            Self::Anybody => None,
+            Self::Screens { .. } => Some(Right::Screens),
+            Self::Owner => Some(Right::Input),
+        }
+    }
+}
+
+impl Event {
+    pub fn new(id: &str, help: &str, payload: Schema) -> Self {
+        Self { id: id.into(), help: help.into(), payload, hears: Hears::Anybody }
+    }
+
+    pub fn on_screens(self, without: &[&str]) -> Self {
+        Self { hears: Hears::Screens { without: without.iter().map(|f| f.to_string()).collect() }, ..self }
+    }
+
+    pub fn for_its_owner(self) -> Self {
+        Self { hears: Hears::Owner, ..self }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -368,6 +416,10 @@ impl<H> Registry<H> {
         all.into_iter().map(|e| &e.1).collect()
     }
 
+    pub fn event(&self, id: &str) -> Result<&Event, RegistryError> {
+        self.events.get(id)
+    }
+
     pub fn events(&self) -> impl Iterator<Item = (&Owner, &Event)> {
         self.events.iter()
     }
@@ -460,6 +512,7 @@ mod tests {
             also: String::new(),
             systems: Vec::new(),
             later: None,
+            secret: false,
         };
         let mut r = Registry::<()>::default();
         assert!(r.add_setting(&Owner::App, setting(json!(2))).is_err());

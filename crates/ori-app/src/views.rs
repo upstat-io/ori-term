@@ -397,7 +397,7 @@ impl App {
     }
 
     /// Shows these in the place of all that a plugin showed.
-    pub fn change_views(&mut self, plugin: &str, shows: &[Values]) {
+    fn change_views(&mut self, plugin: &str, shows: &[Values]) {
         let maker = Maker::Plugin(plugin.into());
         let mut changed = self.views.hide(|s| s.maker == maker && !shows.iter().any(|g| g.get("id").is_some_and(|id| *id == s.id)));
         for given in shows {
@@ -446,7 +446,7 @@ pub fn commands() -> Vec<Declared> {
         act("view.show", "Adds plugin text or a panel to the window: in the status bar, tab bar, or beside or over panes", "View", Effect::Risks, show, |app, _, _, given| {
             app.show_view(given)?;
             Ok(Outcome::DONE)
-        }).guarded(own_view),
+        }).guarded(own_view).comes_with_code(App::change_views),
         act("view.hide", "Removes plugin text or a panel from the window", "View", Effect::Arranges, id("Name of the text or panel to remove. Use the same name it was shown under."), |app, _, _, given| {
             let id = given.get("id").and_then(Value::as_str).context("No view was given. Pass the ID of the view to remove.")?;
             if !app.views.hide(|s| s.id == id) {

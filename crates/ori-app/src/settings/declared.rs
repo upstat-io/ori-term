@@ -94,6 +94,12 @@ impl Row {
         self
     }
 
+    /// It is given to the person's programs, or typed by a key, maybe where a password is asked for.
+    fn secret(mut self) -> Self {
+        self.0.secret = true;
+        self
+    }
+
     /// The word that one of its choices had before.
     fn earlier(mut self, word: &str, earlier: &str) -> Self {
         self.0.options.iter_mut().find(|o| o.word == word).expect("a choice it has").earlier = Some(earlier.into());
@@ -103,7 +109,7 @@ impl Row {
 
 /// Those that differ between profiles are said to.
 fn row(id: &str, title: &str, help: &str, kind: Kind, default: Value) -> Row {
-    Row(Setting { id: id.into(), title: title.into(), help: help.into(), docs: String::new(), page: String::new(), scope: SettingScope::Global, kind, default, unit: String::new(), options: Vec::new(), also: String::new(), systems: Vec::new(), later: None })
+    Row(Setting { id: id.into(), title: title.into(), help: help.into(), docs: String::new(), page: String::new(), scope: SettingScope::Global, kind, default, unit: String::new(), options: Vec::new(), also: String::new(), systems: Vec::new(), later: None, secret: false })
 }
 
 fn own(id: &str, title: &str, help: &str, kind: Kind, default: Value) -> Row {
@@ -270,7 +276,7 @@ fn window() -> Groups {
             row("window.remember", "Remember last window", "", Kind::Bool, json!(false)).later(Later::Windows).also("launch restore last place maximized initial opening").docs("When on, new windows open with the size, state (maximized or full screen), and position of the last closed window. The other opening settings are not used. On Wayland, only size and state can be restored, not position.", &[]),
         ]),
         ("dropdown", vec![
-            row("dropdown.key", "Shortcut", "Example: `ctrl+alt+t`; works in every program", Kind::Text.optional(), Value::Null).also("quake global hotkey summon dropdown show").docs("Works in any program while the app is running, such as `ctrl+alt+t` (not F12 on Windows). Start `{app} --dropdown --hidden` at login.", &[]),
+            row("dropdown.key", "Shortcut", "Works in every program; written like `ctrl+alt+j`", Kind::Text.optional(), Value::Null).also("quake global hotkey summon dropdown show").docs("Works in any program if the app is running (like `ctrl+alt+j`, not F12 on Windows). Run `{app} --dropdown --hidden` at login so it is ready.", &[]),
             row("dropdown.edge", "Position", "On Wayland, works only in KDE", choice(crate::dropdown::Edge::WORDS), json!("top")).also("quake position dropdown side middle hang").means(&[("top", "Top", ""), ("bottom", "Bottom", ""), ("left", "Left", ""), ("right", "Right", ""), ("middle", "Center", "")]).docs("On Wayland, only KDE supports this; other desktops place the quick terminal themselves.", &[("middle", "Opens in the center of the monitor.")]),
             row("dropdown.width", "Width", "", whole(10, 100), json!(100)).unit("%").also("quake size dropdown").docs("Share of the monitor's width. Dragging to resize is remembered per monitor; changing this clears the saved size.", &[]),
             row("dropdown.height", "Height", "", whole(10, 100), json!(50)).unit("%").also("quake size dropdown").docs("50 covers half the monitor's height. Dragging to resize overrides this, as with width.", &[]),
@@ -334,7 +340,7 @@ fn shell() -> Groups {
         ("program", vec![
             own("shell.command", "Program", "Program, then arguments, one per row; empty uses default", Kind::Text.list(), json!([])).later(Later::Shells).also("command line program bash zsh fish powershell cmd wsl").docs("List the program and each argument separately, like `[\"bash\", \"-l\"]`. Leave empty for the system default shell. Profiles can set their own.", &[]),
             own("shell.directory", "Starting folder", "Empty uses your home folder", Kind::Path.optional(), Value::Null).later(Later::Shells).also("folder cwd working home").docs("Leave empty to use your home folder.", &[]),
-            own("shell.environment", "Environment variables", "Example: `EDITOR = vim`", map(Kind::Text), json!({})).later(Later::Shells).also("env variables path").docs("In the settings file, write entries like `EDITOR = \"vim\"`. Quotes around the value are required. Changes apply only to new panes.", &[]),
+            own("shell.environment", "Environment variables", "Example: `EDITOR = vim`", map(Kind::Text), json!({})).secret().later(Later::Shells).also("env variables path").docs("In the settings file, write entries like `EDITOR = \"vim\"`. Quotes around the value are required. Changes apply only to new panes.", &[]),
             own("shell.marks", "Integration", "Jump between prompts and get notified when commands finish", Kind::Bool, json!(true)).later(Later::Shells).also("shell integration osc 133").docs("Lets you jump between prompts, get notified when a command ends, and copy or collapse its output. Works with bash, fish, zsh, cmd and PowerShell. On macOS, bash 3.2 is too old, so it starts without these features. A newer bash works if it comes first in `PATH`. In sh, dash, ash, ksh and mksh, only prompts are tracked, not command starts, so running commands are not restored on restart. Your files are not changed.", &[]),
             row("shell.console", "Windows console", "Images, tmux, and faster output; applies to new shells", choice(system::Console::WORDS), json!("newer")).also("conpty openconsole conhost terminal sixel").on(system::CONSOLES).means(&[
                 ("newer", "Bundled (default)", ""),
@@ -456,7 +462,7 @@ fn keys() -> Groups {
             row("input.unbound", "Disabled", "Action IDs, such as `tab.new`", Kind::Text.list(), json!([])).also("shortcuts unbind disable keybindings built-in commands without").docs("List action IDs like `tab.new`. Their keys go to the program in the pane.", &[]),
         ]),
         ("more", vec![
-            row("input.modes", "Key modes", "Easier to edit in the settings file", map(Kind::Any), json!({})).also("shortcuts prefix leader table vim custom").docs("Best edited in the settings file. Switch one on with `keys.enter`; Escape leaves. `once` ends after one key, and `timeout` is in seconds.", &[]),
+            row("input.modes", "Key modes", "Easier to edit in the settings file", map(Kind::Any), json!({})).secret().also("shortcuts prefix leader table vim custom").docs("Best edited in the settings file. Switch one on with `keys.enter`; Escape leaves. `once` ends after one key, and `timeout` is in seconds.", &[]),
             row("input.option", "Option as Alt", "", choice(crate::keys::OptionKeys::WORDS), json!("layout")).on(system::OPTION).also("alt meta mac macos esc").means(&[
                 ("layout", "Automatic", ""),
                 ("none", "Neither", ""),
@@ -476,7 +482,7 @@ fn keys() -> Groups {
             ]).docs("Applies only while a program asks for the numeric keypad codes used by old hardware terminals. Other programs are not affected.", &[("characters", "Works with shells and editors."), ("application", "For games and older software made for hardware terminals.")]),
         ]),
         // Every command stands beneath it, so that nobody would see what came after.
-        ("own", vec![row("input.keys", "Custom keys", "", map(Kind::Any), json!({})).also("shortcuts hotkeys keybindings bindings actions keymap").docs("Override built-in ones. Settings file: `\"ctrl+shift+d\" = \"tab.close\"`. `ctrl+a c` is a key sequence; `false` sends a key to the program.", &[])]),
+        ("own", vec![row("input.keys", "Custom keys", "", map(Kind::Any), json!({})).secret().also("shortcuts hotkeys keybindings bindings actions keymap").docs("Override built-in ones. Settings file: `\"ctrl+shift+d\" = \"tab.close\"`. `ctrl+a c` is a key sequence; `false` sends a key to the program.", &[])]),
     ]
 }
 

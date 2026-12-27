@@ -94,7 +94,7 @@ impl Overlay {
     pub fn state(&self, all: bool) -> Value {
         match &self.open {
             Open::List(picker) => picker.state(),
-            Open::Settings(screen) => json!({ "settings": screen.state_but(|id| !all && crate::settings::is_kept(id)) }),
+            Open::Settings(screen) => json!({ "settings": if all { screen.state() } else { screen.state_for_others() } }),
             Open::Theme(making) => json!({ "theme": making.state() }),
         }
     }
@@ -402,7 +402,7 @@ pub fn events() -> Vec<Event> {
     let own = || Schema::default().required("id", Kind::Text, "The name the list was opened with. Only the plugin that opened it and external programs with full access receive this event.");
     let text = |s: Schema| s.required("text", Kind::Text, "Text in the search field.");
     let value = |s: Schema, help: &str| s.required("value", Kind::Any, help);
-    let event = |id: &str, help: &str, payload| Event { id: id.into(), help: help.into(), payload };
+    let event = |id: &str, help: &str, payload| Event::new(id, help, payload).for_its_owner();
     vec![
         event(MOVED, "Sent when the search text or current row changes in a list opened by a plugin.", value(text(own()), "Value of the highlighted row. No value if no row matches what was typed.")),
         event(CLOSED, "Sent when a list opened by a plugin closes, whether a row was picked or it was canceled.", value(text(own()), "Value of the chosen row. No value if nothing was chosen.").required("action", Kind::Text.optional(), "Extra key that closed the list. No value if Enter closed it.")),

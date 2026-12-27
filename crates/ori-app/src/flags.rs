@@ -5,7 +5,7 @@
 use crate::app::App;
 use crate::commands::{Declared, Outcome, act};
 use crate::console::Console;
-use crate::plugins::owner;
+use crate::outside::Maker;
 use crate::views::{self, Preview};
 use crate::workspace::naming_pane;
 use anyhow::{Context, bail};
@@ -15,8 +15,9 @@ use ori_vt::unseen::is_unseen;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// By their names, which begin with that of the plugin.
-pub type Flags = BTreeMap<String, Preview>;
+/// By their names, with whoever put each up last. Anybody can choose a name that begins with that
+/// of a plugin, so it says nothing of whose a flag is.
+pub type Flags = BTreeMap<String, (Maker, Preview)>;
 
 /// A tab has room for so many signs beside its title, whether of one flag or two.
 const LONGEST: usize = 14;
@@ -34,7 +35,7 @@ fn plain(text: &str) -> String {
 }
 
 /// Puts a flag there, or takes it away if there is no word. False if nothing changed.
-fn change(flags: &mut Flags, name: &str, text: &str, color: &str) -> anyhow::Result<bool> {
+fn change(flags: &mut Flags, maker: Maker, name: &str, text: &str, color: &str) -> anyhow::Result<bool> {
     let text = plain(text);
     if text.is_empty() {
         return Ok(flags.remove(name).is_some());
@@ -46,21 +47,21 @@ fn change(flags: &mut Flags, name: &str, text: &str, color: &str) -> anyhow::Res
         bail!("The pane already has the limit of {MOST} status labels. Remove one before adding another.");
     }
     let new = Preview::read(&json!({ "text": text, "color": color, "size": 11 })).map_err(anyhow::Error::msg)?;
-    Ok(flags.insert(name.into(), new.clone()).is_none_or(|old| old != new))
+    Ok(flags.insert(name.into(), (maker, new.clone())).is_none_or(|old| old.1 != new))
 }
 
 /// One of our own, which has room however many plugins put there. Says whether it is another.
 pub fn put(flags: &mut Flags, name: &str, word: Option<(&str, &str)>) -> bool {
     let new = word.and_then(|(text, color)| Preview::read(&json!({ "text": text, "color": color, "size": 11 })).ok());
     match new {
-        Some(new) => flags.insert(name.into(), new.clone()) != Some(new),
+        Some(new) => flags.insert(name.into(), (Maker::Person, new.clone())).is_none_or(|old| old.1 != new),
         None => flags.remove(name).is_some(),
     }
 }
 
 /// What a tab with these panes shows. The same word is shown once.
 pub fn shown<'a>(panes: impl Iterator<Item = &'a Console>) -> Vec<&'a Preview> {
-    fitting(panes.flat_map(|c| c.flags.values()))
+    fitting(panes.flat_map(|c| c.flags.values().map(|f| &f.1)))
 }
 
 fn fitting<'a>(flags: impl Iterator<Item = &'a Preview>) -> Vec<&'a Preview> {
@@ -76,25 +77,27 @@ fn fitting<'a>(flags: impl Iterator<Item = &'a Preview>) -> Vec<&'a Preview> {
 }
 
 pub fn state(flags: &Flags) -> Value {
-    flags.iter().map(|(name, flag)| (name.clone(), Value::from(flag.words()))).collect::<serde_json::Map<_, _>>().into()
+    flags.iter().map(|(name, (_, flag))| (name.clone(), Value::from(flag.words()))).collect::<serde_json::Map<_, _>>().into()
 }
 
 impl App {
     fn flag(&mut self, content: Option<ContentId>, given: &Values) -> anyhow::Result<()> {
         let words = |name: &str| given.get(name).and_then(Value::as_str).unwrap_or_default();
+        let maker = self.outside.maker();
         let console = content.and_then(|c| self.consoles.get_mut(&c)).context("The pane was not found. It may have been closed.")?;
-        if change(&mut console.flags, words("name"), words("text"), words("color"))? {
+        if change(&mut console.flags, maker, words("name"), words("text"), words("color"))? {
             self.windows.iter_mut().for_each(|w| w.refresh());
         }
         Ok(())
     }
 
     /// Has these stand in the place of all that a plugin put up.
-    pub fn change_flags(&mut self, plugin: &str, flags: &[Values]) {
+    fn change_flags(&mut self, plugin: &str, flags: &[Values]) {
+        let maker = Maker::Plugin(plugin.into());
         let mut changed = false;
         for console in self.consoles.values_mut() {
             let before = console.flags.len();
-            console.flags.retain(|name, _| owner(name) != Some(plugin));
+            console.flags.retain(|_, flag| flag.0 != maker);
             changed |= console.flags.len() != before;
         }
         for given in flags {
@@ -103,7 +106,7 @@ impl App {
             // The pane may have closed meanwhile.
             let mut given = given.clone();
             let ready = self.registry.prepare("pane.flag", &mut given).map(drop);
-            let result = ready.map_err(Into::into).and_then(|()| self.flag(content, &given));
+            let result = ready.map_err(Into::into).and_then(|()| self.on_behalf(maker.clone(), |app| app.flag(content, &given)));
             self.note(result);
         }
         if changed {
@@ -120,7 +123,7 @@ pub fn commands() -> [Declared; 1] {
     [act("pane.flag", "Sets or removes a status label on a pane's tab", "Scripting", Effect::Arranges, naming_pane(given), |app, _, at, given| {
         app.flag(app.content(app.meant(at, given)?), given)?;
         Ok(Outcome::DONE)
-    }).guarded(|plugin, given| views::check(plugin, given, "name")).unlisted()]
+    }).guarded(|plugin, given| views::check(plugin, given, "name")).comes_with_code(App::change_flags).unlisted()]
 }
 
 #[cfg(test)]
@@ -138,6 +141,7 @@ mod tests {
     #[test]
     fn flags_are_named_counted_and_taken_away() {
         let mut flags = Flags::new();
+        let change = |flags: &mut Flags, name: &str, text: &str, color: &str| super::change(flags, Maker::Outside, name, text, color);
         assert!(change(&mut flags, "a.x", "waits", "danger").unwrap());
         assert!(!change(&mut flags, "a.x", "waits", "danger").unwrap(), "the same again is no change");
         assert!(change(&mut flags, "a.x", "waits", "accent").unwrap());
@@ -146,7 +150,7 @@ mod tests {
         change(&mut flags, "a.y", "waits", "accent").unwrap();
         change(&mut flags, "a.z", "3 failed", "danger").unwrap();
         change(&mut flags, "b.x", "more", "danger").unwrap();
-        assert_eq!(fitting(flags.values()).iter().map(|f| f.words()).collect::<Vec<_>>(), ["waits", "3 failed"], "each once, as far as there is room");
+        assert_eq!(fitting(flags.values().map(|f| &f.1)).iter().map(|f| f.words()).collect::<Vec<_>>(), ["waits", "3 failed"], "each once, as far as there is room");
         flags.retain(|name, _| name == "a.x");
         // Nothing but signs that do not show is no word.
         assert!(change(&mut flags, "a.x", "\u{200b}\n", "accent").unwrap() && flags.is_empty());

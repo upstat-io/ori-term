@@ -19,10 +19,10 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
-use windows_sys::Win32::System::Console::{FreeConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+use windows_sys::Win32::System::Console::{FreeConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle};
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
 
 /// Text as the system takes it, with a zero at its end.
@@ -149,8 +149,20 @@ impl First {
     }
 }
 
+/// Has the programs that this process starts end by Ctrl+C. Whoever started it may ignore that key,
+/// as a launcher or an updater does that was begun in a process group of its own. That passes on to
+/// all that comes after, and then nothing in a terminal could be stopped.
+fn let_programs_hear() {
+    static ONCE: Once = Once::new();
+    // SAFETY: no function is passed, which means that the key is not ignored any more.
+    ONCE.call_once(|| unsafe {
+        SetConsoleCtrlHandler(None, 0);
+    });
+}
+
 /// Starts a program on a new one.
 pub(crate) fn start(command: Command, size: Size, systems: bool) -> Result<(First, Terminal)> {
+    let_programs_hear();
     let (console, [output, input]) = Console::start(&command, size, systems)?;
     let first = First(console.first.copy()?);
     let (redraws, clears) = (console.redraws(), console.clears());
@@ -325,7 +337,6 @@ pub fn shell() -> std::ffi::OsString {
 
 #[cfg(test)]
 mod tests {
-    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use super::*;
     use crate::{Program, Spec};
     use std::time::Duration;

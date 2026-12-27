@@ -3,7 +3,7 @@
 //! that of a real keyboard and pointer from the moment the window has it.
 
 use crate::app::App;
-use crate::commands::{act, Declared, Outcome};
+use crate::commands::{act, Declared, Gives, Outcome};
 use crate::console::Consoles;
 use crate::keys::Pressed;
 use crate::plugins::Done;
@@ -102,26 +102,6 @@ pub fn write_private(path: impl AsRef<std::path::Path>, bytes: &[u8]) -> std::io
     replace(path.as_ref(), bytes, How { private: true, ..How::default() })
 }
 
-/// Whether an event tells what the person types into a list of a plugin.
-fn is_typed(given: &Values) -> bool {
-    given.get("event").and_then(Value::as_str).is_some_and(|told| [crate::overlay::MOVED, crate::overlay::CLOSED].contains(&told))
-}
-
-/// A plugin listens to its own lists. By waiting it would hear those of the others.
-fn only_its_own(plugin: &str, given: &Values) -> Result<(), String> {
-    if is_typed(given) { Err(format!("Plugin {plugin} cannot use `app.wait` for list events. Only the plugin that opened the list receives them; use `ori.on` instead.")) } else { Ok(()) }
-}
-
-/// Some events tell what is on a screen. What is typed into a list is for no caller from outside
-/// but one that may do everything.
-fn what_is_told(given: &Values) -> Option<Right> {
-    if is_typed(given) {
-        return Some(Right::Input);
-    }
-    let told = given.get("event").and_then(Value::as_str)?;
-    [crate::printed::EVENT, crate::events::COMMAND_FINISHED, crate::watching::ASKED].contains(&told).then_some(Right::Screens)
-}
-
 /// What there is to know of a window, of a tab and of a pane without a text that stands on a
 /// screen, that the person typed, selected or looks for, or that is in a list. Titles, and what a
 /// program tells the terminal of itself, are none of those. Whatever is not named here is left
@@ -132,9 +112,9 @@ const OF_A_WINDOW: [&str; 22] = [
     "overlay", "tabs",
 ];
 const OF_A_TAB: [&str; 8] = ["id", "name", "color", "active", "zoomed", "floats", "left_out", "panes"];
-const OF_A_PANE: [&str; 38] = [
+const OF_A_PANE: [&str; 39] = [
     "id", "title", "tab_title", "program", "contexts", "running", "variables", "flags", "doing", "tmux", "directory", "watches", "news", "done", "area", "origin", "rows", "columns", "first_line", "text_steps", "shift", "lines", "cursor", "alternate", "mouse", "drops", "drags", "ended", "selected", "asleep", "focused",
-    "scrollbar", "together", "left_out",
+    "scrollbar", "together", "left_out", "unknown",
     // What is known of one that is not restored yet.
     "profile", "host", "shell", "beside",
 ];
@@ -234,8 +214,9 @@ pub fn commands() -> Vec<Declared> {
             let (all, texts) = (app.tells_all(), app.tells_texts());
             let problem = app.problem();
             let problem = json!(if !all && problem == app.settings.problem() { app.settings.problem_place() } else { problem });
+            let tells = crate::console::Tells { all, texts, runs: ori_pty::Question::within(crate::typing::PATIENCE) };
             let state = |w: &crate::window::Window| {
-                let mut state = w.state(app.session.window(w.id)?, &app.consoles, &app.asleep, &app.together, all);
+                let mut state = w.state(app.session.window(w.id)?, &app.consoles, &app.asleep, &app.together, &tells);
                 state["problem"] = problem.clone();
                 state["mode"] = json!(app.keying.mode().map(|m| &m.name));
                 state["signs"] = app.signs(w.id).iter().map(|s| s.says.as_str()).collect();
@@ -281,7 +262,7 @@ pub fn commands() -> Vec<Declared> {
                 .with_default("timeout", Kind::Integer { min: 0, max: 600_000 }, 60_000, "Maximum time to wait, in milliseconds."),
             |app, _, _, given| {
                 let id = text(given, "event").to_string();
-                if !app.registry.events().any(|(_, e)| e.id == id) {
+                if app.registry.event(&id).is_err() {
                     bail!("Unknown event {id:?}. Check the event ID.");
                 }
                 if id == crate::printed::EVENT {
@@ -290,7 +271,7 @@ pub fn commands() -> Vec<Declared> {
                 let until = Instant::now() + Duration::from_millis(number(given, "timeout") as u64);
                 Ok(Outcome::When(Waiting { until, what: Wanted::Event { id, pane: given.get("pane").and_then(Value::as_u64) }, reply: None }))
             },
-        ).needs_for(what_is_told).guarded(only_its_own),
+        ).gives(Gives::Event),
         act("window.picture", "Returns a screenshot of a window as base64 PNG data", "Scripting", Effect::Reads, none(), |app, _, at, _| {
             app.picture(at, |shot| Ok(json!({ "width": shot.width, "height": shot.height, "png": BASE64_STANDARD.encode(shot.png()?) })))
         }).needs(&[Right::Screens]),

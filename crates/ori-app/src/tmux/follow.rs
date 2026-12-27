@@ -5,7 +5,7 @@ use crate::app::App;
 use crate::console::{Console, Site};
 use crate::pane::Begin;
 use anyhow::Result;
-use ori_core::{Event, Kind, Schema};
+use ori_core::{Event, Kind};
 use ori_mux::{Axis, Cells, ContentId, Given, PaneId, Part, Place, TabId};
 use ori_pty::{Host, Source, Spec};
 use ori_tmux::{Cell, Link, News, Shape, Window};
@@ -452,8 +452,6 @@ const ATTACHED: &str = "tmux.attached";
 const DETACHED: &str = "tmux.detached";
 
 pub fn events() -> Vec<Event> {
-    let id = |s: Schema, name: &str| s.required(name, Kind::Integer { min: 0, max: i64::MAX }, "");
-    let of = || id(id(id(Schema::default(), "window"), "tab"), "pane").required("session", Kind::Text, "Name of the tmux session.");
-    let event = |id: &str, help: &str| Event { id: id.into(), help: help.into(), payload: of() };
+    let event = |id: &str, help: &str| Event::new(id, help, crate::events::pane().required("session", Kind::Text, "Name of the tmux session."));
     vec![event(ATTACHED, "Sent when a tmux session starts showing as tabs. The given pane is where tmux was started."), event(DETACHED, "Sent when a tmux session stops showing as tabs and its pane returns to normal.")]
 }

@@ -721,8 +721,8 @@ impl Source for Shell {
         self.body.ask(Source::running)?
     }
 
-    fn running_within(&self, limit: Duration) -> Result<Option<String>, Late> {
-        self.body.ask(|s| s.running_within(limit)).unwrap_or(Ok(None))
+    fn running_within(&self, question: &ori_pty::Question) -> Result<Option<String>, Late> {
+        self.body.ask(|s| s.running_within(question)).unwrap_or(Ok(None))
     }
 
     fn hides(&self) -> Option<bool> {
@@ -810,8 +810,8 @@ impl Source for Shell {
         self.session.as_ref()?.running()
     }
 
-    fn running_within(&self, limit: Duration) -> Result<Option<String>, Late> {
-        self.session.as_ref().map_or(Ok(None), |s| s.running_within(limit))
+    fn running_within(&self, question: &ori_pty::Question) -> Result<Option<String>, Late> {
+        self.session.as_ref().map_or(Ok(None), |s| s.running_within(question))
     }
 
     fn hides(&self) -> Option<bool> {

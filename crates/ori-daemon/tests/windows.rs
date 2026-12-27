@@ -55,6 +55,14 @@ fn another_process() {
         fill();
     } else if role == "covering" {
         cover();
+    } else if role == "staying" {
+        println!("stays");
+        loop {
+            std::thread::park();
+        }
+    } else if role == "ignoring" {
+        ignore_ctrl_c();
+        ctrl_c_ends_a_program_and_not_its_shell(&socket);
     } else {
         // Reads a little of a job, and then nothing more until it is killed.
         let daemon = Daemon::connect(&socket, || again("daemon", &socket)).unwrap();
@@ -170,6 +178,37 @@ fn cover() {
     out.flush().unwrap();
     loop {
         std::thread::park();
+    }
+}
+
+/// Has this process ignore Ctrl+C, and all that it starts from now on.
+fn ignore_ctrl_c() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+    }
+    // SAFETY: no function is passed.
+    assert_ne!(unsafe { SetConsoleCtrlHandler(std::ptr::null(), 1) }, 0);
+}
+
+/// Starts a program that never ends by itself in a shell of the daemon, and types Ctrl+C.
+fn ctrl_c_ends_a_program_and_not_its_shell(socket: &Path) {
+    let daemon = Daemon::connect(socket, || again("daemon", socket)).unwrap();
+    let own = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+    for systems_console in [true, false].into_iter().filter(|systems| *systems || has_newer_console()) {
+        let mut spec = Spec { command: ["cmd.exe", "/d"].map(String::from).into(), systems_console, ..Spec::default() };
+        spec.environment = [(ROLE.into(), Some("staying".into())), (SOCKET.into(), Some(socket.to_string_lossy().into())), ("PROMPT".into(), Some("shell$G".into()))].into();
+        let (shell, heard) = start(&daemon, &spec);
+        until(&heard, &mut String::new(), "shell>");
+        shell.writer().write(format!("\"{own}\" --exact another_process --nocapture\r"));
+        until(&heard, &mut String::new(), "stays");
+        shell.writer().write("\x03");
+        until(&heard, &mut String::new(), "shell>");
+        // What is typed is shown as well, and does not hold the answer.
+        shell.writer().write("set /a 1000+234\r");
+        until(&heard, &mut String::new(), "1234");
+        shell.writer().write("exit 7\r");
+        assert_eq!(finish(&heard).1, 7);
     }
 }
 
@@ -473,6 +512,21 @@ fn how_a_shell_ended_is_told_and_the_daemon_goes_with_the_last() {
     drop(two);
     assert_eq!(daemon.list().unwrap().0, []);
     drop(daemon);
+    place.until_over();
+}
+
+#[test]
+fn ctrl_c_ends_what_runs_in_a_shell() {
+    let place = Place::new("stop");
+    ctrl_c_ends_a_program_and_not_its_shell(&place.socket());
+    place.until_over();
+}
+
+#[test]
+fn ctrl_c_ends_what_runs_in_a_shell_though_the_app_ignores_it() {
+    let place = Place::new("deaf");
+    let window = again("ignoring", &place.socket()).stdin(Stdio::null()).output().unwrap();
+    assert!(window.status.success(), "{}{}", String::from_utf8_lossy(&window.stdout), String::from_utf8_lossy(&window.stderr));
     place.until_over();
 }
 

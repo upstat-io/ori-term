@@ -17,13 +17,23 @@ fn id(schema: Schema, name: &str, help: &str) -> Schema {
     schema.required(name, Kind::Integer { min: 0, max: i64::MAX }, help)
 }
 
+fn window() -> Schema {
+    id(Schema::default(), "window", "Unique ID of the window.")
+}
+
+fn tab() -> Schema {
+    id(window(), "tab", "Unique ID of the tab.")
+}
+
+/// Where something happened in a pane, with which the payload of each such event begins.
+pub fn pane() -> Schema {
+    id(tab(), "pane", "Unique ID of the pane.")
+}
+
 /// Every event with its payload, which begins with where it happened.
 pub fn declared() -> Vec<Event> {
-    let window = || id(Schema::default(), "window", "Unique ID of the window.");
-    let tab = || id(window(), "tab", "Unique ID of the tab.");
-    let pane = || id(tab(), "pane", "Unique ID of the pane.");
     let text = |s: Schema, name: &str, help: &str| s.required(name, Kind::Text, help);
-    let event = |id: &str, help: &str, payload| Event { id: id.into(), help: help.into(), payload };
+    let event = Event::new;
     vec![
         crate::settings::event(),
         event("window.opened", "Sent when a window opens.", window()),
@@ -54,7 +64,8 @@ pub fn declared() -> Vec<Event> {
             pane()
                 .required("text", Kind::Text.optional(), "What the program asks. No value if the plugin does not have the `screens` permission.")
                 .required("hidden", Kind::Bool.optional(), "True if typed text is not shown, as with passwords. No value if the app cannot tell, such as on Windows or over ssh."),
-        ),
+        )
+        .on_screens(&["text"]),
         event(
             "pane.variable_changed",
             "Sent when a named value stored with a pane is set or removed.",
@@ -68,7 +79,8 @@ pub fn declared() -> Vec<Event> {
             pane()
                 .required("lines", Kind::Text.list(), "Output text, one entry per line, even if a line wrapped on screen.")
                 .required("skipped", Kind::Integer { min: 0, max: i64::MAX }, "Number of rows dropped because output arrived faster than the plugin could handle it."),
-        ),
+        )
+        .on_screens(&[]),
         event("pane.sequence", "Sent when a program sends an unknown escape sequence. Programs can use these to talk to a plugin.", text(text(pane(), "kind", "Type of escape sequence: `apc`, `osc`, or `dcs`."), "data", "Content of the escape sequence.")),
         event("pane.command_started", "Sent when a command starts at the prompt. Needs shell integration.", pane()),
         event(
@@ -90,7 +102,8 @@ pub fn declared() -> Vec<Event> {
                 .required("exit", Kind::Integer { min: i64::MIN, max: i64::MAX }.optional(), "Exit code of the command, if known.")
                 .required("seconds", Kind::Number { min: 0.0, max: f64::MAX }.optional(), "Seconds the command took. No value if only Enter was pressed on an empty line.")
                 .required("command", Kind::Text.optional(), "Command text read from the screen, which may be incomplete."),
-        ),
+        )
+        .on_screens(&["command"]),
     ]
 }
 
@@ -198,7 +211,7 @@ impl App {
 
     pub fn emit(&mut self, id: &str, payload: &Value) {
         self.wake_for(id, payload);
-        self.plugins.emit(id, || payload.clone());
+        self.plugins.emit(&self.registry, id, || payload.clone());
         self.told.waiting.retain_mut(|w| w.told(id, payload));
     }
 
@@ -206,7 +219,7 @@ impl App {
     /// may be what the person typed, which is nobody else's business.
     pub fn tell_owner(&mut self, of: &str, id: &str, payload: &Value) {
         if let Some(name) = owner(of) {
-            self.plugins.emit_to(name, id, payload);
+            self.plugins.emit_to(&self.registry, name, id, payload);
         }
         self.told.waiting.retain_mut(|w| w.told(id, payload));
     }

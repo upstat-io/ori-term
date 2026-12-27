@@ -4,7 +4,7 @@
 mod ends;
 
 use ori_daemon::Daemon;
-use ori_pty::{Host, Sink, Size, Source, Spec, State, Writer};
+use ori_pty::{Host, Question, Sink, Size, Source, Spec, State, Writer};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -241,7 +241,7 @@ fn a_shell_of_the_daemon_says_whether_a_line_is_read_without_echo() {
     for (said, hidden) in [("open", Some(false)), ("password", Some(true)), ("again", Some(false))] {
         until(&heard, &mut seen, said);
         assert_eq!(running.hides(), hidden, "{said}");
-        assert_eq!(running.running_within(LIMIT), Ok(running.running()));
+        assert_eq!(running.running_within(&Question::within(LIMIT)), Ok(running.running()));
         running.writer().write("\n");
     }
     drop((running, daemon));

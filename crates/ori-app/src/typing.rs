@@ -11,6 +11,7 @@ use crate::{flags, secret};
 use crate::tmux::Tie;
 use crate::window::Window;
 use ori_core::Values;
+use ori_pty::Question;
 use ori_vt::input::{Key, Kind, Mods};
 use std::cell::OnceCell;
 use std::time::{Duration, Instant};
@@ -18,15 +19,16 @@ use winit::event::Modifiers;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
 
-/// So long may a key wait for what runs in its pane.
-const PATIENCE: Duration = Duration::from_millis(50);
+/// So long may a key wait for what runs in its pane, and so may all else for which the app stands
+/// still meanwhile.
+pub const PATIENCE: Duration = Duration::from_millis(50);
 
 /// What runs there, or nothing if there is no answer in time.
 fn runs(console: &Console) -> Option<Option<String>> {
     match &console.tmux {
         Some(Tie::Gateway { .. }) => Some(None),
         Some(Tie::Pane { runs, .. }) => Some(runs.clone()),
-        None => console.pane.running_within(PATIENCE),
+        None => console.pane.running_within(&Question::within(PATIENCE)),
     }
 }
 

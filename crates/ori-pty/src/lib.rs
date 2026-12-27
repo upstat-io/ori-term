@@ -15,7 +15,7 @@ mod unix;
 pub mod windows;
 
 pub use home::host;
-pub use running::family;
+pub use running::{Question, family};
 pub use system::{Terminal, shell};
 #[cfg(unix)]
 pub use unix::{open_more, peer, program};
@@ -87,7 +87,7 @@ pub trait Source: Send {
     fn running(&self) -> Option<String>;
     /// The same for those that cannot wait: the system may take long to say it, as of a
     /// program that is stuck on a network folder.
-    fn running_within(&self, _limit: Duration) -> Result<Option<String>, Late> {
+    fn running_within(&self, _: &Question) -> Result<Option<String>, Late> {
         Ok(self.running())
     }
     /// Where the process in the foreground is.
@@ -669,13 +669,14 @@ impl Source for Session {
     }
 
     fn running(&self) -> Option<String> {
-        running::on(self.pid, self.foreground_pid()?)
+        // It waits for as long as the system takes, so the question has no time of its own.
+        running::on(self.pid, self.foreground_pid()?, &Question::within(Duration::ZERO))
     }
 
-    fn running_within(&self, limit: Duration) -> Result<Option<String>, Late> {
+    fn running_within(&self, question: &Question) -> Result<Option<String>, Late> {
         let Some(foreground) = self.foreground_pid() else { return Ok(None) };
-        let first = self.pid;
-        within(limit, move || running::on(first, foreground))
+        let (first, asked) = (self.pid, question.clone());
+        within(question.left(), move || running::on(first, foreground, &asked))
     }
 
     fn directory(&self) -> Option<PathBuf> {
@@ -841,9 +842,9 @@ mod tests {
         assert_eq!(gates.iter().filter(|g| g.send(()).is_ok()).count(), 4);
         let (session, receiver) = start(&shell("echo up; read a; exec cat"));
         until(&receiver, &mut String::new(), "up");
-        while session.running_within(LIMIT) == Err(Late) {}
+        while session.running_within(&Question::within(LIMIT)) == Err(Late) {}
         session.writer().write("\n");
-        while session.running_within(LIMIT) != Ok(Some("cat".into())) {}
+        while session.running_within(&Question::within(LIMIT)) != Ok(Some("cat".into())) {}
     }
 
     #[test]

@@ -14,7 +14,7 @@ fn surface() -> Vec<(&'static str, Vec<Value>)> {
     let command = |c: &ori_core::Command<commands::Handler>| {
         let mut told = json!(c);
         let traits = c.handler.traits();
-        told["rights"] = json!(plugins::needed(&traits, &Values::new()).collect::<Vec<_>>());
+        told["rights"] = json!(plugins::needed(&registry, &traits, &Values::new(), None).collect::<Vec<_>>());
         told["listed"] = json!(overlay::ways(c));
         told["ends"] = json!(traits.ends);
         told

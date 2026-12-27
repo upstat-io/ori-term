@@ -1,18 +1,18 @@
-# ori-term
+# Oriterm
 
-ori-term is a terminal emulator written in Rust for Linux, Windows, and macOS. It draws on the GPU and falls back to the processor when no GPU is available.
+Oriterm is a terminal emulator written in Rust for Linux, Windows, and macOS. It draws on the GPU and falls back to the processor when no GPU is available.
 
-<img src="https://oriterm.com/screenshots/multiplexer-2296.webp" width="1148" alt="An ori-term window with three tabs and three panes: vim showing a Python file on the left, and a git log and a finished test run on the right.">
+<img src="https://oriterm.com/screenshots/multiplexer-2296.webp" width="1148" alt="An Oriterm window with three tabs and three panes: vim showing a Python file on the left, and a git log and a finished test run on the right.">
 
 ## Installation
 
-Downloads and checksums for each release are listed on the website's Install page.
+Once installed, Oriterm appears as Ori Term in Linux and Windows menus and in Applications on macOS. The `ori-term` command starts it. Downloads and checksums for each release are on the website's Install page.
 
 [Install page on oriterm.com](https://oriterm.com/install/)
 
 ## Updates
 
-ori-term does not check for newer versions, contact a server about them, or update itself. Download a newer version from the website's Install page and install it over the current one; your settings stay. To hear about new versions, watch this repository's releases on GitHub or read the change feed on the website.
+Oriterm does not check for newer versions, contact a server about them, or update itself. Download a newer version from the website's Install page and install it over the current one; your settings stay. To hear about new versions, watch this repository's releases on GitHub or read the change feed on the website.
 
 ## Features
 
@@ -39,7 +39,7 @@ On Windows, terminals get program output through a console. The system console d
 
 ## Build
 
-Building ori-term requires current stable Rust and a C compiler. No library development files are needed, including on Linux.
+Building Oriterm requires current stable Rust and a C compiler. No library development files are needed, including on Linux.
 
 ```sh
 cargo run --release
@@ -48,11 +48,11 @@ cargo test --workspace
 
 ## Source layout
 
-The `crates` folder holds each part of ori-term as its own crate. `ARCHITECTURE.md` explains how the crates fit together, and `SECURITY.md` states the rules the code keeps.
+The `crates` folder holds each part of Oriterm as its own crate. `ARCHITECTURE.md` explains how the crates fit together, and `SECURITY.md` states the rules the code keeps.
 
 | | |
 | --- | --- |
-| [`ori-api`](crates/ori-api) | Drives a running ori-term from outside with one JSON message per line over a private socket. |
+| [`ori-api`](crates/ori-api) | Drives a running Oriterm from outside with one JSON message per line over a private socket. |
 | [`ori-app`](crates/ori-app) | The `ori-term` program: windows, input, and wiring for the other crates. |
 | [`ori-com`](crates/ori-com) | What a Windows shell runs for `ori-term`; it starts the app and waits when an answer is needed. |
 | [`ori-config`](crates/ori-config) | Reads and watches the settings file, names every problem, and edits one line at a time. |
@@ -60,11 +60,11 @@ The `crates` folder holds each part of ori-term as its own crate. `ARCHITECTURE.
 | [`ori-daemon`](crates/ori-daemon) | Owns the shells so they outlive the windows that show them. |
 | [`ori-font`](crates/ori-font) | Finds fonts, falls back to other fonts, shapes text, and draws glyphs. |
 | [`ori-lua`](crates/ori-lua) | Runs Lua plugins, each on its own thread, with limits and permissions. |
-| [`ori-mcp`](crates/ori-mcp) | Offers ori-term actions over the Model Context Protocol. |
+| [`ori-mcp`](crates/ori-mcp) | Offers Oriterm actions over the Model Context Protocol. |
 | [`ori-mux`](crates/ori-mux) | Windows, tabs, and panes as plain data, and moving any part anywhere. |
 | [`ori-pty`](crates/ori-pty) | Starts programs on a pseudo-terminal on Unix and Windows. |
 | [`ori-render`](crates/ori-render) | Draws terminals and the interface on the GPU. |
-| [`ori-setup`](crates/ori-setup) | Per-user installer for Linux and Windows with ori-term packed inside; it also replaces and removes the app. |
+| [`ori-setup`](crates/ori-setup) | Per-user installer for Linux and Windows with Oriterm packed inside; it also replaces and removes the app. |
 | [`ori-theme`](crates/ori-theme) | Reads color schemes from other terminals. |
 | [`ori-tmux`](crates/ori-tmux) | Shows running tmux sessions over control mode. |
 | [`ori-ui`](crates/ori-ui) | Interface as data: a UI tree goes in; what to draw and where to click come out. |
@@ -72,10 +72,10 @@ The `crates` folder holds each part of ori-term as its own crate. `ARCHITECTURE.
 
 ## Plugins
 
-The `extensions` folder holds example plugins that are not part of ori-term. Plugin documentation is on the website.
+The `extensions` folder holds example plugins that are not part of Oriterm. Plugin documentation is on the website.
 
 [Plugin documentation on oriterm.com](https://oriterm.com/docs/plugins/)
 
 ## License
 
-ori-term uses the MIT license. Three parts are by others: the IBM Plex Mono font in `assets/fonts` (SIL Open Font License); wgpu-core 31.0.1 by the gfx-rs developers in `libraries/wgpu-core` (MIT or Apache-2.0); and winit 0.30.13 by its contributors in `libraries/winit` (Apache-2.0). Each library has one change for ori-term. Each package has `LICENSES.txt` beside the app with all bundled third-party licenses.
+Oriterm uses the MIT license. Three parts are by others: the IBM Plex Mono font in `assets/fonts` (SIL Open Font License); wgpu-core 31.0.1 by the gfx-rs developers in `libraries/wgpu-core` (MIT or Apache-2.0); and winit 0.30.13 by its contributors in `libraries/winit` (Apache-2.0). Each library has one change for Oriterm. Each package has `LICENSES.txt` beside the app with all bundled third-party licenses.

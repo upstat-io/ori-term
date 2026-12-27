@@ -5,16 +5,15 @@
 mod life;
 
 use crate::app::{App, Signal};
-use crate::commands::{act, Declared, Handler, Outcome, Traits};
-use crate::events;
+use crate::commands::{act, Declared, Gives, Handler, Outcome, Traits};
 use crate::features;
 use crate::install;
 use crate::manifest::{self, Manifest, Stamp};
 use crate::outside::Maker;
-use crate::printed::{self, Mark, Turn};
+use crate::printed::{Mark, Turn};
 use anyhow::{Context, Result, bail};
 use ori_api::{Answer, Call, Reply};
-use ori_core::{Command, Effect, Id, Kind, Owner, Registry, Right, Schema, Values};
+use ori_core::{Command, Effect, Event, Hears, Id, Kind, Owner, Registry, Right, Schema, Values};
 use ori_lua::{Declaration, Host, Plugin};
 use serde_json::{Value, json};
 use ori_mux::ContentId;
@@ -57,11 +56,8 @@ struct Entry {
     marks: HashMap<ContentId, Mark>,
     /// The pane whose lines it is at.
     busy: Option<ContentId>,
-    /// What it showed while it was loading.
-    shows: Vec<Values>,
-    flags: Vec<Values>,
-    /// The key modes it turned on then, of which the last counts.
-    modes: Vec<Values>,
+    /// What it wanted to place while it was loading, by the command it asked with.
+    held: BTreeMap<Id, Vec<Values>>,
     /// What it takes the place of. That works on until this one is loaded, and stays
     /// if this one fails.
     last: Option<Box<Entry>>,
@@ -127,13 +123,17 @@ struct Source {
 }
 
 impl Source {
+    /// Whether there is anything of an event that it may know.
+    fn may_listen(&self, registry: &Registry<Handler>, id: &str) -> bool {
+        self.rights.contains(&Right::Screens) || !registry.event(id).is_ok_and(|e| matches!(&e.hears, Hears::Screens { without } if without.is_empty()))
+    }
+
     /// What of an event it may know. Of what was typed at a prompt that is only that it ended.
-    fn readable(&self, id: &str, mut payload: Value) -> Value {
-        if id == events::COMMAND_FINISHED && !self.rights.contains(&Right::Screens) {
-            payload["command"] = Value::Null;
-        }
-        if id == crate::watching::ASKED && !self.rights.contains(&Right::Screens) {
-            payload["text"] = Value::Null;
+    fn readable(&self, registry: &Registry<Handler>, id: &str, mut payload: Value) -> Value {
+        if let Ok(Event { hears: Hears::Screens { without }, .. }) = registry.event(id)
+            && !self.rights.contains(&Right::Screens)
+        {
+            without.iter().for_each(|field| payload[field] = Value::Null);
         }
         payload
     }
@@ -202,9 +202,22 @@ fn runs_a_program(given: &Values) -> bool {
     given.get("command").and_then(Value::as_array).is_some_and(|c| !c.is_empty())
 }
 
-/// What a plugin must have been allowed for a call.
-pub fn needed(traits: &Traits, given: &Values) -> impl Iterator<Item = Right> {
-    traits.rights.iter().copied().chain((traits.further)(given)).chain(runs_a_program(given).then_some(Right::Processes))
+/// Who may hear the event that a call waits for, if it does.
+fn waited_for<'a>(registry: &'a Registry<Handler>, traits: &Traits, given: &Values) -> Option<&'a Hears> {
+    let id = given.get("event").filter(|_| traits.gives == Some(Gives::Event))?.as_str()?;
+    Some(&registry.event(id).ok()?.hears)
+}
+
+/// Whether a call reads a secret that is not of the plugin `by`.
+fn reads_a_secret(registry: &Registry<Handler>, traits: &Traits, given: &Values, by: Option<&str>) -> bool {
+    let id = given.get("id").filter(|_| traits.gives == Some(Gives::Setting)).and_then(Value::as_str);
+    id.is_some_and(|id| registry.setting(id).is_ok_and(|s| s.secret) && !by.is_some_and(|name| crate::settings::is_of(name, id)))
+}
+
+/// What must have been allowed for a call of the plugin `by`, or of somebody who is none.
+pub fn needed(registry: &Registry<Handler>, traits: &Traits, given: &Values, by: Option<&str>) -> impl Iterator<Item = Right> {
+    let told = waited_for(registry, traits, given).and_then(Hears::right).or(reads_a_secret(registry, traits, given, by).then_some(Right::Processes));
+    traits.rights.iter().copied().chain((traits.further)(given)).chain(told).chain(runs_a_program(given).then_some(Right::Processes))
 }
 
 /// Whether a plugin with those rights may do this.
@@ -213,7 +226,11 @@ pub fn allowed(registry: &Registry<Handler>, name: &str, rights: &BTreeSet<Right
     let Ok(command) = registry.command(&call.command) else { return Ok(()) };
     let traits = command.handler.traits();
     (traits.guard)(name, &call.arguments)?;
-    match needed(&traits, &call.arguments).find(|r| !rights.contains(r)) {
+    // A plugin listens to what is its own. By waiting it would hear what is of the others.
+    if waited_for(registry, &traits, &call.arguments) == Some(&Hears::Owner) {
+        return Err(format!("Plugin {name} cannot use `app.wait` for list events. Only the plugin that opened the list receives them; use `ori.on` instead."));
+    }
+    match needed(registry, &traits, &call.arguments, Some(name)).find(|r| !rights.contains(r)) {
         Some(right) => Err(format!("Plugin {name} tried {}, which needs the {} permission. Allow it in settings if you trust the plugin.", call.command, json!(right))),
         None => Ok(()),
     }
@@ -231,15 +248,15 @@ impl Plugins {
     }
 
     /// Tells every plugin that listens. The payload is made only for one.
-    pub fn emit(&self, id: &str, payload: impl Fn() -> Value) {
+    pub fn emit(&self, registry: &Registry<Handler>, id: &str, payload: impl Fn() -> Value) {
         for entry in self.entries.values().map(Entry::at_work).filter(|e| e.listens.contains(id)) {
-            entry.plugin.event(id, entry.source.readable(id, payload()));
+            entry.plugin.event(id, entry.source.readable(registry, id, payload()));
         }
     }
 
-    pub fn emit_to(&self, name: &str, id: &str, payload: &Value) {
+    pub fn emit_to(&self, registry: &Registry<Handler>, name: &str, id: &str, payload: &Value) {
         if let Some(entry) = self.entries.get(name).map(Entry::at_work).filter(|e| e.listens.contains(id)) {
-            entry.plugin.event(id, entry.source.readable(id, payload.clone()));
+            entry.plugin.event(id, entry.source.readable(registry, id, payload.clone()));
         }
     }
 
@@ -342,20 +359,13 @@ impl App {
                     return reply.send(Answer::Error(problem));
                 }
                 // What new code shows comes with it, all at once.
-                let kept = match call.command.as_str() {
-                    "view.show" => Some(&mut entry.shows),
-                    "pane.flag" => Some(&mut entry.flags),
-                    "keys.enter" => Some(&mut entry.modes),
-                    _ => None,
-                };
-                if !old && !entry.loaded {
-                    if let Some(kept) = kept {
-                        kept.push(call.arguments);
+                if !old && !entry.loaded && let Ok(command) = self.registry.command(&call.command) {
+                    let traits = command.handler.traits();
+                    if traits.with_code.is_some() {
+                        entry.held.entry(call.command).or_default().push(call.arguments);
                         return reply.send(Answer::Result(Value::Null));
                     }
-                    // It leaves the one that it has just asked for.
-                    if call.command == "keys.leave" && entry.modes.pop().is_some() {
-                        entry.modes.clear();
+                    if traits.undoes.is_some_and(|id| entry.held.remove(id).is_some()) {
                         return reply.send(Answer::Result(Value::Null));
                     }
                 }
@@ -423,7 +433,7 @@ impl App {
             }
             Declaration::Event(event) => registry.add_event(&owner, event),
             // The event may be of a plugin that comes later.
-            Declaration::Listen(id) if id == printed::EVENT && !entry.source.rights.contains(&Right::Screens) => {
+            Declaration::Listen(id) if !entry.source.may_listen(&self.registry, &id) => {
                 return Err(format!("Plugin {name} cannot receive event {id} without the screens permission. Allow that permission for this plugin."));
             }
             Declaration::Listen(id) => {
@@ -559,6 +569,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_is_held_while_a_plugin_loads_is_said_by_its_commands() {
+        let registry = crate::commands::registry();
+        let held = |id: &str| registry.command(id).unwrap().handler.traits().with_code.is_some();
+        assert!(["view.show", "pane.flag", "keys.enter"].into_iter().all(held) && !held("tab.new"));
+        for (_, command) in registry.commands() {
+            // What takes nothing back would act at once on what is not there yet.
+            assert!(command.handler.traits().undoes.is_none_or(held), "{}", command.id);
+        }
+        assert_eq!(registry.command("keys.leave").unwrap().handler.traits().undoes, Some("keys.enter"));
+    }
+
+    #[test]
+    fn a_secret_of_a_plugin_is_read_by_itself_and_by_those_who_may_start_programs() {
+        let text = "version = '1'\napi = 1\n[[settings]]\nid = 'mine.token'\ntitle = 'Token'\npage = 'plugins/mine'\nkind = { type = 'text' }\ndefault = ''\nsecret = true\n";
+        let [secret] = <[_; 1]>::try_from(Manifest::parse(text).unwrap().settings).unwrap();
+        let open = ori_core::Setting { id: "mine.size".into(), secret: false, ..secret.clone() };
+        let mut registry = crate::commands::registry();
+        for setting in [secret, open] {
+            registry.add_setting(&Owner::Plugin("mine".into()), setting).unwrap();
+        }
+        let reads = |name: &str, id: &str, rights: &[Right]| {
+            let call = Call { command: "settings.get".into(), arguments: Values::from_iter([("id".into(), json!(id))]), window: None, most: None };
+            allowed(&registry, name, &rights.iter().copied().collect(), &call).is_ok()
+        };
+        assert!(reads("mine", "mine.token", &[]) && reads("other", "mine.size", &[]));
+        assert!(!reads("other", "mine.token", &[Right::Screens]) && !reads("min", "mine.token", &[]) && !reads("mine", "input.keys", &[]));
+        assert!(reads("other", "mine.token", &[Right::Processes]));
+    }
+
+    #[test]
     fn a_plugin_does_only_what_it_was_allowed_to() {
         let registry = crate::commands::registry();
         let asks = |command: &str, arguments: Value, rights: &[Right]| {
@@ -627,12 +667,27 @@ mod tests {
     #[test]
     fn what_was_typed_is_told_only_to_those_who_may_read_screens() {
         let source = |rights: &[Right]| Source { directory: PathBuf::new(), stamp: Stamp::default(), rights: rights.iter().copied().collect(), by_hand: false, ours: false };
-        let told = |rights: &[Right]| source(rights).readable(events::COMMAND_FINISHED, json!({ "exit": 0, "command": "login secret" }));
+        let registry = crate::commands::registry();
+        let told = |rights: &[Right]| source(rights).readable(&registry, crate::events::COMMAND_FINISHED, json!({ "exit": 0, "command": "login secret" }));
         assert_eq!(told(&[Right::Files]), json!({ "exit": 0, "command": null }));
         assert_eq!(told(&[Right::Screens])["command"], "login secret");
-        let asked = |rights: &[Right]| source(rights).readable(crate::watching::ASKED, json!({ "text": "Password for me:", "hidden": true }));
+        let asked = |rights: &[Right]| source(rights).readable(&registry, crate::watching::ASKED, json!({ "text": "Password for me:", "hidden": true }));
         assert_eq!(asked(&[Right::Input]), json!({ "text": null, "hidden": true }));
         assert_eq!(asked(&[Right::Screens])["text"], "Password for me:");
+        // Its own list tells a plugin all, whatever its rights.
+        let typed = json!({ "id": "mine.list", "text": "hush", "value": 1 });
+        assert_eq!(source(&[]).readable(&registry, crate::overlay::MOVED, typed.clone()), typed);
+        assert!(source(&[]).may_listen(&registry, crate::overlay::MOVED) && source(&[]).may_listen(&registry, crate::watching::ASKED));
+        assert!(!source(&[Right::Input]).may_listen(&registry, crate::printed::EVENT) && source(&[Right::Screens]).may_listen(&registry, crate::printed::EVENT));
+        // What is left out is a field that can be missing.
+        for (_, event) in registry.events() {
+            if let Hears::Screens { without } = &event.hears {
+                for name in without {
+                    let field = event.payload.0.iter().find(|f| f.name == *name).unwrap_or_else(|| panic!("{} has no {name}", event.id));
+                    assert!(matches!(field.kind, ori_core::Kind::Optional { .. }), "{} {name}", event.id);
+                }
+            }
+        }
     }
 
     #[test]

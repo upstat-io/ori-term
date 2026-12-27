@@ -212,18 +212,16 @@ impl App {
         self.emit(CHANGED, &json!({ "mode": null }));
     }
 
-    /// Ends a mode of a plugin that is gone or has other code now.
-    pub fn leave_mode_of(&mut self, plugin: &str) {
-        if self.keying.mode().is_some_and(|m| matches!(&m.maker, Maker::Plugin(name) if name == plugin)) {
+    /// Ends the mode of a plugin that is gone or has other code now, and turns on what that asked
+    /// for. Of several the last counts.
+    fn change_mode(&mut self, plugin: &str, modes: &[Values]) {
+        let maker = Maker::Plugin(plugin.into());
+        if self.keying.mode().is_some_and(|m| m.maker == maker) {
             self.leave_mode();
         }
-    }
-
-    /// Turns on what a plugin asked for while it was loading. Of several the last counts.
-    pub fn enter_mode_of(&mut self, plugin: &str, modes: &[Values]) {
         let Some(mut given) = modes.last().cloned() else { return };
         let ready = self.registry.prepare("keys.enter", &mut given).map(drop).map_err(Into::into);
-        let result = ready.and_then(|()| self.on_behalf(Maker::Plugin(plugin.into()), |app| app.enter_given(&given)));
+        let result = ready.and_then(|()| self.on_behalf(maker, |app| app.enter_given(&given)));
         self.note(result);
     }
 
@@ -244,7 +242,7 @@ impl App {
 }
 
 pub fn events() -> Vec<Event> {
-    let event = |id: &str, help: &str, payload| Event { id: id.into(), help: help.into(), payload };
+    let event = Event::new;
     vec![
         event(CHANGED, "Sent when a key mode turns on or off.", Schema::default().required("mode", Kind::Text.optional(), "Name of the current key mode. No value if normal keys are active.")),
         event(BEGUN, "Sent when the first part of a key sequence is typed. Sent again with empty text when the sequence finishes or is canceled.", Schema::default().required("keys", Kind::Text, "Keys typed so far in the key sequence. Empty once it ends.")),
@@ -271,11 +269,11 @@ pub fn commands() -> Vec<Declared> {
         act("keys.enter", "Turns on a key mode from the settings or one given in the call", "Scripting", Effect::Risks, enter, |app, _, _, given| {
             app.enter_given(given)?;
             Ok(Outcome::DONE)
-        }).guarded(own_mode),
+        }).guarded(own_mode).comes_with_code(App::change_mode),
         act(LEAVE, "Exit key mode", "View", Effect::Arranges, Schema::default(), |app, _, _, _| {
             app.leave_mode();
             Ok(Outcome::DONE)
-        }),
+        }).undoes("keys.enter"),
         act("keys.list", "Returns all shortcuts and what each runs", "Scripting", Effect::Reads, Schema::default().with_default("mode", Kind::Text.optional(), Value::Null, "Name of a key mode. Uses the active key mode when omitted, or the normal shortcuts if none is active."), |app, _, _, given| {
             let bindings = match given.get("mode").and_then(Value::as_str) {
                 Some(name) => {

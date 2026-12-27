@@ -17,7 +17,12 @@ use std::io::{Read, Write};
 /// Goes up when an older side could take a message for something else than it is, and when new
 /// shells are to have what an older daemon cannot do. An update ends no daemon, and with the same
 /// number the old one would be asked for new shells too, for as long as one of its own is open.
-pub const PROTOCOL: u32 = 5;
+///
+/// 5 and 6 say the same. On Windows the shells of a daemon with 5 cannot be stopped by Ctrl+C, so new
+/// ones must not begin there. Elsewhere nothing is wrong with it, and with another number a person
+/// who goes back to the version before would not find the shells that are open. The next is 7
+/// everywhere.
+pub const PROTOCOL: u32 = if cfg!(windows) { 6 } else { 5 };
 
 /// The longest message, in bytes, and the longest that is passed on with it.
 const LONGEST: usize = 64 << 20;

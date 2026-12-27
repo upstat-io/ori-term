@@ -85,7 +85,7 @@ function ori.setting(spec)
     must(raw.declare({ setting = {
         id = spec.id, title = spec.title or spec.id, help = spec.help or "", page = spec.page or "Plugins",
         scope = spec.scope or "global", kind = kind(spec.kind), default = spec.default,
-        unit = spec.unit, options = spec.options, also = spec.also,
+        unit = spec.unit, options = spec.options, also = spec.also, secret = spec.secret,
     } }))
 end
 

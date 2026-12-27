@@ -24,6 +24,7 @@ use crate::tmux::Tie;
 use anyhow::Result;
 use ori_core::Registry;
 use ori_mux::{ContentId, Rect};
+use ori_pty::Question;
 use ori_render::folds::Fold;
 use ori_render::quad;
 use ori_render::text::Cells;
@@ -112,6 +113,17 @@ impl Site {
         };
         (self.area.x + from(self.area.width, columns, self.cells.width, self.beside), self.area.y + from(self.area.height, rows, self.cells.height, self.padding))
     }
+}
+
+/// What somebody who asks for the state of the app is told.
+pub struct Tells {
+    /// The values of all settings, on an open settings screen.
+    pub all: bool,
+    /// What is on the screens. Without it a selection is told to be there and no more, as all of the
+    /// scrollback can be selected and would be copied for nobody.
+    pub texts: bool,
+    /// What runs in all panes, for which the app stands still.
+    pub runs: Question,
 }
 
 pub struct Console {
@@ -490,19 +502,28 @@ impl Console {
         })
     }
 
-    pub fn state(&self) -> Value {
+    /// What runs is said to be unknown if the system has not told it in time.
+    pub fn state(&self, tells: &Tells) -> Value {
         let (area, (x, y)) = (self.site.area, self.site.origin());
         // A name of a folder need not be text, and JSON has no form for one that is not.
         let directory = self.whereabouts().map(|d| d.to_string_lossy().into_owned());
-        self.pane.with(|t| {
+        // Asked before the terminal is held, or what the program prints would wait for the answer.
+        let running = self.pane.running_within(&tells.runs);
+        let mut state = self.pane.with(|t| {
+            let selection = self.pane.selection.as_ref().map(|s| if tells.texts { s.text(t.grid()) } else { String::new() });
             json!({
-                "title": self.title(), "tab_title": self.tab_title(), "program": self.program, "contexts": contexts(t), "running": self.pane.running(), "variables": self.variables, "flags": flags::state(&self.flags), "doing": doing::state(t), "tmux": self.tmux.as_ref().map(Tie::state), "directory": directory, "watches": self.pane.watches(), "news": self.news, "done": self.done,
+                "title": self.title(), "tab_title": self.tab_title(), "program": self.program, "contexts": contexts(t), "running": running, "variables": self.variables, "flags": flags::state(&self.flags), "doing": doing::state(t), "tmux": self.tmux.as_ref().map(Tie::state), "directory": directory, "watches": self.pane.watches(), "news": self.news, "done": self.done,
                 "area": { "x": area.x, "y": area.y, "width": area.width, "height": area.height }, "origin": { "x": x, "y": y },
                 "rows": t.grid().size().rows, "columns": t.grid().size().columns, "first_line": self.pane.first_line(t), "text_steps": self.steps, "shift": self.shift(), "lines": t.grid().numbers().end,
                 "cursor": { "row": t.cursor().row, "column": t.cursor().column, "visible": t.mode(Mode::CursorVisible) },
-                "alternate": t.is_alternate(), "mouse": input::wants_clicks(t), "drops": self.handing.as_ref().map(Handing::state), "drags": self.pane.outgoing.state(), "ended": self.pane.ended, "selected": self.pane.selection.is_some(), "selection": self.pane.selection.as_ref().map(|s| s.text(t.grid())), "find": self.pane.finding.as_ref().map(|f| f.state()), "caret": self.pane.caret.map(|c| c.state()), "picking": self.pane.picking.as_ref().map(|p| p.state()), "link": self.pane.over.as_ref().map(|o| o.state()),
+                "alternate": t.is_alternate(), "mouse": input::wants_clicks(t), "drops": self.handing.as_ref().map(Handing::state), "drags": self.pane.outgoing.state(), "ended": self.pane.ended, "selected": self.pane.selection.is_some(), "selection": selection, "find": self.pane.finding.as_ref().map(|f| f.state()), "caret": self.pane.caret.map(|c| c.state()), "picking": self.pane.picking.as_ref().map(|p| p.state()), "link": self.pane.over.as_ref().map(|o| o.state()),
             })
-        })
+        });
+        // Nothing there and no answer look the same otherwise.
+        if running.is_none() {
+            state["unknown"] = json!(["running"]);
+        }
+        state
     }
 
     /// The cursor's cell, as wide as the letters of its line are.
@@ -1114,7 +1135,7 @@ pub mod mouse {
         let spec = Spec { inherited: Some(Arc::new(inherited)), ..Spec::default() };
         let (console, _) = console_of(&spec, "");
         assert!(console.inherited == spec.inherited, "for its program to run once more");
-        let told = format!("{} {:?} {spec:?} {}", console.state(), console.inherited, serde_json::to_string(&spec).unwrap());
+        let told = format!("{} {:?} {spec:?} {}", console.state(&telling(true)), console.inherited, serde_json::to_string(&spec).unwrap());
         assert!(!told.contains("hush") && !told.contains("THEIRS"), "{told}");
     }
 
@@ -1312,7 +1333,45 @@ pub mod mouse {
         let (mut console, _read) = console("");
         // As the system says where a shell is that went there.
         console.directory = Some(std::os::unix::ffi::OsStringExt::from_vec(b"/srv/\xff".to_vec())).map(|n: std::ffi::OsString| n.into());
-        assert_eq!(console.state()["directory"], "/srv/\u{fffd}");
+        assert_eq!(console.state(&telling(true))["directory"], "/srv/\u{fffd}");
+    }
+
+    fn telling(texts: bool) -> Tells {
+        Tells { all: false, texts, runs: Question::within(Duration::ZERO) }
+    }
+
+    #[test]
+    fn a_pane_whose_program_the_system_does_not_name_in_time_says_so() {
+        struct Stuck(Line);
+        impl Source for Stuck {
+            fn writer(&self) -> Writer {
+                self.0.writer()
+            }
+            fn resize(&self, size: Size) -> Result<()> {
+                self.0.resize(size)
+            }
+            fn running(&self) -> Option<String> {
+                panic!("nobody may wait for this")
+            }
+            fn running_within(&self, _: &Question) -> std::result::Result<Option<String>, ori_pty::Late> {
+                Err(ori_pty::Late)
+            }
+            fn directory(&self) -> Option<PathBuf> {
+                None
+            }
+        }
+        struct Slow(Sender<Vec<u8>>);
+        impl Host for Slow {
+            fn start(&self, _: &Spec, _: Size, _: Hear) -> Result<Box<dyn Source>> {
+                Ok(Box::new(Stuck(Line(Writer::to(Reads(self.0.clone()))?))))
+            }
+        }
+        let (usual, _read) = console("");
+        let spec = Spec::default();
+        let slow = Console::spawn(&Slow(channel().0), &Begin::from(&spec), usual.site, Rules::default(), &Arc::new(Theme::built_in()), |_| ()).unwrap();
+        let state = slow.state(&telling(true));
+        assert_eq!((&state["running"], &state["unknown"], &state["columns"]), (&Value::Null, &json!(["running"]), &json!(10)));
+        assert!(usual.state(&telling(true)).get("unknown").is_none());
     }
 
     #[test]
@@ -1323,13 +1382,18 @@ pub mod mouse {
         console.pane.start_finding(crate::finding::Wanted { text: "hush".into(), ..Default::default() }, crate::find::Case::Smart);
         let list = json!({ "id": "mine.list", "text": "hush", "rows": [{ "title": "hush" }], "count": 1 });
         let asleep = json!({ "asleep": true, "title": "a title", "command": "hush", "with": ["hush"], "text": "hush" });
-        let mut state = json!({ "id": 1, "title": "a title", "problem": "hush", "signs": ["hush"], "overlay": list, "tabs": [{ "id": 2, "panes": [console.state(), asleep], "later": "hush" }], "later": { "deep": "hush" } });
+        let mut state = json!({ "id": 1, "title": "a title", "problem": "hush", "signs": ["hush"], "overlay": list, "tabs": [{ "id": 2, "panes": [console.state(&telling(true)), asleep], "later": "hush" }], "later": { "deep": "hush" } });
         let pane = &state["tabs"][0]["panes"][0];
         for field in ["selection", "find", "contexts"] {
             assert!(pane[field].to_string().contains("hush"), "{field} has it for those who may: {pane}");
         }
         assert_eq!(pane["selected"], true);
+        // For those who may not, it is not even copied, and that something is missing is still said.
+        let mut bare = json!({ "tabs": [{ "panes": [console.state(&telling(false))] }] });
+        assert_eq!(bare["tabs"][0]["panes"][0]["selection"], "");
+        crate::control::without_texts(&mut bare);
         crate::control::without_texts(&mut state);
+        assert_eq!(bare["tabs"][0]["panes"][0], state["tabs"][0]["panes"][0]);
         assert!(!state.to_string().contains("hush"), "{state}");
         // What plugins without rights go by stays, and what is missing is said.
         let (tab, pane) = (&state["tabs"][0], &state["tabs"][0]["panes"][0]);
@@ -1339,7 +1403,7 @@ pub mod mouse {
         assert!([&state, tab, pane, &pane["contexts"][0], &tab["panes"][1]].iter().all(|of| of["left_out"] == true), "{state}");
         // Where nothing is missing, nothing is said.
         let (plain, _read) = self::console("");
-        let mut state = json!({ "id": 1, "overlay": null, "tabs": [{ "id": 2, "panes": [plain.state()] }] });
+        let mut state = json!({ "id": 1, "overlay": null, "tabs": [{ "id": 2, "panes": [plain.state(&telling(false))] }] });
         let whole = state.clone();
         crate::control::without_texts(&mut state);
         assert_eq!(state, whole);

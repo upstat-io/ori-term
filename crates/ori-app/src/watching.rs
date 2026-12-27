@@ -5,6 +5,7 @@
 
 use crate::app::App;
 use ori_mux::ContentId;
+use ori_pty::Question;
 use ori_vt::Terminal;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -107,11 +108,13 @@ impl App {
         self.watched.known.retain(|content, _| consoles.contains_key(content));
         self.watched.asked.retain(|content, _| consoles.contains_key(content));
         let asks = self.is_told(ASKED);
+        // Before looking, or what comes meanwhile would be missed. One look is for all of them.
+        due.iter().filter_map(|(content, _)| self.consoles.get(content)).for_each(|c| c.pane.listen());
+        let question = Question::within(crate::typing::PATIENCE);
         for (content, look) in due {
             let Some(console) = self.consoles.get(&content) else { continue };
-            // Before looking, or what comes meanwhile would be missed.
-            console.pane.listen();
-            let runs = console.pane.running();
+            // Without an answer all stays as it was told, until the pane prints again.
+            let Some(runs) = console.pane.running_within(&question) else { continue };
             // A shell that waits for a command asks nothing.
             let open = if asks && runs.is_some() { console.pane.with(Open::of) } else { None };
             let hidden = open.as_ref().and_then(|_| console.pane.hides());
