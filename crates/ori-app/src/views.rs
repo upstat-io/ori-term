@@ -6,6 +6,7 @@
 use crate::app::App;
 use crate::chrome::Area;
 use crate::commands::{act, Declared, Outcome};
+use crate::outside::Maker;
 use crate::theme::Chrome;
 use anyhow::{Context, bail};
 use ori_core::{Effect, Kind, Schema, Values};
@@ -253,10 +254,12 @@ pub struct Shown {
     /// Only there, or in every window.
     window: Option<u64>,
     piece: Piece,
+    /// Whose it is. A click does no more than that one may.
+    maker: Maker,
 }
 
 impl Shown {
-    fn read(given: &Values) -> Result<Self, String> {
+    fn read(given: &Values, maker: Maker) -> Result<Self, String> {
         let number = |name: &str| given.get(name).and_then(Value::as_f64).unwrap_or_default();
         let id = given.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
         if id.is_empty() || id.len() > 100 {
@@ -265,7 +268,7 @@ impl Shown {
         let place = Place::deserialize(given.get("place").unwrap_or(&Value::Null)).map_err(|e| e.to_string())?;
         let mut reader = Reader::default();
         let piece = reader.piece(given.get("view").unwrap_or(&Value::Null), 0)?;
-        Ok(Self { id, number: 0, place, order: number("order") as i64, width: number("width"), window: given.get("window").and_then(Value::as_u64), piece })
+        Ok(Self { id, number: 0, place, order: number("order") as i64, width: number("width"), window: given.get("window").and_then(Value::as_u64), piece, maker })
     }
 
     pub fn view(&self, c: &Chrome, hover: Option<Area>) -> View<Area> {
@@ -386,7 +389,7 @@ pub fn own_view(plugin: &str, given: &Values) -> Result<(), String> {
 
 impl App {
     fn show_view(&mut self, given: &Values) -> anyhow::Result<()> {
-        let new = Shown::read(given).map_err(anyhow::Error::msg)?;
+        let new = Shown::read(given, self.outside.maker()).map_err(anyhow::Error::msg)?;
         if self.views.show(new) {
             self.views_changed();
         }
@@ -395,10 +398,11 @@ impl App {
 
     /// Shows these in the place of all that a plugin showed.
     pub fn change_views(&mut self, plugin: &str, shows: &[Values]) {
-        let mut changed = self.views.hide(|s| is_of(&s.id, plugin) && !shows.iter().any(|g| g.get("id").is_some_and(|id| *id == s.id)));
+        let maker = Maker::Plugin(plugin.into());
+        let mut changed = self.views.hide(|s| s.maker == maker && !shows.iter().any(|g| g.get("id").is_some_and(|id| *id == s.id)));
         for given in shows {
             let mut given = given.clone();
-            let read = self.registry.prepare("view.show", &mut given).map_err(|e| e.to_string()).and_then(|_| Shown::read(&given));
+            let read = self.registry.prepare("view.show", &mut given).map_err(|e| e.to_string()).and_then(|_| Shown::read(&given, maker.clone()));
             match read {
                 Ok(new) => changed |= self.views.show(new),
                 Err(problem) => eprintln!("ori-term: {plugin}: {problem}"),
@@ -422,11 +426,11 @@ impl App {
         }
     }
 
-    /// Runs what a click on a piece is for. A plugin's may do no more than the plugin.
+    /// Runs what a click on a piece is for.
     pub fn click_view(&mut self, event_loop: &ActiveEventLoop, at: usize, number: u32, piece: u32) {
         let Some((shown, action)) = self.views.action(number, piece) else { return };
-        let (id, action) = (shown.id.clone(), action.clone());
-        self.command_of(event_loop, at, &id, action.command, action.arguments);
+        let (maker, action) = (shown.maker.clone(), action.clone());
+        self.command_of(event_loop, at, &maker, action.command, action.arguments);
     }
 }
 
@@ -439,7 +443,7 @@ pub fn commands() -> Vec<Declared> {
         .with_default("width", Kind::Number { min: 40.0, max: 2000.0 }, 200, "Width of a side panel in pixels.")
         .with_default("window", Kind::Integer { min: 0, max: i64::MAX }.optional(), Value::Null, "ID of the only window to show it in. If omitted, shows it in all windows.");
     vec![
-        act("view.show", "Adds plugin text or a panel to the window: in the status bar, tab bar, or beside or over panes", "View", Effect::Arranges, show, |app, _, _, given| {
+        act("view.show", "Adds plugin text or a panel to the window: in the status bar, tab bar, or beside or over panes", "View", Effect::Risks, show, |app, _, _, given| {
             app.show_view(given)?;
             Ok(Outcome::DONE)
         }).guarded(own_view),
@@ -452,9 +456,15 @@ pub fn commands() -> Vec<Declared> {
             Ok(Outcome::DONE)
         }).guarded(own_view),
         act("view.list", "Lists the plugin text and panels in the window", "View", Effect::Reads, Schema::default(), |app, _, _, _| {
-            let one = |s: &Shown| json!({ "id": s.id, "number": s.number, "place": PLACES[s.place as usize], "window": s.window, "text": s.told().0, "clicks": s.told().1.len() });
+            // Another plugin may show there what it read on a screen.
+            let texts = app.tells_texts();
+            let one = |s: &Shown| {
+                let mut told = json!({ "id": s.id, "number": s.number, "place": PLACES[s.place as usize], "window": s.window, "clicks": s.told().1.len() });
+                if texts { told["text"] = json!(s.told().0) } else { told["left_out"] = json!(true) }
+                told
+            };
             Ok(app.views.shown.iter().map(one).collect::<Value>().into())
-        }),
+        }).unlisted(),
     ]
 }
 
@@ -469,7 +479,7 @@ mod tests {
     fn shown(id: &str, place: &str, view: Value) -> Result<Shown, String> {
         let mut given = Values::from_iter([("id".to_string(), json!(id)), ("place".into(), json!(place)), ("view".into(), view)]);
         commands()[0].command.arguments.check(&mut given).map_err(|e| e.to_string())?;
-        Shown::read(&given)
+        Shown::read(&given, Maker::Plugin(id.split('.').next().unwrap().into()))
     }
 
     #[test]
@@ -521,10 +531,10 @@ mod tests {
         let at = |offset, y| {
             let mut out = Painted::default();
             paint(&panel.panel(&colors, None, offset, true), Rect { x: 0, y: 0, width: 200, height: 100 }, colors.base, 1.0, &mut Text::new(TextOptions::default(), 2048), &mut out);
-            (out.at(20, y).copied(), out.offset)
+            (out.at(20, y).copied(), out.offsets)
         };
-        assert_eq!(at(0.0, 30), (Some(Area::Piece(4, 1)), Some(0.0)));
-        assert_eq!(at(400.0, 30), (Some(Area::Piece(4, 21)), Some(400.0)));
-        assert_eq!(at(9000.0, 99), (Some(Area::Piece(4, 49)), Some(900.0)));
+        assert_eq!(at(0.0, 30), (Some(Area::Piece(4, 1)), vec![0.0]));
+        assert_eq!(at(400.0, 30), (Some(Area::Piece(4, 21)), vec![400.0]));
+        assert_eq!(at(9000.0, 99), (Some(Area::Piece(4, 49)), vec![900.0]));
     }
 }

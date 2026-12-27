@@ -441,12 +441,7 @@ impl Machine {
         }
     }
 
-    /// Another number, of three bits, whenever that is another, but for some of the names.
-    pub(super) fn drags_key(&self) -> u128 {
-        self.gives_drags.as_ref().map_or(0, |s| 1 | (!s.machine.is_empty() as u128) << 1 | (s.id as u128 & 1) << 2)
-    }
-
-    pub(super) fn drags_again(&self, out: &mut String) {
+    pub(super) fn drags_again(&self, out: &mut dyn Write) {
         if let Some(source) = &self.gives_drags {
             let id = if source.id > 0 { format!(":i={}", source.id) } else { String::new() };
             let _ = write!(out, "\x1b]72;t=o:x=1{id};{}\x1b\\", source.machine);

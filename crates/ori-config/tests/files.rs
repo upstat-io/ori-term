@@ -1,7 +1,7 @@
 //! Settings files as people write them, change them and break them.
 
 use ori_config::{Change, Problem, Watch, change, load, print, problem_at, read, save};
-use ori_core::{Kind, Owner, Registry, Setting, SettingScope};
+use ori_core::{Kind, Meaning, Owner,Registry, Setting, SettingScope};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -73,6 +73,26 @@ fn one_bad_value_costs_only_itself() {
         "line 9, column 8: Profile `home` must be a table. Put its settings under a heading such as `[profiles.home]`.".into(),
         "line 11, column 1: Setting `text.size` cannot be set per profile. Move it out of the profile.".into(),
     ]);
+}
+
+#[test]
+fn an_earlier_word_is_read_as_the_present_one_and_told_to_nobody() {
+    let mut registry = registry();
+    let setting = Setting {
+        scope: SettingScope::Profile,
+        kind: Kind::Choice { options: vec!["cover".into(), "center".into()] },
+        default: json!("cover"),
+        options: vec![Meaning { word: "center".into(), title: "In the middle".into(), help: String::new(), docs: String::new(), earlier: Some("centre".into()) }],
+        id: "picture.fit".into(),
+        ..registry.setting("text.size").unwrap().clone()
+    };
+    registry.add_setting(&Owner::App, setting.clone()).unwrap();
+    let (settings, problems) = read("picture.fit = 'centre'\n[profiles.work]\npicture.fit = 'centre'\n", &registry, &[]).unwrap();
+    assert_eq!(problems, []);
+    assert_eq!([None, Some("work")].map(|p| settings.get(&setting, p).clone()), [json!("center"), json!("center")]);
+    let (_, problems) = read("picture.fit = 'middle'\n", &registry, &[]).unwrap();
+    let told = problems[0].to_string() + &print(&registry) + &serde_json::to_string(&setting).unwrap();
+    assert!(told.contains("center") && !told.contains("centre"), "{told}");
 }
 
 #[test]

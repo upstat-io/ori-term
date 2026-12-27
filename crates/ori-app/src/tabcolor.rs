@@ -6,6 +6,7 @@ use crate::chrome::Area;
 use crate::commands::{Declared, Outcome, act};
 use crate::overlay::Open;
 use crate::picker::{Choice, Item, Picker};
+use crate::restore::duplicate;
 use crate::theme::{TAB_COLORS, tab_color};
 use crate::window::Under;
 use anyhow::{Context, Result, bail};
@@ -39,6 +40,7 @@ pub fn commands() -> Vec<Declared> {
             app.open_tab_menu(at, app.tab_meant(at, given)?)?;
             Ok(Outcome::DONE)
         }),
+        duplicate::acts::command(),
     ]
 }
 
@@ -85,7 +87,7 @@ impl App {
             let keys = self.keys_of(id, &Values::new()).split("  ").next().unwrap_or_default().to_string();
             anyhow::Ok(Item { title, detail: String::new(), keys, also: String::new(), choice: Choice::Command(id.into(), given.clone()) })
         };
-        let items = ["tab.rename", "tab.color", "tab.close"].into_iter().map(item).collect::<Result<_>>()?;
+        let items = ["tab.rename", "tab.color", "tab.duplicate", "tab.close"].into_iter().map(item).collect::<Result<_>>()?;
         self.open_overlay(at, Open::list(Picker::menu(place, items)), None);
         Ok(())
     }

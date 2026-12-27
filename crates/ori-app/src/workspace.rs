@@ -1,6 +1,7 @@
 //! Windows, tabs and panes as the app runs them: the session says what there is,
 //! and here programs and windows are made to follow it.
 
+pub use crate::system::Shown;
 use crate::app::{App, Signal};
 use crate::commands::{act, Declared, Ends, Outcome};
 use crate::pane::Begin;
@@ -8,7 +9,7 @@ use crate::restore::Look;
 use crate::console::{Console, Site};
 use crate::control;
 use crate::access::Access;
-use crate::graphics::{Canvas, Graphics, Started};
+use crate::graphics::{Canvas, Graphics, NoneFaster, Started};
 use crate::hosts::Beside;
 use crate::installed;
 use crate::window::{self, Spot, Start, Window};
@@ -19,7 +20,7 @@ use crate::tmux;
 use anyhow::{Context, Result, bail};
 use ori_core::{Effect, Kind, Schema, Values};
 use ori_mux::{ContentId, Node, Pane, PaneId, Part, Place, Side, TabId, WindowId};
-use ori_pty::Spec;
+use ori_pty::{Spec, give_back};
 use ori_tmux::Talk;
 
 use serde_json::{Value, json};
@@ -81,13 +82,6 @@ fn is_even(node: &Node, pane: PaneId) -> bool {
     let direct = split.children().any(|(_, n)| matches!(n, Node::Pane(p) if p.id == pane));
     let even = split.children().all(|(share, _)| (share * split.children().len() as f64 - 1.0).abs() < 1e-6);
     if direct { even } else { split.children().find(|(_, n)| n.has_pane(pane)).is_none_or(|(_, n)| is_even(n, pane)) }
-}
-
-/// How a window comes up at first. Not every system lets others ask for it.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Shown {
-    pub minimized: bool,
-    pub maximized: bool,
 }
 
 impl App {
@@ -293,7 +287,7 @@ impl App {
             self.tie_dropdown(&handle);
         }
         handle.set_ime_allowed(true);
-        let native = system::Native::new(&handle, id, &self.proxy, self.theme.chrome.base);
+        let native = system::Native::new(&handle, id, &crate::app::system_tells(&self.proxy), self.theme.chrome.base);
         let mut window = Window::new(id, handle, native, &self.settings.now, &self.text);
         let real = window.handle.scale_factor();
         if opens && window.size == opening.to_physical(real) {
@@ -352,14 +346,40 @@ impl App {
     /// thread still works with one that failed it has to wait for the word that this is over:
     /// some drivers end the app when two devices are at work at once.
     pub fn start_graphics(&mut self, event_loop: &ActiveEventLoop, drew: bool) -> Result<()> {
+        if self.graphics.as_ref().is_some_and(|g| g.stands_in) && !self.needs_graphics() {
+            (self.starting, self.none_faster) = (None, true);
+            drop(self.leave_graphics());
+            give_back();
+            return self.make_canvases(event_loop);
+        }
         if self.graphics.is_some() || self.starting.is_some() || !self.making.is_over() || !may_start(drew, self.shown.minimized) {
+            return Ok(());
+        }
+        let needed = self.needs_graphics();
+        if self.none_faster && !needed {
             return Ok(());
         }
         let Some(window) = self.windows.first() else { return Ok(()) };
         self.starting = Some(window.id);
         let (proxy, failing) = (self.proxy.clone(), self.proxy.clone());
         let failed = move || drop(failing.send_event(Signal::GraphicsFailed));
-        Graphics::start(event_loop.owned_display_handle(), window.handle.clone(), failed, move |started| drop(proxy.send_event(Signal::Graphics(Box::new(started)))))
+        Graphics::start(event_loop.owned_display_handle(), window.handle.clone(), needed, failed, move |started| drop(proxy.send_event(Signal::Graphics(Box::new(started)))))
+    }
+
+    /// Whether anything is on that only a graphics driver does here, however slow it is.
+    fn needs_graphics(&self) -> bool {
+        self.windows.iter().any(Window::wants_through) || !self.settings.now.effects.files.is_empty()
+    }
+
+    /// Lets go of the driver. The windows have nothing to be drawn on then.
+    fn leave_graphics(&mut self) -> Option<Graphics> {
+        // A window has room for one of them at a time.
+        for window in &mut self.windows {
+            window.canvas = None;
+            window.refresh();
+        }
+        self.making.give_up();
+        self.graphics.take()
     }
 
     /// The processor takes over from a GPU that failed, which is then started
@@ -372,16 +392,10 @@ impl App {
             self.starting = None;
         }
         eprintln!("ori-term: Could not use the GPU: {why}. The app will draw with the CPU instead, which is slower.");
-        // A window has room for one of them at a time.
-        for window in &mut self.windows {
-            window.canvas = None;
-            window.refresh();
-        }
-        if self.graphics.take().is_some_and(|g| g.effects.is_some()) {
+        if self.leave_graphics().is_some_and(|g| g.effects.is_some()) {
             self.making.blame(self.settings.now.effects.clone());
             self.fail("The graphics driver crashed. Shaders stay off until you change a shader setting or restart the app.".into());
         }
-        self.making.give_up();
         self.make_canvases(event_loop)
     }
 
@@ -389,6 +403,15 @@ impl App {
     pub fn started(&mut self, Started(result): Started) {
         let (graphics, first) = match result {
             Ok(started) => started,
+            // It is no failure, and what needs it may have been turned on by now.
+            Err(error) if error.is::<NoneFaster>() => {
+                (self.starting, self.none_faster) = (None, true);
+                give_back();
+                if self.needs_graphics() {
+                    self.windows.iter_mut().for_each(Window::refresh);
+                }
+                return;
+            }
             // Everything goes on without it.
             Err(error) => return self.note(Err(error)),
         };
@@ -519,7 +542,7 @@ impl App {
         let theirs = system.is_some() && given.get("directory").and_then(Value::as_str).is_some_and(|d| d.starts_with(['/', '~']));
         let beside = beside.filter(|b| b.system.is_none() || b.system.as_deref() == system);
         let directory = folder(given, host.is_some() || theirs)?.or(beside.and_then(there));
-        let spec = Spec { command, directory, environment: self.options.spec.environment.clone(), host, marks: false, systems_console: false };
+        let spec = Spec { command, directory, environment: self.options.spec.environment.clone(), host, marks: false, systems_console: false, inherited: None };
         Ok((self.profiled(spec, name.as_deref()), name))
     }
 
@@ -545,7 +568,8 @@ impl App {
         self.begun(self.options.spec.clone())
     }
 
-    fn begun(&self, mut spec: Spec) -> Spec {
+    /// Fills what a start left open.
+    pub fn begun(&self, mut spec: Spec) -> Spec {
         let usual = self.settings.profile(&self.registry, self.settings.now.profile.as_deref());
         // A command that is given is one of this machine.
         spec.host = usual.host.filter(|_| spec.command.is_empty());
@@ -560,7 +584,7 @@ impl App {
 
     /// Whether nobody said what to open.
     pub fn is_plain(&self) -> bool {
-        self.options.spec.command.is_empty() && !self.options.spec.directory.as_ref().is_some_and(is_chosen)
+        self.options.spec.command.is_empty() && self.options.typed.is_none() && !self.options.spec.directory.as_ref().is_some_and(is_chosen)
     }
 
     fn split(&mut self, event_loop: &ActiveEventLoop, pane: PaneId, side: Side, spec: &Spec, profile: Option<String>) -> Result<PaneId> {
@@ -665,8 +689,12 @@ fn side(given: &Values) -> Side {
     SIDES.iter().find(|s| given.get("side").and_then(Value::as_str) == Some(s.0)).map_or(Side::Right, |s| s.1)
 }
 
+fn number() -> Kind {
+    Kind::Integer { min: 0, max: i64::MAX }
+}
+
 fn id() -> Kind {
-    Kind::Integer { min: 0, max: i64::MAX }.optional()
+    number().optional()
 }
 
 /// Lets a command be about another pane than the current one.
@@ -741,14 +769,14 @@ pub fn commands() -> Vec<Declared> {
                 Ok(Outcome::DONE)
             },
         ),
-        act("tab.show", "Switch to specific tab", "Tabs", Effect::Arranges, tab(), |app, event_loop, at, given| {
+        act("tab.show", "Switch to specific tab", "Tabs", Effect::Arranges, none().required("tab", number(), "ID of the tab to bring to the front in its window. The tab can be in any window. Required."), |app, event_loop, at, given| {
             app.session.focus_tab(app.tab_meant(at, given)?)?;
             app.settle_chosen(event_loop);
             Ok(Outcome::DONE)
         }).unlisted(),
         act(
             "tab.select",
-            "Switch to tab by number",
+            "Switch to tab by position",
             "Tabs",
             Effect::Arranges,
             none().required("number", Kind::Integer { min: -1000, max: 1000 }, "Position in the tab bar, starting at 1. Use -1 for the last position."),
@@ -764,14 +792,14 @@ pub fn commands() -> Vec<Declared> {
                 Ok(Outcome::DONE)
             },
         ),
-        act("tab.go", "Switch to next tab", "Tabs", Effect::Arranges, by("Number of tabs to step right. Negative values step left."), |app, event_loop, at, given| {
+        act("tab.go", "Switch to a tab left or right", "Tabs", Effect::Arranges, by("Number of tabs to step right. Negative values step left.").named_for([("Switch to next tab", json!(1)), ("Switch to previous tab", json!(-1))]), |app, event_loop, at, given| {
             if let Some(tab) = app.tab_after(at, given["by"].as_i64().unwrap_or(1)) {
                 app.session.focus_tab(tab)?;
                 app.settle_chosen(event_loop);
             }
             Ok(Outcome::DONE)
         }),
-        act("tab.move", "Move tab right", "Tabs", Effect::Arranges, by("Number of positions to shift right. Negative values shift left."), |app, event_loop, at, given| {
+        act("tab.move", "Move tab left or right", "Tabs", Effect::Arranges, by("Number of positions to shift right. Negative values shift left.").named_for([("Move tab right", json!(1)), ("Move tab left", json!(-1))]), |app, event_loop, at, given| {
             let window = app.session.window(app.windows[at].id).context("The window was not found. It may have been closed.")?;
             let place = window.tabs().iter().position(|t| t.id() == window.active().id()).unwrap_or(0) as i64;
             let to = (place + given["by"].as_i64().unwrap_or(1)).clamp(0, window.tabs().len() as i64 - 1);
@@ -840,7 +868,7 @@ pub fn commands() -> Vec<Declared> {
                 Ok(Outcome::DONE)
             },
         ),
-        act("pane.show", "Switch to pane", "Panes", Effect::Arranges, pane(none()), |app, event_loop, at, given| {
+        act("pane.show", "Switch to pane", "Panes", Effect::Arranges, none().required("pane", number(), "ID of the pane to focus for keyboard input. The pane can be in any tab or window, and its tab is brought to the front in that window. Required."), |app, event_loop, at, given| {
             app.session.focus_pane(app.meant(at, given)?)?;
             app.settle_chosen(event_loop);
             Ok(Outcome::DONE)
@@ -935,6 +963,17 @@ mod tests {
         let registry = crate::commands::registry();
         for id in ["window.new", "tab.reopen", "workspace.last"] {
             assert!(registry.command(id).unwrap().handler.traits().anywhere, "{id}");
+        }
+    }
+
+    #[test]
+    fn bringing_a_tab_or_pane_to_the_front_needs_to_be_told_which() {
+        let registry = crate::commands::registry();
+        for (id, which) in [("tab.show", "tab"), ("pane.show", "pane")] {
+            let ready = |mut given: Values| registry.prepare(id, &mut given).map(drop).map_err(|e| e.to_string());
+            assert!(ready(Values::new()).unwrap_err().contains(&format!("{which}: required but missing")), "{id}");
+            assert!(ready(Values::from_iter([(which.to_string(), Value::Null)])).is_err(), "{id}");
+            assert_eq!(ready(Values::from_iter([(which.to_string(), json!(3))])), Ok(()), "{id}");
         }
     }
 

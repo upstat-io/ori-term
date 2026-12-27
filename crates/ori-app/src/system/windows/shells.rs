@@ -2,7 +2,7 @@
 //! the disk. No program is started for it: `wsl.exe --list` starts a service, and hangs if
 //! that does.
 
-use crate::installed::{Found, shown, shown_path};
+use crate::system::{Found, shown, shown_path};
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

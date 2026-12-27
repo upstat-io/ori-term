@@ -122,7 +122,7 @@ pub struct Scroll<I> {
     pub view: View<I>,
     /// How far down it is, which is corrected where it goes too far.
     pub offset: f64,
-    /// What must be on show.
+    /// What must be on show. It is not looked for in another scrolled view within this one.
     pub reveal: Option<I>,
     /// The colour of a strip at the right that says how much there is, and where in it one is.
     pub bar: Option<Rgba>,
@@ -269,13 +269,14 @@ pub struct Painted<I> {
     pub areas: Vec<(I, Rect)>,
     /// The cursor of a line, for the list an input method shows.
     pub cursor: Option<Rect>,
-    /// How far down the scrolled view is after all.
-    pub offset: Option<f64>,
+    /// How far down each scrolled view is after all, in the order of the tree. One within another
+    /// is left out.
+    pub offsets: Vec<f64>,
 }
 
 impl<I> Default for Painted<I> {
     fn default() -> Self {
-        Self { quads: Vec::new(), areas: Vec::new(), cursor: None, offset: None }
+        Self { quads: Vec::new(), areas: Vec::new(), cursor: None, offsets: Vec::new() }
     }
 }
 
@@ -298,24 +299,26 @@ enum Axis {
 struct Painter<'a, I> {
     text: &'a mut Text,
     scale: f64,
+    /// From where down to where anything is seen, if not everywhere.
+    seen: Option<(i32, i32)>,
     out: &'a mut Painted<I>,
 }
 
 /// Adds a tree, laid out in `area`, to what is painted already. `scale` is the
 /// screen's, and `under` the colour it lies on.
 pub fn paint<I: Clone + PartialEq>(view: &View<I>, area: Rect, under: Rgba, scale: f64, text: &mut Text, out: &mut Painted<I>) {
-    Painter { text, scale, out }.view(view, area, under);
+    Painter { text, scale, seen: None, out }.view(view, area, under);
 }
 
 /// How wide a view would be if it could, in logical pixels.
 pub fn width<I: Clone + PartialEq>(view: &View<I>, scale: f64, text: &mut Text) -> f64 {
-    let mut painter = Painter { text, scale, out: &mut Painted::default() };
+    let mut painter = Painter { text, scale, seen: None, out: &mut Painted::default() };
     painter.length(view, Axis::Row).unwrap_or(0) as f64 / scale
 }
 
 /// How high a view would be if it could, in logical pixels.
 pub fn height<I: Clone + PartialEq>(view: &View<I>, scale: f64, text: &mut Text) -> f64 {
-    let mut painter = Painter { text, scale, out: &mut Painted::default() };
+    let mut painter = Painter { text, scale, seen: None, out: &mut Painted::default() };
     painter.length(view, Axis::Column).unwrap_or(0) as f64 / scale
 }
 
@@ -328,6 +331,10 @@ impl<I: Clone + PartialEq> Painter<'_, I> {
 
     fn view(&mut self, view: &View<I>, area: Rect, under: Rgba) {
         if area.width <= 0 || area.height <= 0 {
+            return;
+        }
+        // An input method is told of the cursor of a line wherever that is.
+        if self.seen.is_some_and(|(top, bottom)| area.y + area.height <= top || area.y >= bottom) && !holds_line(view) {
             return;
         }
         if let Some(id) = &view.id {
@@ -365,18 +372,19 @@ impl<I: Clone + PartialEq> Painter<'_, I> {
         }
     }
 
-    /// Paints all of it somewhere else, and takes over the part on show.
+    /// Paints what of it is on show somewhere else, and takes that over.
     fn scroll(&mut self, scroll: &Scroll<I>, area: Rect, under: Rgba) {
         let height = self.natural(&scroll.view, Axis::Column).max(area.height);
-        let mut whole = Painted::default();
-        Painter { text: self.text, scale: self.scale, out: &mut whole }.view(&scroll.view, Rect { x: 0, y: 0, width: area.width, height }, under);
         let mut offset = (scroll.offset * self.scale).round() as i32;
-        if let Some((_, r)) = scroll.reveal.as_ref().and_then(|id| whole.areas.iter().find(|a| a.0 == *id)) {
+        if let Some((y, high)) = scroll.reveal.as_ref().and_then(|id| self.find(&scroll.view, id, (0, height))) {
             // With some room, so that what is next to it can be seen to go on.
-            let room = (area.height - r.height).clamp(0, self.pixels(24.0));
-            offset = offset.min(r.y - room).max(r.y + r.height + room - area.height);
+            let room = (area.height - high).clamp(0, self.pixels(24.0));
+            offset = offset.min(y - room).max(y + high + room - area.height);
         }
         let offset = offset.clamp(0, height - area.height);
+        let mut whole = Painted::default();
+        let seen = Some((offset, offset + area.height));
+        Painter { text: self.text, scale: self.scale, seen, out: &mut whole }.view(&scroll.view, Rect { x: 0, y: 0, width: area.width, height }, under);
         self.out.quads.extend(whole.quads.into_iter().filter_map(|q| q.placed(area.x, area.y - offset, area)));
         self.out.areas.extend(whole.areas.into_iter().filter_map(|(id, r)| {
             let (top, bottom) = ((r.y - offset).max(0), (r.y + r.height - offset).min(area.height));
@@ -391,21 +399,53 @@ impl<I: Clone + PartialEq> Painter<'_, I> {
             let width = self.pixels(4.0);
             self.out.quads.push(Quad::solid(Rect { x: area.x + area.width - width, y, width, height: long }, color));
         }
-        self.out.offset = Some(offset as f64 / self.scale);
+        self.out.offsets.push(offset as f64 / self.scale);
     }
 
     fn inset(&self, view: &View<I>) -> [i32; 4] {
         std::array::from_fn(|i| self.pixels(view.padding[i]) + view.borders[i].map_or(0, |b| self.pixels(b.width)))
     }
 
+    /// Where a named view begins and how high it is, within one that has `room`, given in the same
+    /// way. Heights are known without looking at any text, as widths are not.
+    fn find(&mut self, view: &View<I>, id: &I, room: (i32, i32)) -> Option<(i32, i32)> {
+        if room.1 <= 0 {
+            return None;
+        }
+        if view.id.as_ref() == Some(id) {
+            return Some(room);
+        }
+        let [top, _, bottom, _] = self.inset(view);
+        let inner = (room.0 + top, room.1 - top - bottom);
+        match &view.body {
+            Body::Row(children) => children.iter().find_map(|c| self.find(c, id, inner)),
+            Body::Column(children) => {
+                let spans = self.spans(children, view.gap, Axis::Column, inner.1);
+                children.iter().zip(spans).find_map(|(c, (at, length))| self.find(c, id, (inner.0 + at, length)))
+            }
+            _ => None,
+        }
+    }
+
     fn children(&mut self, children: &[View<I>], gap: f64, axis: Axis, area: Rect, under: Rgba) {
-        let gap = self.pixels(gap);
         let whole = if axis == Axis::Row { area.width } else { area.height };
+        for (child, (at, length)) in children.iter().zip(self.spans(children, gap, axis, whole)) {
+            let area = match axis {
+                Axis::Row => Rect { x: area.x + at, width: length, ..area },
+                Axis::Column => Rect { y: area.y + at, height: length, ..area },
+            };
+            self.view(child, area, under);
+        }
+    }
+
+    /// Where each child begins along its row or column, and how long it is there.
+    fn spans(&mut self, children: &[View<I>], gap: f64, axis: Axis, whole: i32) -> Vec<(i32, i32)> {
+        let gap = self.pixels(gap);
         let fixed: Vec<Option<i32>> = children.iter().map(|c| self.length(c, axis)).collect();
         let mut left = (whole - gap * (children.len() as i32 - 1) - fixed.iter().flatten().sum::<i32>()).max(0);
         let mut shares: f64 = children.iter().map(|c| if let Length::Share(s) = c.length { s } else { 0.0 }).sum();
         let mut at = 0;
-        for (child, fixed) in children.iter().zip(fixed) {
+        let span = |(fixed, child): (Option<i32>, &View<I>)| {
             let length = fixed.unwrap_or_else(|| {
                 // What rounding leaves goes to those that follow.
                 let Length::Share(share) = child.length else { return 0 };
@@ -414,14 +454,12 @@ impl<I: Clone + PartialEq> Painter<'_, I> {
                 shares -= share;
                 part
             });
+            let begins = at;
             let length = length.min(whole - at);
-            let area = match axis {
-                Axis::Row => Rect { x: area.x + at, width: length, ..area },
-                Axis::Column => Rect { y: area.y + at, height: length, ..area },
-            };
-            self.view(child, area, under);
             at += length + gap;
-        }
+            (begins, length)
+        };
+        fixed.into_iter().zip(children).map(span).collect()
     }
 
     fn length(&mut self, view: &View<I>, axis: Axis) -> Option<i32> {
@@ -667,6 +705,15 @@ impl<I: Clone + PartialEq> Painter<'_, I> {
     }
 }
 
+fn holds_line<I>(view: &View<I>) -> bool {
+    match &view.body {
+        Body::Line(_) => true,
+        Body::Row(children) | Body::Column(children) => children.iter().any(holds_line),
+        Body::Scroll(scroll) => holds_line(&scroll.view),
+        _ => false,
+    }
+}
+
 /// The colour at a share of the way through some that run evenly into each other.
 fn between(colors: &[Rgba], share: f64) -> Rgba {
     let at = share.clamp(0.0, 1.0) * (colors.len().saturating_sub(1)) as f64;
@@ -780,7 +827,7 @@ mod tests {
             let mut out = Painted::default();
             paint(&view, Rect { x: 7, y: 0, width: 20, height: 55 }, BLACK, 1.0, &mut Text::new(TextOptions::default(), 2048), &mut out);
             assert!(out.quads.iter().all(|q| q.y >= 5 && q.y as i32 + q.height as i32 <= 55));
-            (out.offset.unwrap(), out.areas.iter().map(|(id, r)| (*id, r.y, r.height)).collect::<Vec<_>>())
+            (out.offsets[0], out.areas.iter().map(|(id, r)| (*id, r.y, r.height)).collect::<Vec<_>>())
         };
         assert_eq!(show(0.0, None), (0.0, vec![("a", 5, 30), ("b", 35, 20)]));
         assert_eq!(show(40.0, None), (40.0, vec![("b", 5, 20), ("c", 25, 30)]));
@@ -794,6 +841,68 @@ mod tests {
             out.quads.iter().map(|q| (q.x, q.y, q.width, q.height)).collect::<Vec<_>>()
         };
         assert_eq!((bar(100.0), bar(50.0)), (vec![(16, 25, 4, 25)], vec![]));
+    }
+
+    /// Rows of several heights, some with parts of their own and every fifth with a line to type in.
+    fn long_list(rows: usize) -> View<usize> {
+        let row = |n: usize| {
+            let line = Line { field: Field::default(), preedit: String::new(), hint: "find".into(), font: Font::Mono, size: 11.0, color: BLACK, muted: BLACK, selection: BLACK, cursor: BLACK };
+            let more = if n % 5 == 3 { View::line(line).length(Length::Share(1.0)) } else { View::text(format!("more of {n}"), 9.0, BLACK).id(1000 + n) };
+            let words = View::column(vec![View::text(format!("row {n}"), 12.0, BLACK), View::row(vec![more, View::icon(Icon::Cross, 8.0, BLACK).id(2000 + n)]).gap(3.0)]);
+            let border = Some(Border { width: 1.0, color: BLACK });
+            words.id(n).fill([n as u8, 0, 0, 255]).borders([border, None, None, None]).padding([2.0, 3.0, (n % 4) as f64, 5.0])
+        };
+        View::column((0..rows).map(row).collect()).gap(2.0).padding([4.0, 0.0, 6.0, 0.0])
+    }
+
+    #[test]
+    fn what_is_on_show_of_a_scrolled_view_is_the_same_as_of_all_of_it() {
+        let mut text = Text::new(TextOptions::default(), 2048);
+        let place = Rect { x: 7, y: 9, width: 120, height: 100 };
+        for (rows, scale) in [(0, 1.0), (2, 1.0), (30, 1.0), (30, 1.5)] {
+            let list = long_list(rows);
+            let high = ((height(&list, scale, &mut text) * scale).round() as i32).max(place.height);
+            let mut all = Painted::default();
+            paint(&list, Rect { x: 0, y: 0, width: place.width, height: high }, BLACK, scale, &mut text, &mut all);
+            let wanted = (0..40).map(|n| (n as f64 * 31.0, None)).chain((0..rows).flat_map(|n| [(0.0, Some(n)), (9999.0, Some(1000 + n)), (200.0, Some(2000 + n))]));
+            for (offset, reveal) in wanted {
+                let mut out = Painted::default();
+                paint(&View::scroll(list.clone(), offset, reveal), place, BLACK, scale, &mut text, &mut out);
+                let down = (out.offsets[0] * scale).round() as i32;
+                let quads: Vec<_> = all.quads.iter().filter_map(|q| q.placed(place.x, place.y - down, place)).collect();
+                assert_eq!(out.quads, quads, "{rows} rows at {offset}, {reveal:?}");
+                let areas: Vec<_> = all.areas.iter().filter_map(|(id, r)| {
+                    let (top, bottom) = ((r.y - down).max(0), (r.y + r.height - down).min(place.height));
+                    (top < bottom).then_some((*id, Rect { x: place.x + r.x, y: place.y + top, height: bottom - top, ..*r }))
+                }).collect();
+                assert_eq!(out.areas, areas, "{rows} rows at {offset}, {reveal:?}");
+                assert_eq!(out.cursor, all.cursor.map(|c| Rect { x: place.x + c.x, y: place.y + c.y - down, ..c }), "also of a line that is out of sight");
+                if let Some((_, r)) = reveal.and_then(|id| all.areas.iter().find(|a| a.0 == id)) {
+                    assert!(r.y >= down && r.y + r.height <= down + place.height, "{reveal:?} is on show");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_longer_list_paints_no_more_of_its_rows() {
+        /// It counts how often it is taken over, as that is done once for each named view that is painted.
+        #[derive(PartialEq)]
+        struct Counted(std::rc::Rc<std::cell::Cell<usize>>);
+        impl Clone for Counted {
+            fn clone(&self) -> Self {
+                self.0.set(self.0.get() + 1);
+                Self(self.0.clone())
+            }
+        }
+        let painted = |rows| {
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let row = |n: usize| View::row(vec![View::text(format!("row {n}"), 12.0, BLACK)]).id(Counted(count.clone())).length(Length::Fixed(20.0));
+            let list = View::scroll(View::column((0..rows).map(row).collect()), 60.0, None);
+            paint(&list, Rect { x: 0, y: 0, width: 100, height: 100 }, BLACK, 1.0, &mut Text::new(TextOptions::default(), 2048), &mut Painted::default());
+            count.get()
+        };
+        assert_eq!([painted(10), painted(2000)], [5, 5]);
     }
 
     #[test]
@@ -879,7 +988,7 @@ mod tests {
         let mut text = Text::new(TextOptions::default(), 2048);
         let mut fit = |says: &str, letters: i32, ends| {
             let Body::Text(label) = View::<()>::text(says, 10.0, BLACK).ending(ends).body else { unreachable!() };
-            Painter::<()> { text: &mut text, scale: 1.0, out: &mut Painted::default() }.fit(says, &label, letters * 6)
+            Painter::<()> { text: &mut text, scale: 1.0, seen: None, out: &mut Painted::default() }.fit(says, &label, letters * 6)
         };
         assert_eq!((fit("shell", 5, false), fit("shells", 5, false)), ("shell".into(), "shel…".into()));
         assert_eq!((fit("ae\u{301}bc", 3, false), fit("one two", 5, false)), ("ae\u{301}…".into(), "one…".into()));

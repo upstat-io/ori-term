@@ -31,6 +31,20 @@ case a wide character without auto-wrap leaves a full row alone
   cursor 1;5
   see ghostty:Terminal.zig "disabled wraparound with wide char and no space"
 
+case what joins a character that did not fit goes with it
+  size 2x5
+  in \e[?7lAAAA👨\u{200d}👩\u{200d}♂\u{fe0f}x
+  screen |AAAAx|
+  cursor 1;5
+  see ghostty:Terminal.zig "disabled wraparound with wide char and one space"
+
+case an accent goes with the wide character that did not fit
+  size 2x5
+  in \e[?7lAAAA中\u{301}\e[1;5H\u{308}
+  screen |AAAA\u{308}|
+  cursor 1;5
+  see ghostty:Terminal.zig "disabled wraparound with wide char and one space"
+
 case writing on the left half blanks the right half
   in 中\e[Hx
   screen |x|
@@ -294,6 +308,12 @@ case a skin tone widens a narrow base
   in ☝🏽x
   cursor 1;4
   see ghostty:Terminal.zig "Fitzpatrick skin tone widens a narrow base like VS16"
+
+case a skin tone joins its picture behind a selector and a joiner
+  in 👨🏽\u{fe0f}\u{200d}👍🏽x
+  screen |👨🏽\u{fe0f}\u{200d}👍🏽x|
+  cursor 1;4
+  see kitty:text-sizing-protocol.rst "If there is no boundary"
 
 case the emoji selector widens
   in ❤\u{fe0f}x

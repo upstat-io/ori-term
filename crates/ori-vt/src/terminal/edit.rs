@@ -1,19 +1,21 @@
 //! Printing, cursor movement, erasing and scrolling.
 
+use super::written::Counts;
 use super::{Cursor, Machine, Screen, Terminal};
 use crate::bidi::Path;
-use crate::cell::{Cell, Flags, LONG, LineSize, Mark, Pen, Row, Run};
+use crate::cell::{Cell, Flags, LONG, LineSize, MAX_CLUSTER, Mark, Pen, Row, Run};
 use crate::charsets::{Charset, Letter};
 use crate::graphics::Which;
 use crate::grid::Point;
 use crate::loaded::{BLOCK, Loaded, SoftSet};
 use crate::mode::{Mode, Modes};
 use crate::parser::{Handler, ascii_len, first_character, is_c1, letters_len};
-use crate::width::{alone, columns, columns_as, is_ambiguous, is_joined_picture, is_no_character};
+use crate::width::{alone, columns, columns_as, columns_of_other, is_ambiguous, is_joined_picture, is_no_character, is_picture};
+use std::fmt::Write;
 use std::ops::Range;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 impl Terminal {
     /// Clears the scrollback, and with `screen_too` all that stands above the prompt as well.
@@ -57,6 +59,9 @@ impl Screen {
         }
     }
 }
+
+/// Stands for a letter that had no room as the last one printed. No program can print this one.
+const LEFT_OUT: char = char::MAX;
 
 /// When a character is not simply put in its cell.
 const CAREFUL: Modes = Modes::of(&[Mode::Insert]).and(Modes::COPYING);
@@ -155,12 +160,48 @@ impl Machine {
                 at += done;
                 continue;
             }
+            if plain && is_picture(c) {
+                // Taken anew, so that nothing more has to be at hand for the text that most is.
+                at += self.put_joined(c, &text[at..]);
+                continue;
+            }
             if !is_c1(c) {
-                if plain { self.put(c) } else { self.print(c) }
+                if plain { self.put_other(c) } else { self.print(c) }
             }
             at += length;
         }
         at
+    }
+
+    /// Puts a character that is no picture.
+    #[inline(never)]
+    fn put_other(&mut self, c: char) {
+        let width = if self.ambiguous_wide { self.wide_columns(c) } else { columns_of_other(c) };
+        self.put_as(c, width);
+    }
+
+    /// Puts the picture that a text begins with and all that is joined to it, which is set once
+    /// and not again with each character. Returns how many bytes that were.
+    #[inline(never)]
+    fn put_joined(&mut self, c: char, text: &[u8]) -> usize {
+        let length = c.len_utf8();
+        if self.join(c, 2) {
+            return length;
+        }
+        self.put_own(c, 2);
+        if !self.modes.get(Mode::GraphemeClusters) || self.is_left_out() {
+            return length;
+        }
+        let whole = joined_picture(text);
+        if whole.len() > length {
+            let screen = self.screen_mut();
+            let Point { row, column } = screen.cursor.point;
+            let line = screen.grid.row_mut(row);
+            let last = if screen.cursor.pending_wrap { column } else { column.saturating_sub(1) };
+            line.set_cluster(line.piece(last).start, whole);
+            self.last_printed = whole.chars().next_back();
+        }
+        whole.len()
     }
 
     /// Writes the characters at the start of a text that join nothing, up to the end of the row.
@@ -340,17 +381,19 @@ impl Machine {
             }
         }
         // A combining character with nothing before it has no cell to go in.
-        if width == 0 {
-            return;
+        if width > 0 {
+            self.put_own(c, width);
         }
+    }
+
+    /// Puts a character that joins nothing before it.
+    #[inline(always)]
+    fn put_own(&mut self, c: char, width: usize) {
         self.wrap_if_pending();
         let mut limit = self.right_limit();
         if width == 2 && self.cursor().point.column + 2 > limit {
-            if limit - self.left_limit() < 2 {
-                return;
-            }
-            if !self.modes.get(Mode::AutoWrap) {
-                return;
+            if limit - self.left_limit() < 2 || !self.modes.get(Mode::AutoWrap) {
+                return self.leave_out(c);
             }
             self.wrap_early(self.screen().cursor.point.column, limit);
         }
@@ -381,8 +424,51 @@ impl Machine {
         }
     }
 
+    /// Prints nothing of a letter that has no room, and remembers it for what may join it.
+    #[cold]
+    fn leave_out(&mut self, c: char) {
+        self.joinable = true;
+        self.last_printed = Some(LEFT_OUT);
+        self.asked.clear();
+        self.asked.push(c);
+    }
+
+    #[inline]
+    pub(super) fn is_left_out(&self) -> bool {
+        self.last_printed == Some(LEFT_OUT) && self.joinable
+    }
+
+    /// Whether a character belongs to the letter that was left out, and so is left out too. The
+    /// letter that stands before the cursor would be another one with it.
+    #[cold]
+    fn join_left_out(&mut self, c: char, width: usize) -> bool {
+        let length = self.asked.len();
+        if width > 0 && !(self.modes.get(Mode::GraphemeClusters) && self.asked.chars().next_back().is_some_and(|last| may_join(last, c))) {
+            return false;
+        }
+        self.asked.push(c);
+        let joins = width == 0 || is_one_letter(&self.asked, c);
+        if !joins || self.asked.len() > MAX_CLUSTER {
+            self.asked.truncate(length);
+        }
+        joins
+    }
+
+    /// Has a terminal that goes on as this one leave out the same letter. Its cursor is there already.
+    pub(super) fn left_out_again(&self, out: &mut dyn Write) -> bool {
+        if self.is_left_out() {
+            // One that is only wide by choice needs that choice to have no room.
+            let by_choice = self.asked.chars().next().is_some_and(|c| columns(c) < 2);
+            let _ = write!(out, "{}{}{}", if by_choice { Counts::Two.told() } else { "" }, self.asked, if by_choice { Counts::One.told() } else { "" });
+        }
+        self.is_left_out()
+    }
+
     /// Adds a character to the cluster before the cursor, if it belongs there.
     fn join(&mut self, c: char, width: usize) -> bool {
+        if self.is_left_out() {
+            return self.join_left_out(c, width);
+        }
         let clusters = self.modes.get(Mode::GraphemeClusters);
         if width > 0 && !(clusters && self.joinable) {
             return false;
@@ -408,12 +494,12 @@ impl Machine {
         if width > 0 && cell.ch == ' ' {
             return false;
         }
-        // A sign such as ♂ counts as narrow until its selector comes, and only then
-        // does the whole take two columns. Letters are joined the same way.
-        let text = line.cluster_with(target, c);
-        let emoji = text[..text.len() - c.len_utf8()].ends_with('\u{200d}') && !c.is_alphabetic();
-        // A cell pair holds no more than two columns, however Unicode joins them.
-        if width > 0 && !(emoji && is_joined_picture(&text)) && (text.graphemes(true).count() != 1 || !emoji && text.width() > 2) {
+        let mut text = std::mem::take(&mut self.asked);
+        let screen = self.screen_mut();
+        let line = screen.grid.row(row);
+        line.cluster_with(target, c, &mut text);
+        if width > 0 && !is_one_letter(&text, c) {
+            self.asked = text;
             return false;
         }
         // Presentation selectors and joined emoji can change a cell's width. No other sign
@@ -426,13 +512,14 @@ impl Machine {
         };
         let becomes = if clusters && !keeps_width && changes { text.width() } else { 0 };
         let line = screen.grid.row_mut(row);
-        line.set_cluster(target, text);
+        line.set_cluster(target, &text);
         if !wide && becomes >= 2 {
             self.widen(target, limit);
         } else if wide && becomes == 1 && !(ambiguous_wide && is_ambiguous(cell.ch)) {
             line.narrow(target);
             self.advance_cursor(target, 1, limit);
         }
+        self.asked = text;
         self.last_printed = Some(c);
         if self.modes.any(Modes::COPYING) {
             self.copies(c);
@@ -582,10 +669,13 @@ impl Machine {
         self.step_down(false);
     }
 
-    /// Where a flood of plain lines comes, nearly all of them have left the region that scrolls
-    /// before anybody can look. Those go to the scrollback at once, or nowhere if it takes none
-    /// from there, and what is left is one region of lines, for which the cursor waits at the top. Returns how many bytes that were, or none if it is not
-    /// so: then nothing has changed. All is as if each had been printed.
+    /// Puts the lines of a flood of plain text where they end up, as if each had been printed, and
+    /// returns how many bytes that were. It is none if they are too few or it is not that simple
+    /// here, and then nothing changed.
+    ///
+    /// Nearly all of them leave the region that scrolls before anybody can look. Those go to the
+    /// scrollback at once, or nowhere if it takes none from there. The cursor waits at the top of
+    /// the region for those that stay.
     // Apart, as it is seldom called from where every byte passes.
     #[inline(never)]
     pub(super) fn pass_lines(&mut self, text: &[u8]) -> usize {
@@ -1271,16 +1361,60 @@ fn may_join(previous: char, c: char) -> bool {
         '\0'..'\u{300}' | '\u{370}'..'\u{483}' => false,
         '\u{302e}' | '\u{302f}' | '\u{1f3fb}'..='\u{1f3ff}' => true,
         c if is_flag(c) => is_flag(previous),
-        '\u{2000}'..'\u{a000}' | '\u{1f000}'..'\u{1fb00}' | '\u{20000}'..'\u{40000}' => previous == JOINER,
+        '\u{2000}'..'\u{a000}' | '\u{1f000}'..'\u{1fb00}' | '\u{20000}'..'\u{40000}' => matches!(previous, JOINER | LEFT_OUT),
         _ => true,
     }
+}
+
+/// Whether a character that takes columns of its own makes one letter with those before it. It is
+/// the last of the text.
+#[inline(always)]
+fn is_one_letter(text: &str, c: char) -> bool {
+    let before = &text[..text.len() - c.len_utf8()];
+    // A sign such as ♂ counts as narrow until its selector comes, and only then
+    // does the whole take two columns. Letters are joined the same way.
+    let emoji = before.ends_with('\u{200d}') && !c.is_alphabetic();
+    if emoji && is_joined_picture(text) || matches!(c, '\u{1f3fb}'..='\u{1f3ff}') && takes_tone(before, c) {
+        return true;
+    }
+    // A cell pair holds no more than two columns, however Unicode joins them.
+    text.graphemes(true).count() == 1 && (emoji || text.width() <= 2)
+}
+
+/// The letter that a text begins with, a picture: it and what of the text is sure to join it, as
+/// long as a cell keeps that. What comes after may still join it, and is asked about by itself.
+fn joined_picture(text: &[u8]) -> &str {
+    let known = |end: usize| std::str::from_utf8(&text[..end]).unwrap_or_default();
+    let (mut end, mut joins) = (0, true);
+    while let Some((c, length)) = first_character(&text[end..]).filter(|(_, length)| end + length <= MAX_CLUSTER) {
+        let fits = match c {
+            '\u{200d}' | '\u{fe0f}' => !joins,
+            '\u{1f3fb}'..='\u{1f3ff}' => !joins && takes_tone(known(end), c),
+            _ => joins && is_picture(c),
+        };
+        if !fits {
+            break;
+        }
+        joins = c == '\u{200d}';
+        end += length;
+    }
+    known(end)
+}
+
+/// Whether a skin tone is for the picture that a text ends with. The table for whole texts counts
+/// it apart where a selector that nothing needs stands further to the front.
+fn takes_tone(text: &str, tone: char) -> bool {
+    let Some(picture) = text.trim_end_matches('\u{fe0f}').chars().next_back() else { return false };
+    let mut both = [0; 8];
+    let length = picture.encode_utf8(&mut both).len();
+    let end = length + tone.encode_utf8(&mut both[length..]).len();
+    UnicodeWidthChar::width(picture) > Some(0) && std::str::from_utf8(&both[..end]).is_ok_and(|both| both.width() == 2)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::grid::Size;
-    use unicode_width::UnicodeWidthChar;
 
     /// How far the cursor goes with a text from the start of a row.
     fn after(t: &mut Terminal, text: &str) -> usize {
@@ -1328,6 +1462,99 @@ mod tests {
             ("\u{ac00}\u{302e}", 2), ("e\u{301}\u{316}", 1), ("\u{e01}\u{e33}", 2),
         ] {
             assert_eq!(after(t, text), wide, "{}", text.escape_unicode());
+        }
+    }
+
+    /// However its bytes arrive, and also where somebody else goes on in the middle of it.
+    #[test]
+    fn a_letter_without_room_is_left_out_whole() {
+        let without_wrapping = "\x1b[?7l0123456789012345678";
+        for (before, letter) in [
+            (without_wrapping, "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"), (without_wrapping, "\u{1f9d4}\u{1f3ff}\u{200d}\u{2642}\u{fe0f}"), (without_wrapping, "\u{6f22}\u{301}"),
+            (without_wrapping, "\u{1f44d}\u{fe0f}\u{1f3fd}"), ("\x1b[?2027l\x1b[?7l0123456789012345678", "\u{1f468}\u{200d}"), ("\x1b]9110;2\x07\x1b[?7l0123456789012345678", "\u{24c2}\u{fe0f}"),
+            // More than is remembered of it.
+            (without_wrapping, &format!("\u{6f22}{}", "\u{301}".repeat(100))),
+        ] {
+            let mut empty = terminal();
+            empty.advance(before.as_bytes());
+            for cut in (0..=letter.len()).filter(|&at| letter.is_char_boundary(at)) {
+                let mut t = terminal();
+                t.set_ambiguous_wide(before.contains("9110"));
+                t.advance(before.as_bytes());
+                t.advance(&letter.as_bytes()[..cut]);
+                let mut next = terminal();
+                next.go_on(&t.again(0));
+                for t in [&mut t, &mut next] {
+                    t.advance(&letter.as_bytes()[cut..]);
+                    assert_eq!((t.grid().row(0).text(0..20), t.cursor()), (empty.grid().row(0).text(0..20), empty.cursor()), "{} at {cut}", letter.escape_unicode());
+                    t.advance(b"x");
+                    assert!(t.grid().row(0).text(0..20).ends_with('x'), "{} at {cut}", letter.escape_unicode());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_may_come_to_a_large_line_with_room_for_half_of_it() {
+        for columns in 2..6 {
+            let text = format!("\r\n\x1b#6\x1b[1;{columns}H\u{1f468}\u{200d}\u{1f469}x");
+            let [whole, parts] = [text.len(), 1].map(|piece| {
+                let mut t = Terminal::new(Size { rows: 3, columns }, 10);
+                text.as_bytes().chunks(piece).for_each(|bytes| t.advance(bytes));
+                (t.grid().numbers().map(|n| t.grid().line(n).unwrap().text(0..columns)).collect::<Vec<_>>(), t.cursor())
+            });
+            assert_eq!(whole, parts, "{columns} columns");
+        }
+    }
+
+    /// Pictures and what joins them, in any order and wherever they meet an edge.
+    #[test]
+    fn letters_are_the_same_in_one_piece_and_one_by_one() {
+        const PARTS: [&str; 35] = [
+            "\x1b#6",
+            "\u{1f468}", "\u{1f469}", "\u{1f44d}", "\u{1f525}", "\u{1f3fd}", "\u{1f3ff}", "\u{200d}", "\u{200d}", "\u{200d}", "\u{fe0f}", "\u{fe0f}", "\u{fe0e}", "\u{2642}", "\u{2764}", "\u{261d}", "\u{1f1e9}", "\u{1f1ea}", "\u{301}", "\u{94d}", "\u{915}", "\u{6f22}",
+            "\u{5d0}", "a", " ", "ab", "\r\n", "\x1b[31m", "\x1b[4;58;5;3m", "\x1b[2;3H", "\x1b[?7l", "\x1b[?7h", "\x1b[?2027l", "\x1b[?2027h", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut pick = |most: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 9) as usize % most
+        };
+        for _ in 0..20_000 {
+            let size = Size { rows: 3, columns: 2 + pick(12) };
+            // A few of them, so that they often meet.
+            let few = [(); 5].map(|_| PARTS[pick(PARTS.len())]);
+            let text: String = (0..pick(40)).map(|_| few[pick(few.len())]).collect();
+            let [whole, parts] = [text.len().max(1), 1].map(|piece| {
+                let mut t = Terminal::new(size, 100);
+                text.as_bytes().chunks(piece).for_each(|bytes| t.advance(bytes));
+                let row = |n| {
+                    let row = t.grid().line(n).unwrap();
+                    (row.wrapped, (0..row.len()).map(|c| (Cell { extra: 0, ..row.cells()[c] }, row.extra(c).cloned())).collect::<Vec<_>>())
+                };
+                (t.grid().numbers().map(row).collect::<Vec<_>>(), t.cursor(), t.state.last_printed, t.state.joinable)
+            });
+            assert!(whole == parts, "{} columns, {}\n{whole:?}\n{parts:?}", size.columns, text.escape_unicode());
+        }
+    }
+
+    /// Unicode has no boundary before a skin tone, so what stands further to the front has no say.
+    #[test]
+    fn a_skin_tone_belongs_to_its_picture_wherever_that_stands() {
+        for (text, wide) in [
+            ("\u{1f468}\u{1f3fd}\u{fe0f}\u{200d}\u{1f44d}\u{1f3fd}", 2), ("\u{1f44d}\u{fe0f}\u{fe0f}\u{200d}\u{1f44d}\u{1f3fd}", 2), ("\u{1f44d}\u{fe0f}\u{1f3fd}", 2), ("\u{261d}\u{fe0f}\u{1f3fd}", 2), ("\u{1f3c3}\u{1f3fd}", 2),
+            // What takes none has it beside it.
+            ("a\u{1f3fd}", 3), ("\u{1f525}\u{1f3fd}", 4), ("\u{1f44d}\u{1f3fd}\u{1f3fd}", 4),
+        ] {
+            let (whole, parts) = (&mut terminal(), &mut terminal());
+            whole.advance(text.as_bytes());
+            text.chars().for_each(|c| parts.advance(c.to_string().as_bytes()));
+            for t in [whole, parts] {
+                assert_eq!(t.cursor().column, wide, "{}", text.escape_unicode());
+                assert_eq!(t.grid().row(0).text(0..20), text);
+            }
         }
     }
 }

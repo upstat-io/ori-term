@@ -1,6 +1,8 @@
 //! Output without end or measure. All that a program prints may be hostile, and what is
 //! only shown must neither fill the memory nor type anything.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use ori_vt::Terminal;
 use ori_vt::grid::Size;
 use ori_vt::terminal::{Event, Wish};
@@ -13,6 +15,7 @@ struct Counting;
 thread_local! {
     static HELD: Cell<isize> = const { Cell::new(0) };
     static MOST: Cell<isize> = const { Cell::new(0) };
+    static ASKED: Cell<usize> = const { Cell::new(0) };
 }
 
 fn count(by: isize) {
@@ -26,6 +29,7 @@ fn count(by: isize) {
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count(layout.size() as isize);
+        let _ = ASKED.try_with(|asked| asked.set(asked.get() + layout.size()));
         // SAFETY: as the caller promised us.
         unsafe { System.alloc(layout) }
     }
@@ -89,6 +93,48 @@ fn names_of_any_length_are_cut_and_a_flood_of_them_waits_as_one() {
     assert!(events.len() <= 4096, "{} events wait", events.len());
     assert_eq!(t.title(), "199999");
     assert!(events.iter().any(|e| *e == Event::Title("199999".into())), "the last one is told");
+}
+
+/// Not only the data of an event counts, but every name that it carries.
+#[test]
+fn events_that_are_nothing_but_names_wait_within_the_same_bound() {
+    let base = |text: String| STANDARD.encode(text);
+    let names = |letter: char, most: usize| (0..most).map(|n| format!("{n:03}{}", letter.to_string().repeat(245))).collect::<Vec<_>>();
+    let (plain, kinds) = (base("text/plain".into()), names('k', 64).join(" "));
+    let written = format!("\x1b]5522;type=write\x07\x1b]5522;type=wdata:mime={plain};eA==\x07\x1b]5522;type=walias:mime={plain};{}\x07\x1b]5522;type=wdata\x07", base(names('n', 256).join(" ")));
+    let word = |key: &str, times: usize| format!(":{key}={}", base("w".repeat(126))).repeat(times);
+    let notice = format!("\x1b]99;i={}{}{}{}{}{};title\x07", "i".repeat(128), word("f", 1), word("t", 8), word("n", 8), word("N", 8), word("s", 1));
+    for (sequence, times) in [(written, 1000), (format!("\x1b]5522;type=read;{}\x07", base(kinds)), 5000), (notice, 9000)] {
+        let mut t = Terminal::new(SIZE, 0);
+        let held = most(|| (0..times).for_each(|_| t.advance(sequence.as_bytes())));
+        assert!(held < 20 << 20, "{:?} holds {} MB", &sequence[..20], held >> 20);
+        assert!(t.take_events().len() > 100, "{:?} is told", &sequence[..20]);
+    }
+}
+
+/// Each at a place of its own, so that all of them stay.
+#[test]
+fn a_picture_among_thousands_takes_no_more_than_the_first() {
+    let mut t = Terminal::new(SIZE, 0);
+    let mut show = |n: usize| {
+        t.advance(format!("\x1b[{};{}H\x1bPq@\x1b\\", n / 80 + 1, n % 80 + 1).as_bytes());
+        while let Some(work) = t.take_work() {
+            let done = work.run();
+            t.finish(done);
+        }
+    };
+    let mut asked = |pictures: std::ops::Range<usize>| {
+        let before = ASKED.get();
+        pictures.for_each(&mut show);
+        ASKED.get() - before
+    };
+    asked(0..20);
+    let first = asked(20..30);
+    // Beyond where the lists of them last grew.
+    asked(30..1100);
+    let late = asked(1100..1110);
+    assert!(late < first + 4096, "ten more ask for {late} bytes, and for {first} at first");
+    assert_eq!(t.graphics().visible(0..24).len(), 1110);
 }
 
 /// What a file can hold that is shown with `cat`: nothing of it may come back as something a

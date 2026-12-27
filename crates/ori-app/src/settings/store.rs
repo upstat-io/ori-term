@@ -1,5 +1,6 @@
 //! The file the settings are kept in, what is wrong with it, and what follows from it.
 
+pub use crate::system::home;
 use super::draft::{Saved, is_written};
 use super::now::{Bold, Columns, Half, MOST_RANGES, Now, Profile, characters, feature, resolve, value};
 use crate::bindings::{self, Binding};
@@ -86,11 +87,6 @@ pub struct Store {
     pub absent: Vec<String>,
     /// The plugins were looked at once.
     pub settled: bool,
-}
-
-pub fn home() -> Option<PathBuf> {
-    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    set("HOME").or_else(|| set("USERPROFILE"))
 }
 
 /// A path with `~` for the person's own directory.
@@ -464,8 +460,18 @@ impl Store {
 
     /// The first thing wrong with the file, for the status bar.
     pub fn problem(&self) -> Option<String> {
+        self.first_problem(Problem::clone)
+    }
+
+    /// The same for whoever may not know all settings: where it is, and not what, as that may
+    /// repeat what the person wrote there.
+    pub fn problem_place(&self) -> Option<String> {
+        self.first_problem(|p| Problem { what: "Settings file error; details are hidden because the value could be a password. Programs with full access can see them.".into(), ..p.clone() })
+    }
+
+    fn first_problem(&self, told: impl Fn(&Problem) -> Problem) -> Option<String> {
         // Before the plugins were looked at, what is of one of them looks wrong.
-        let first = self.problems.first().filter(|_| self.settled)?;
+        let first = told(self.problems.first().filter(|_| self.settled)?);
         let more = if self.problems.len() > 1 { format!(" (and {} more)", self.problems.len() - 1) } else { String::new() };
         if first.file.is_some() {
             return Some(format!("{first}{more}"));
@@ -522,6 +528,17 @@ mod tests {
     }
 
     #[test]
+    fn where_a_mistake_is_can_be_told_without_what_was_written_there() {
+        let scratch = Scratch::new("place");
+        for text in ["text.size = 15\ninput.keys = 'no-secret'\n", "text.size = 15\nshell.environment = { A = ['no-secret'] }\n", "text.size = 15\ninput.keys.f5 = { run = 'edit.paste', text = ['no-secret'] }\n"] {
+            let store = scratch.store(text);
+            let place = store.problem_place().unwrap();
+            assert!(place.starts_with("settings.toml, line 2, ") && !place.contains("no-secret"), "{place}");
+        }
+        assert_eq!(scratch.store("text.size = 15\n").problem_place(), None);
+    }
+
+    #[test]
     fn a_file_that_is_taken_in_counts_and_what_is_wrong_there_is_told() {
         let (registry, scratch) = (registry(), Scratch::new("include"));
         let other = scratch.0.join("other.toml");
@@ -547,6 +564,26 @@ mod tests {
         store.tried = None;
         store.load(&registry);
         assert_eq!(store.now.opening, (80, 22));
+    }
+
+    #[test]
+    fn an_earlier_word_counts_from_wherever_it_comes_and_the_present_one_is_written() {
+        let (registry, scratch) = (registry(), Scratch::new("earlier"));
+        let setting = registry.setting("window.picture_fit").unwrap();
+        std::fs::write(scratch.0.join("other.toml"), "window.picture_fit = 'centre'\n").unwrap();
+        for text in ["window.picture_fit = 'centre'\n", "include = 'other.toml'\n"] {
+            let store = scratch.store(text);
+            assert_eq!((store.file.get(setting, None), store.problem()), (&json!("center"), None), "{text}");
+        }
+        let mut store = scratch.store("window.picture_fit = 'tile'\n");
+        store.propose(&registry, Change { id: setting.id.clone(), profile: None, value: Some(json!("centre")) }).unwrap();
+        assert_eq!(store.text_to_save(&registry).unwrap(), "window.picture_fit = \"center\"\n");
+        // Each leads to a word that there is, and hides none.
+        for setting in registry.settings_as_declared() {
+            for (word, now) in setting.options.iter().filter_map(|o| Some((o.earlier.as_ref()?, &o.word))) {
+                assert!(setting.kind.check(&mut json!(word)).is_err() && setting.kind.check(&mut json!(now)).is_ok(), "{}: {word}", setting.id);
+            }
+        }
     }
 
     /// Goes through all that is declared, so that no setting can come that counts by itself.

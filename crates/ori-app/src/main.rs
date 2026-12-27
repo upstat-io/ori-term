@@ -28,13 +28,14 @@ mod features;
 mod files;
 mod find;
 mod finding;
+#[cfg(any(target_os = "macos", test))]
+mod firstask;
 mod flags;
 mod doing;
 mod floats;
 mod fair;
 mod graphics;
 mod handing;
-#[cfg(test)]
 mod handover;
 mod hearing;
 mod highlights;
@@ -65,9 +66,11 @@ mod parts;
 mod percent;
 mod picker;
 mod picking;
+mod picture;
 mod plugins;
 mod pointer;
 mod printed;
+mod quoting;
 mod restore;
 mod room;
 mod screen;
@@ -112,7 +115,9 @@ use anyhow::Result;
 use app::{App, Options};
 use arguments::Asked;
 use dropdown::Start;
+use handover::Handed;
 use ori_pty::Spec;
+use settings::{NewStart, Store};
 use std::io::Write;
 use winit::event_loop::EventLoop;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
@@ -167,7 +172,29 @@ fn main() -> Result<()> {
     if let Some(start) = dropdown && dropdown::ask(&settings, start)? {
         return Ok(());
     }
+    let registry = commands::declared(parts::PARTS);
+    let store = Store::open(settings.clone(), &registry);
+    // Nobody who tries other settings for a while is asked about the whole computer.
+    #[cfg(target_os = "macos")]
+    if settings == settings::usual_path() {
+        firstask::begin(&settings, &store.state());
+    }
     let mut spec = Spec { command: start.command, directory, ..Spec::default() };
+    let mut typed = None;
+    let alone = start.new_window || start.control || start.workspace.is_some() || dropdown.is_some();
+    // Before anything is changed in the variables, all of which go along.
+    if !alone && store.now.new_start == NewStart::Tab {
+        match handover::acts::ask(&settings, &spec) {
+            Handed::Opened => return Ok(()),
+            Handed::Ended(code) => std::process::exit(code as i32),
+            Handed::Left => {
+                eprintln!("ori-term: {}", handover::acts::LEFT);
+                std::process::exit(1);
+            }
+            Handed::Not => {}
+            Handed::Unsure => typed = Some(std::mem::take(&mut spec.command)).filter(|words| !words.is_empty()),
+        }
+    }
     if let Some(files) = drivers::choice() {
         // SAFETY: nothing else runs yet that could read the environment.
         unsafe { std::env::set_var(drivers::SELECT, files) };
@@ -176,16 +203,17 @@ fn main() -> Result<()> {
     }
     // That of a terminal this one was started in, which is not meant.
     spec.environment.insert(control::VARIABLE.into(), None);
-    let options = Options { settings, spec, workspace: start.workspace, dropdown };
+    let options = Options { settings, spec, workspace: start.workspace, dropdown, typed };
     // It is never let go. What is in the app, and threads that may outlast it, speak over its
     // connection to the desktop without keeping that, and would else use what is gone.
     let event_loop: &'static mut EventLoop<_> = Box::leak(Box::new(system::beginning(EventLoop::with_user_event(), options.dropdown.is_some()).build()?));
-    let mut app = App::new(options, event_loop.create_proxy(), parts::PARTS);
+    let mut app = App::new(options, registry, store, event_loop.create_proxy(), parts::PARTS);
     if start.control {
         app.let_in()?;
     }
     event_loop.run_app_on_demand(&mut app)?;
     let (loads, result) = (app.graphics.is_none(), app.failure.take().map_or(Ok(()), Err));
+    let code = if result.is_err() { 1 } else { app.code() as i32 };
     drop(app);
     if loads {
         if let Err(error) = &result {
@@ -193,7 +221,11 @@ fn main() -> Result<()> {
         }
         // Without a word to the libraries in the process: a graphics driver that a thread of
         // ours is still loading would clean up under it, and crash.
-        system::leave(result.is_err() as i32);
+        system::leave(code);
     }
-    result
+    result?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }

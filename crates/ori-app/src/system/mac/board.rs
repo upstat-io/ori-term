@@ -1,6 +1,6 @@
 //! The clipboard of macOS, which has names of its own for what is common and takes any other.
 
-use crate::clipboard::MOST;
+use crate::system::MOST;
 use objc2_app_kit::NSPasteboard;
 use objc2_foundation::{NSData, NSString};
 use ori_vt::terminal::clip::{Part, Trouble};

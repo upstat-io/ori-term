@@ -143,17 +143,46 @@ struct Keeper {
     size: Size,
     /// The window died, and with it all that was shown.
     blank: bool,
+    /// The console is asked what it shows, in its place.
+    #[cfg(windows)]
+    looks: Option<system::Looks>,
 }
 
 struct Reader {
     screen: Arc<Mutex<ori_vt::Terminal>>,
     writer: Writer,
+    #[cfg(windows)]
+    passing: Option<Arc<Mutex<system::Passing>>>,
+}
+
+impl Reader {
+    #[cfg(unix)]
+    fn read(&mut self, bytes: &[u8]) -> MutexGuard<'_, ori_vt::Terminal> {
+        let mut screen = lock(&self.screen);
+        screen.advance(bytes);
+        screen
+    }
+
+    #[cfg(windows)]
+    fn read(&mut self, bytes: &[u8]) -> MutexGuard<'_, ori_vt::Terminal> {
+        let mut screen = lock(&self.screen);
+        match &self.passing {
+            None => screen.advance(bytes),
+            Some(passing) => {
+                let mut passing = lock(passing);
+                passing.pass(bytes, &mut screen);
+                let over = passing.is_over();
+                drop(passing);
+                self.passing = self.passing.take().filter(|_| !over);
+            }
+        }
+        screen
+    }
 }
 
 impl Sink for Reader {
     fn output(&mut self, bytes: &[u8]) {
-        let mut screen = lock(&self.screen);
-        screen.advance(bytes);
+        let mut screen = self.read(bytes);
         // There is nobody to tell.
         screen.take_events();
         let replies = screen.take_replies();
@@ -172,16 +201,38 @@ impl Keeper {
         let now = if blank { system::set_aside(terminal, size)? } else { size };
         let screen = screen_of(now, cell(size), state, lines, terminal.redraws());
         let screen = Arc::new(Mutex::new(screen));
+        #[cfg(windows)]
+        let looks = if blank { system::Looks::at(terminal) } else { None };
+        #[cfg(windows)]
+        let passing = looks.as_ref().map(|l| l.passing.clone());
+        let reader = |writer| Reader {
+            screen: screen.clone(),
+            writer,
+            #[cfg(windows)]
+            passing,
+        };
         // Its own thread hears of the end from the program itself.
-        let session = Session::over(terminal.copy()?, pid, channel().1, |writer| Reader { screen: screen.clone(), writer })?;
-        Ok(Self { session, screen, size, blank })
+        let session = Session::over(terminal.copy()?, pid, channel().1, reader)?;
+        Ok(Self {
+            session,
+            screen,
+            size,
+            blank,
+            #[cfg(windows)]
+            looks,
+        })
     }
 
     /// Stops reading, and gives all that was, to one that takes `parts` or does not. What comes
-    /// after that is for the next.
+    /// after that is for the next. It may wait for a console that is asked what it shows, so
+    /// nothing may be locked that others need.
     fn stop(self, parts: bool) -> Vec<u8> {
+        #[cfg(windows)]
+        self.looks.iter().for_each(system::Looks::wait);
         self.session.stop();
         let mut screen = lock(&self.screen);
+        #[cfg(windows)]
+        self.looks.into_iter().for_each(|looks| looks.end(&mut screen));
         screen.resize(cells(self.size), cell(self.size));
         if self.blank { fitting(&mut screen, longest(parts), system::after_a_death) } else { state_of(&mut screen, parts) }
     }
@@ -223,6 +274,10 @@ pub fn cell(size: Size) -> (u16, u16) {
 /// The daemon as a process of its own. It says on its output that it is there, and then
 /// leaves the terminal and the folder it was started in.
 pub fn run(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(read) = system::read_if_asked() {
+        return read;
+    }
     // An app of another version has started this one if its own file was replaced under it. It
     // would not be understood, and owns its programs itself if it hears so.
     if Daemon::socket(path.parent().unwrap_or(path)) != path {
@@ -601,7 +656,8 @@ impl Server {
             }
         };
         let (blank, size) = (keeper.blank, keeper.size);
-        let shown = keeper.stop(self.state().parting.contains(&id));
+        let parts = self.state().parting.contains(&id);
+        let shown = keeper.stop(parts);
         let mut state = self.state();
         // It may have ended meanwhile.
         let known = state.shells.get_mut(&shell).context("the background session just ended")?;
@@ -752,6 +808,14 @@ impl Server {
     /// Lets those show a shell who wait for that, as far as it can be now. To be called whenever
     /// it has changed hands.
     fn serve(self: &Arc<Self>, shell: ShellId) {
+        #[cfg(windows)]
+        {
+            let state = self.state();
+            let looks = state.shells.get(&shell).filter(|_| state.joining.contains_key(&shell)).and_then(|s| if let Now::Left(keeper) = &s.now { keeper.looks.clone() } else { None });
+            drop(state);
+            // Before anything is locked that those need who show other shells.
+            looks.iter().for_each(system::Looks::wait);
+        }
         let still = lock(&self.moving);
         let ask = self.join(shell);
         drop(still);

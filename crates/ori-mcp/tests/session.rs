@@ -44,13 +44,16 @@ struct Client {
 
 impl Client {
     fn new(most: Effect) -> Self {
-        let (input, to) = std::io::pipe().unwrap();
-        let (from, output) = std::io::pipe().unwrap();
         let (go, until) = channel();
         let ran = Arc::new(Mutex::default());
-        let fake = Fake { ran: ran.clone(), until: Mutex::new(until) };
-        std::thread::spawn(move || serve(fake, most, BufReader::new(input), output));
-        Self { to, from: BufReader::new(from), ran, go }
+        Self { ran: ran.clone(), go, ..Self::of(Fake { ran, until: Mutex::new(until) }, most) }
+    }
+
+    fn of(terminal: impl Terminal, most: Effect) -> Self {
+        let (input, to) = std::io::pipe().unwrap();
+        let (from, output) = std::io::pipe().unwrap();
+        std::thread::spawn(move || serve(terminal, most, BufReader::new(input), output));
+        Self { to, from: BufReader::new(from), ran: Arc::default(), go: channel().0 }
     }
 
     fn tell(&mut self, message: Value) {
@@ -110,6 +113,40 @@ fn only_what_the_person_allowed_is_offered_or_run() {
         let allowed = most == Effect::Risks;
         assert_eq!(answer["result"]["isError"], !allowed, "{answer}");
         assert_eq!(client.ran.lock().unwrap().len(), usize::from(allowed));
+    }
+}
+
+/// The app's own list says what each command may do. A key or a button that runs a command
+/// later is no arranging.
+#[test]
+fn a_client_that_may_only_arrange_places_no_keys_and_no_buttons() {
+    struct App(Arc<Mutex<Vec<String>>>);
+    impl Terminal for App {
+        fn call(&self, command: &str, _: Values, _: Option<u64>) -> Result<Value, String> {
+            if command == "app.commands" {
+                let all: Value = serde_json::from_str(include_str!("../../ori-app/src/surface.json")).unwrap();
+                return Ok(all["commands"].clone());
+            }
+            self.0.lock().unwrap().push(command.into());
+            Ok(Value::Null)
+        }
+    }
+    let calls = [
+        ("keys_enter", json!({ "name": "x", "keys": { "a": { "run": "input.text", "text": "id" } } })),
+        ("view_show", json!({ "id": "x", "place": "over", "view": { "text": "x", "click": "app.quit" } })),
+        ("picker_items", json!({ "id": "x.pick1", "items": [] })),
+        ("input_wheel", json!({ "notches": 1 })),
+    ];
+    for (most, allowed) in [(Effect::Reads, false), (Effect::Arranges, false), (Effect::Risks, true)] {
+        let ran = Arc::new(Mutex::default());
+        let mut client = Client::of(App(ran.clone()), most);
+        let offered = client.tools();
+        for (id, (name, arguments)) in calls.iter().enumerate() {
+            assert_eq!(offered.iter().any(|t| t == name), allowed, "{name}");
+            client.call(id as u64, name, arguments.clone());
+            assert_eq!(client.hear()["result"]["isError"], !allowed, "{name}");
+        }
+        assert_eq!(ran.lock().unwrap().len(), if allowed { calls.len() } else { 0 });
     }
 }
 

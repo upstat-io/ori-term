@@ -55,7 +55,7 @@ pub use util::CustomCursor;
 use atoms::*;
 use dnd::{Dnd, DndState};
 use event_processor::{EventProcessor, MAX_MOD_REPLAY_LEN};
-use ime::{Ime, ImeCreationError, ImeReceiver, ImeRequest, ImeSender};
+use ime::{Ime, ImeReceiver, ImeRequest, ImeSender};
 pub(crate) use monitor::{MonitorHandle, VideoModeHandle};
 use window::UnownedWindow;
 pub(crate) use xdisplay::{XConnection, XError, XNotSupported};
@@ -144,6 +144,7 @@ pub struct ActiveEventLoop {
 
 pub struct EventLoop<T: 'static> {
     loop_running: bool,
+    was_drawn: bool,
     event_loop: Loop<'static, EventLoopState>,
     waker: calloop::ping::Ping,
     event_processor: EventProcessor,
@@ -217,13 +218,7 @@ impl<T: 'static> EventLoop<T> {
             calloop::ping::make_ping().expect("Failed to create event loop waker");
 
         let ime = Ime::new(Arc::clone(&xconn), ime_event_sender, waker.clone());
-        if let Err(ImeCreationError::OpenFailure(state)) = ime.as_ref() {
-            warn!("Failed to open input method: {state:#?}");
-        } else if let Err(err) = ime.as_ref() {
-            warn!("Failed to set input method destruction callback: {err:?}");
-        }
-
-        let ime = ime.ok().map(RefCell::new);
+        let ime = Some(RefCell::new(ime));
 
         let randr_event_offset =
             xconn.select_xrandr_input(root).expect("Failed to query XRandR extension");
@@ -359,6 +354,7 @@ impl<T: 'static> EventLoop<T> {
 
         EventLoop {
             loop_running: false,
+            was_drawn: false,
             event_loop,
             waker,
             event_processor,
@@ -443,13 +439,26 @@ impl<T: 'static> EventLoop<T> {
             || self.redraw_receiver.has_incoming()
     }
 
+    /// False if nothing was to be done.
+    fn open_input_method(&self) -> bool {
+        let window_target = EventProcessor::window_target(&self.event_processor.target);
+        window_target.ime.as_ref().is_some_and(|ime| ime.borrow_mut().open())
+    }
+
     pub fn poll_events_with_timeout<F>(&mut self, mut timeout: Option<Duration>, mut callback: F)
     where
         F: FnMut(Event<T>, &RootAEL),
     {
         let start = Instant::now();
 
-        let has_pending = self.has_pending();
+        let mut has_pending = self.has_pending();
+
+        // The first picture is there and nothing else is to be done, so now is the time for what
+        // a first key would have to wait for.
+        if self.was_drawn && !has_pending && self.open_input_method() {
+            // What came meanwhile was read from the connection, which does not tell of it again.
+            has_pending = self.has_pending();
+        }
 
         timeout = if has_pending {
             // If we already have work to do then we don't want to block on the next poll.
@@ -574,6 +583,7 @@ impl<T: 'static> EventLoop<T> {
                     Event::WindowEvent { window_id, event: WindowEvent::RedrawRequested },
                     &self.event_processor.target,
                 );
+                self.was_drawn = true;
             }
         }
 

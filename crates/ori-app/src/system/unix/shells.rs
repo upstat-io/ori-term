@@ -1,10 +1,10 @@
 //! The shells of Linux and macOS, and the containers that people work in.
 
-use crate::installed::{Found, shown, shown_path};
+use crate::system::{Found, shown, shown_path};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// What the list of login shells has that is none, or that enters a container by itself.
 const OTHERS: [&str; 9] = ["nologin", "false", "true", "tmux", "screen", "git-shell", "systemd-home-fallback-shell", "toolbox", "sync"];
@@ -19,7 +19,7 @@ pub fn shells() -> Vec<Found> {
     let mut folders: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     // An app that was not started from a shell does not know of these.
     folders.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-    if let Some(home) = crate::settings::home() {
+    if let Some(home) = crate::system::home() {
         folders.extend([".local/bin", ".cargo/bin", ".nix-profile/bin"].map(|f| home.join(f)));
     }
     among(&list, Path::new(&ori_pty::shell()), &folders)
@@ -76,7 +76,7 @@ fn boxes(folders: &[PathBuf]) -> Vec<Found> {
     }
     let Some(podman) = program("podman") else { return Vec::new() };
     // Its own list has what both write into the containers they make.
-    let told = Command::new(podman).args(["ps", "--all", "--format", "json"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let told = ori_pty::program(podman).args(["ps", "--all", "--format", "json"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
     let told = told.ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or(Value::Null);
     listed(&told, toolbox.as_deref(), distrobox.as_deref())
 }
@@ -111,7 +111,7 @@ mod tests {
     /// Has another process write a program that a test starts. A file that this one had open
     /// for writing is busy to whatever another test starts at that moment, and cannot be run.
     fn write_program(path: &Path, text: &str) {
-        let write = Command::new("/bin/sh").args(["-c", "printf '%s\\n' \"$1\" > \"$0\"; chmod 755 \"$0\""]).arg(path).arg(text).status();
+        let write = std::process::Command::new("/bin/sh").args(["-c", "printf '%s\\n' \"$1\" > \"$0\"; chmod 755 \"$0\""]).arg(path).arg(text).status();
         assert!(write.unwrap().success());
     }
 

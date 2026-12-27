@@ -12,50 +12,9 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 
-/// How many files a program may have open that we start, if we raised that for ourselves.
-static BEFORE: AtomicU64 = AtomicU64::new(0);
-
-/// The most that the system's own headers name, as `OPEN_MAX`. It may call the limit endless,
-/// but does not give a program endless files.
-const MOST: u64 = 10240;
-
-fn limit() -> Option<libc::rlimit> {
-    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: it writes the two numbers.
-    (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0).then_some(limit)
-}
-
-/// Lets this process have as many files open as the system allows. What is started from the
-/// desktop may have 256, which some 120 terminals use up in the daemon, at two each.
-pub fn open_more() {
-    let Some(limit) = limit() else { return };
-    let more = limit.rlim_max.min(MOST);
-    // SAFETY: it reads the two numbers.
-    if limit.rlim_cur < more && unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: more, ..limit }) } == 0 {
-        BEFORE.store(limit.rlim_cur, Ordering::Relaxed);
-    }
-}
-
-/// Runs in a child: some programs go through every file they may have open, and take long
-/// over many.
-fn as_we_were() -> io::Result<()> {
-    let before = BEFORE.load(Ordering::Relaxed);
-    if before != 0 && let Some(limit) = limit() {
-        // SAFETY: it reads the two numbers.
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: before, ..limit }) };
-    }
-    Ok(())
-}
-
-/// Starts another of our own with the limit that we were started with, which it raises itself.
-/// It could not tell else what the programs that it starts should have.
-pub fn as_before(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: it makes two system calls, and needs neither memory nor a lock.
-    unsafe { command.pre_exec(as_we_were) };
-}
+use super::limit::as_we_were;
 
 /// What the child has to know, all of it settled before there is one.
 pub struct Plan {
@@ -238,6 +197,7 @@ fn become_program(file: &CStr, place: &CStr, argv: &[*const c_char], envp: &[*co
 
 #[cfg(test)]
 mod tests {
+    use super::super::limit::{limit, open_more, program};
     use super::*;
 
     /// In a process of its own, as the limit is that of all tests here.
@@ -253,9 +213,7 @@ mod tests {
         open_more();
         assert!(limit().unwrap().rlim_cur > 300);
         let said = |mut c: std::process::Command| String::from_utf8(c.args(["-c", "ulimit -Sn"]).output().unwrap().stdout).unwrap();
-        let mut own = std::process::Command::new("/bin/sh");
-        as_before(&mut own);
-        assert_eq!(said(own), "300\n");
+        assert_eq!(said(program("/bin/sh")), "300\n");
         // More files than we could have had, and one more start.
         let held: Vec<_> = (0..400).map(|_| std::fs::File::open("/dev/null").unwrap()).collect();
         let (mut ends, theirs) = std::io::pipe().unwrap();

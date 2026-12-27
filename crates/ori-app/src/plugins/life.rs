@@ -50,9 +50,11 @@ impl App {
         if ours.into_iter().any(|(owner, id)| *owner == Owner::App && id.split('.').next() == Some(name)) || name == "profiles" {
             bail!("A plugin cannot be named {name} because app actions or settings start with that word. Choose a different name.");
         }
+        let promises = self.promises(name, &source);
+        // A manifest that says something twice is refused while the old one still stands.
+        let fresh = promised_all(name, promises.as_ref())?;
         self.plugins.runs += 1;
         let run = self.plugins.runs;
-        let promises = self.promises(name, &source);
         let (directory, own) = (source.directory.clone(), source.ours.then(|| name.to_string()));
         let modules = Box::new(move |name: &str| match &own {
             Some(own) => features::file(own, name).map(String::from),
@@ -66,23 +68,18 @@ impl App {
             plugin.seen(false);
         }
         let last = self.plugins.entries.remove(name).map(Box::new);
-        let (mut fresh, mut early) = (Registry::default(), Vec::new());
-        let owner = Owner::Plugin(name.into());
+        let (mut early, owner) = (Vec::new(), Owner::Plugin(name.into()));
         for setting in promises.iter().flat_map(|m| &m.settings) {
-            fresh.add_setting(&owner, setting.clone())?;
             // It may be there from when the plugin slept, or from its last run.
             if self.registry.add_setting(&owner, setting.clone()).is_ok() {
                 early.push(setting.id.clone());
             }
         }
-        for command in promises.iter().flat_map(|m| &m.commands) {
-            fresh.add_command(&owner, promised(name, command))?;
-        }
         if !early.is_empty() {
             self.settings.refresh(&self.registry);
         }
         let promised = promises.iter().flat_map(|m| &m.commands).map(|c| c.id.clone()).collect();
-        let entry = Entry { run, plugin, source, listens: BTreeSet::new(), log: VecDeque::new(), done, loaded: false, fresh, early, promised, queue: Vec::new(), marks: HashMap::new(), busy: None, shows: Vec::new(), flags: Vec::new(), last, next: None };
+        let entry = Entry { run, plugin, source, listens: BTreeSet::new(), log: VecDeque::new(), done, loaded: false, fresh, early, promised, queue: Vec::new(), marks: HashMap::new(), busy: None, shows: Vec::new(), flags: Vec::new(), modes: Vec::new(), last, next: None };
         self.plugins.entries.insert(name.into(), entry);
         Ok(())
     }
@@ -107,11 +104,29 @@ impl App {
         if entry.is_none() && asleep.is_none() {
             bail!("Plugin \"{name}\" is not installed. Check the name or install it first.");
         }
+        self.clear_of(name);
+        Ok(())
+    }
+
+    /// Ends a plugin of which anything still has a right that it may not have now, and says
+    /// whether it did. To hand over what it kept, its code would have to run once more with that
+    /// right, and might never get there, so what runs next begins with nothing.
+    fn hold_to(&mut self, name: &str, rights: &BTreeSet<Right>) -> bool {
+        let (entry, asleep) = (self.plugins.entries.get(name), self.plugins.asleep.get(name));
+        if entry.is_none_or(|e| e.keeps_to(rights)) && asleep.is_none_or(|a| a.source.rights.is_subset(rights)) {
+            return false;
+        }
+        let result = self.take_down(name);
+        self.note(result);
+        true
+    }
+
+    /// Takes away all that a plugin added and placed.
+    fn clear_of(&mut self, name: &str) {
         drop(self.registry.take_owner(&Owner::Plugin(name.into())));
         self.leave_mode_of(name);
         self.change_views(name, &[]);
         self.change_flags(name, &[]);
-        Ok(())
     }
 
     /// Has those plugins run that the settings name, as their files are now.
@@ -147,6 +162,8 @@ impl App {
             if known.is_some_and(|e| e.source.by_hand) {
                 continue;
             }
+            // Before all that may wait for its code or keep it.
+            changed |= self.hold_to(&name, &rights);
             let there = folder.iter().find(|p| p.0 == name).and_then(|p| p.1.canonicalize().ok());
             let source = there.map(|directory| Source { stamp: manifest::stamp(&directory), directory, rights, by_hand: false, ours: false });
             changed |= self.catch_up(&name, source);
@@ -291,13 +308,14 @@ impl App {
                     Some(last) => last.marks.clone(),
                     None => self.consoles.iter().map(|(content, c)| (*content, c.pane.with(|t| c.turn.now(t)))).collect(),
                 };
-                let (fresh, shows, flags) = (std::mem::take(&mut entry.fresh), std::mem::take(&mut entry.shows), std::mem::take(&mut entry.flags));
+                let (fresh, shows, flags, modes) = (std::mem::take(&mut entry.fresh), std::mem::take(&mut entry.shows), std::mem::take(&mut entry.flags), std::mem::take(&mut entry.modes));
                 drop(self.registry.take_owner(&Owner::Plugin(name.into())));
                 self.registry.take_in(fresh);
                 self.plugins.failed.remove(name);
                 self.leave_mode_of(name);
                 self.change_views(name, &shows);
                 self.change_flags(name, &flags);
+                self.enter_mode_of(name, &modes);
             }
             Err(why) => {
                 let source = entry.source.clone();
@@ -310,8 +328,8 @@ impl App {
                     self.plugins.entries.insert(name.into(), *entry);
                     "; the previous version keeps running"
                 } else {
-                    // What it promised while it slept.
-                    drop(self.registry.take_owner(&Owner::Plugin(name.into())));
+                    // What it promised while it slept goes too.
+                    self.clear_of(name);
                     ""
                 };
                 // A caller hears of it, all else stands in the status bar.
@@ -336,6 +354,18 @@ impl App {
             done(result.map(|()| json!(name)));
         }
     }
+}
+
+/// All that a manifest promises.
+fn promised_all(name: &str, manifest: Option<&Manifest>) -> Result<Registry<Handler>> {
+    let (mut all, owner) = (Registry::default(), Owner::Plugin(name.into()));
+    for setting in manifest.iter().flat_map(|m| &m.settings) {
+        all.add_setting(&owner, setting.clone())?;
+    }
+    for command in manifest.iter().flat_map(|m| &m.commands) {
+        all.add_command(&owner, promised(name, command))?;
+    }
+    Ok(all)
 }
 
 /// A command that is there before its code.

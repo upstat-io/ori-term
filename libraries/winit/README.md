@@ -1,9 +1,10 @@
 # This copy
 
-winit 0.30.13 as it was published, with one change: under X11 the app never waits for an input
-method without a limit. The folders `examples` and `tests` are left out, and so are their entries
-in `Cargo.toml`. Everything from the next heading on is winit's own README, and its licence is
-in `LICENSE`.
+winit 0.30.13 as it was published, with four changes: under X11 the app never waits for an input
+method without a limit, what composes characters is not read before the window is there, under X11 a
+new window gets the keyboard if the person asked for it, and X11 works without libxkbcommon-x11. The
+folders `examples` and `tests` are left out, and so are their entries in `Cargo.toml`. Everything
+from the next heading on is winit's own README, and its licence is in `LICENSE`.
 
 libX11 opens an input method and talks to it by asking and then waiting for the answer, without
 a limit. winit does that before the first window is there, and again whenever an input method
@@ -12,8 +13,10 @@ starts, stops the app for good: no window, or one that takes no keys.
 
 What is different here, all of it in `src/platform_impl/linux/x11`:
 
-- At the start only what is built into libX11 is opened, so the window comes and dead keys and
-  the Compose key work.
+- First only what is built into libX11 is opened, for dead keys and the Compose key. As it reads a
+  whole Compose file too, that waits until the first picture is there and nothing else is to be
+  done, or until the first key, which it then composes. Where another program has answered by then,
+  it is not opened at all. What a window asks of the input method before is kept for it.
 - `ime/watch.rs` has a thread with an X connection of its own, on which nothing of Xlib is used.
   It asks an input method whether it answers, and only one that does is opened, once a window has
   the keyboard.
@@ -34,13 +37,46 @@ their way go with it.
 
 Without `XMODIFIERS`, or with `@im=none` or `@im=local` in it, there is no such thread and no
 second connection. Outside that folder only the function named above and two features of `rustix`
-are changed.
+are changed for this.
 
 Given up: an input method that can only be talked to through a socket is not used, as libX11 waits
 on a socket where no event can end it. ibus 1.5.35 and fcitx5 5.1.25, asked on 25 December 2026,
 both offer X and nothing else (`@transport=X/`).
 
-When winit's version changes, this change has to be made anew or has to go.
+The second change is in `src/platform_impl/linux/common/xkb`, for X11 and Wayland. winit has
+libxkbcommon read the Compose file of the locale at the start, some thousand lines for keys that
+most people never press. Here the first key that may begin a sequence has it read, and is composed
+with it. Letters, digits, and keys without a character begin none in the files that systems bring
+along, so they don't. Who has a Compose file of their own has it read with the first key of any
+kind, as a sequence there may begin with every key.
+
+The third change is in `window.rs`, `event_processor.rs`, `xdisplay.rs` and `atoms.rs` of
+`src/platform_impl/linux/x11`. winit asks for a window to be raised right after it is mapped, and
+Muffin, the window manager of Cinnamon, then leaves the keyboard with the window before; tried with
+Cinnamon 6.6 on 26 December 2026. Here:
+
+- That wish is made only where no window manager says that it hands out the keyboard
+  (`_NET_ACTIVE_WINDOW` in `_NET_SUPPORTED`). Others put a new window in front by themselves.
+- A new window without a level of its own does not ask to be taken from those that stay on top.
+  Muffin answers that by raising the window, with the same effect.
+- A window carries `_NET_WM_USER_TIME` before it is mapped: when a key or button was last pressed in
+  a window of the app, or when the start was asked for, if its startup id says that. So one that a
+  script opens while the person types elsewhere does not take the keyboard from there. Where no
+  such time is known the property is left out: 0 would mean that the window never wants it. winit's
+  own timestamp is not used, as it also moves with Shift in other programs.
+- The startup id is set before the window is mapped too, and not only after.
+
+The fourth change is in `src/platform_impl/linux/common/xkb`, mostly in `names.rs`, and in
+`event_processor.rs` under `src/platform_impl/linux/x11`. winit ends at the start without
+libxkbcommon-x11, which copies the keymap that the X server has, and Fedora's MATE and Xfce come
+without it. Here libxkbcommon then makes the map from the names that the X server and setxkbmap leave
+on the root window: rules, model, layouts, variants and options. The root window tells when they
+change, as setxkbmap writes them only after the event of the new map. If no map can be made of
+them, the one before stays. What has no name does not count then: keys changed by xmodmap, and a
+map that xkbcomp loaded from a file. One line on standard error says so. Where the library is there,
+all is as winit has it.
+
+When winit's version changes, these changes have to be made anew or have to go.
 
 # winit - Cross-platform window creation and management in Rust
 

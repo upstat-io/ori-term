@@ -72,13 +72,47 @@ fn started_by(first: u32, all: impl Iterator<Item = (u32, u32, String)>) -> Opti
     child.map(|name| stem(&name).to_string()).or_else(|| at_work(&own?, &[], true))
 }
 
+/// The names of a process and of all that descend from it, as told by all processes there are.
+/// Empty if it is not among them.
+#[cfg(any(windows, test))]
+fn descent(first: u32, all: &[(u32, u32, String)]) -> Vec<String> {
+    let (mut names, mut left, mut seen) = (Vec::new(), vec![first], std::collections::BTreeSet::from([first]));
+    while let Some(next) = left.pop() {
+        match all.iter().find(|(number, ..)| *number == next) {
+            Some((.., name)) => names.push(stem(name).to_string()),
+            None => return Vec::new(),
+        }
+        let children = all.iter().filter(|(_, parent, name)| *parent == next && !name.eq_ignore_ascii_case("conhost.exe"));
+        left.extend(children.map(|(number, ..)| *number).filter(|n| seen.insert(*n)));
+    }
+    names
+}
+
+/// The names of a process and of all that descend from it, the first one before the others. Any of
+/// them may read what is typed, as Windows does not say which. Empty if that cannot be known.
+#[cfg(windows)]
+pub fn family(first: u32) -> Vec<String> {
+    descent(first, &processes().unwrap_or_default())
+}
+
+/// Elsewhere the system says which program is in the foreground.
+#[cfg(not(windows))]
+pub fn family(_: u32) -> Vec<String> {
+    Vec::new()
+}
+
 /// Windows has no foreground: whatever the first program has started and still runs is
 /// taken for it, the latest if there are several.
 #[cfg(windows)]
 pub fn on(first: Option<u32>, _: u32) -> Option<String> {
+    started_by(first?, processes()?.into_iter())
+}
+
+/// All processes with their number, their parent's and their name.
+#[cfg(windows)]
+fn processes() -> Option<Vec<(u32, u32, String)>> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
-    let first = first?;
     // SAFETY: no pointers are passed.
     let all = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if all == INVALID_HANDLE_VALUE {
@@ -92,20 +126,36 @@ pub fn on(first: Option<u32>, _: u32) -> Option<String> {
     let mut more = unsafe { Process32FirstW(all, &mut entry) } != 0;
     while more {
         let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
-        if [entry.th32ProcessID, entry.th32ParentProcessID].contains(&first) {
-            found.push((entry.th32ProcessID, entry.th32ParentProcessID, String::from_utf16_lossy(&entry.szExeFile[..end])));
-        }
+        found.push((entry.th32ProcessID, entry.th32ParentProcessID, String::from_utf16_lossy(&entry.szExeFile[..end])));
         // SAFETY: as above.
         more = unsafe { Process32NextW(all, &mut entry) } != 0;
     }
     // SAFETY: opened above and closed once.
     unsafe { CloseHandle(all) };
-    started_by(first, found.into_iter())
+    Some(found)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{at_work, started_by};
+    use super::{at_work, descent, started_by};
+
+    #[test]
+    fn all_that_descend_from_a_process_are_found_however_deep() {
+        let of = |all: &[(u32, u32, &str)]| {
+            let mut names = descent(1, &all.iter().map(|(n, p, name)| (*n, *p, name.to_string())).collect::<Vec<_>>());
+            // Only the place of the first is told.
+            names.get_mut(1..).unwrap_or_default().sort();
+            names.join(" ")
+        };
+        assert_eq!(of(&[(1, 9, "powershell.exe"), (2, 1, "cmd.exe"), (3, 2, "powershell.exe"), (4, 1, "conhost.exe"), (9, 0, "explorer.exe")]), "powershell cmd powershell");
+        assert_eq!(of(&[(3, 2, "cmd.exe"), (2, 1, "bash.exe"), (1, 9, "bash.exe")]), "bash bash cmd");
+        assert_eq!(of(&[(1, 9, "cmd.exe"), (2, 1, "vim.exe"), (3, 1, "node.exe")]), "cmd node vim");
+        // Numbers are used again, so the first may seem to descend from its own child or itself.
+        assert_eq!(of(&[(1, 3, "cmd.exe"), (2, 1, "python.exe"), (3, 2, "node.exe")]), "cmd node python");
+        assert_eq!(of(&[(1, 1, "cmd.exe")]), "cmd");
+        assert_eq!(of(&[(2, 1, "cmd.exe")]), "", "the first has ended");
+        assert_eq!(of(&[]), "");
+    }
 
     #[test]
     fn processes_whose_parents_are_a_ring_are_no_trouble() {
@@ -130,6 +180,22 @@ mod tests {
             assert_eq!(on(line, true).unwrap_or_default(), name, "{line}");
         }
         assert_eq!(on("bash build.sh", false).as_deref(), Some("bash"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shell_in_a_shell_in_a_shell_is_found() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let mut shell = Command::new("cmd").args(["/d", "/q", "/k", "prompt $g"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        // The innermost one answers, so the others are there too.
+        let mut input = shell.stdin.take().unwrap();
+        input.write_all(b"powershell -NoProfile -Command -\r\ncmd /d /q /k echo inner\r\n").unwrap();
+        assert!(BufReader::new(shell.stdout.take().unwrap()).lines().any(|line| line.unwrap().contains("inner")));
+        assert_eq!(super::family(shell.id()), ["cmd", "powershell", "cmd"]);
+        assert_eq!(super::family(u32::MAX), [""; 0]);
+        drop(input);
+        shell.wait().unwrap();
     }
 
     #[cfg(unix)]

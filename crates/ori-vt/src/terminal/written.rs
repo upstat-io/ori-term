@@ -27,7 +27,7 @@ pub(super) type Told = BTreeMap<u64, Arc<Loaded>>;
 
 impl Machine {
     /// Tells of all that a program loaded, before anything that shows it.
-    pub(super) fn loaded_again(&self, out: &mut String) {
+    pub(super) fn loaded_again(&self, out: &mut dyn Write) {
         let Some(store) = &self.loaded else { return };
         let mut told = BTreeSet::new();
         let mut tell = |loaded: &Arc<Loaded>| {
@@ -148,6 +148,7 @@ impl Terminal {
         self.take_replies();
         self.state.shell.tells_commands = false;
         self.state.before = None;
+        self.state.manner = None;
         self.state.primary_mut().prompt_open = false;
     }
 }

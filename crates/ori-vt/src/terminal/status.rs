@@ -1,5 +1,6 @@
 //! What a program says that it is doing (OSC 7501), and whether it can be seen (mode 2033).
 
+use super::again::Out;
 use super::base64::BASE64;
 use super::words::Pairs;
 use super::{Event, Machine, Terminal};
@@ -138,7 +139,7 @@ impl Statuses {
     }
 
     /// The same as sequences.
-    pub fn again(&self, out: &mut String) {
+    pub fn again(&self, out: &mut dyn Write) {
         for s in &self.0 {
             let _ = write!(out, "\x1b]7501;state={}", s.state.name());
             let coded = |t: &Option<String>| t.as_ref().map(|t| BASE64.encode(t));
@@ -156,7 +157,7 @@ impl Statuses {
 impl Machine {
     pub(super) fn status(&mut self, rest: &str) {
         if rest == "?" {
-            return self.reply("\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\");
+            return self.reply(format!("\x1b]7501;?:states={}:kinds={}\x1b\\", State::NAMES.map(|n| n.0).join(","), KINDS.join(",")));
         }
         if self.statuses.take(rest) {
             self.events.push(Event::Status);
@@ -194,11 +195,13 @@ impl Terminal {
 
     /// The person has seen how things ended. Says whether anything had.
     pub fn acknowledge(&mut self) -> bool {
+        self.state.manner = None;
         self.state.statuses.keep(|s| s.state.passes())
     }
 
     /// The program at the other end is gone.
     pub fn end_statuses(&mut self) {
+        self.state.manner = None;
         self.state.end_statuses();
     }
 

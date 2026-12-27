@@ -13,6 +13,7 @@ mod bare;
 mod unix;
 #[cfg(not(target_os = "linux"))]
 mod without;
+mod below;
 
 #[cfg(target_os = "linux")]
 pub use linux::*;
@@ -20,6 +21,8 @@ pub use linux::*;
 pub use mac::*;
 #[cfg(windows)]
 pub use windows::*;
+
+pub use below::*;
 
 use ori_core::System;
 use ori_mux::WindowId;
@@ -119,6 +122,15 @@ impl Secret {
     }
 }
 
+/// Where the app itself can become what the system opens files and links of a terminal with.
+/// Elsewhere the installer does that.
+pub const HANDS: &[System] = &[System::Macos];
+
+// It knows no system, so it is tried on all of them.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "system/mac/sshlink.rs"]
+mod sshlink;
+
 /// The part `free` of the screen that is meant by a name, by `first`, or by `pointer`.
 pub fn pointed(event_loop: &ActiveEventLoop, wanted: &str, free: fn(&MonitorHandle) -> (PhysicalPosition<f64>, PhysicalSize<f64>)) -> Option<Area> {
     let screens: Vec<_> = event_loop.available_monitors().collect();
@@ -151,13 +163,16 @@ pub enum News {
     Buttons,
     /// It is set to this font, or leaves it to others.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
-    Font(ori_render::ori_font::Font, Option<crate::fonts::found::Wish>),
+    Font(ori_render::ori_font::Font, Option<Wish>),
     /// The person quit by the menu or the Dock.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     Quit,
     /// They want a window at this folder, by the menu of the file manager.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     Open(String),
+    /// There are files or links that they opened with the app.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Handed,
     /// The system's buttons or its menu bar came to a window or left it.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     Reframed(WindowId),

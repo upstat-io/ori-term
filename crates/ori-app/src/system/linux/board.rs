@@ -3,7 +3,7 @@
 
 use super::kinds;
 use super::selection::{Selections, readable};
-use crate::clipboard::MOST;
+use crate::system::MOST;
 use ori_vt::terminal::clip::{Part, Trouble};
 use std::io::Read;
 use std::os::fd::AsRawFd;

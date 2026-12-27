@@ -52,6 +52,12 @@ impl Folder {
         OpenOptions::new().read(true).write(true).create_new(true).open(self.path.join(name))
     }
 
+    /// Has the system treat a file of this folder as one from the internet, which it asks about
+    /// before it runs it. A disk that cannot hold the mark is no reason to refuse the file.
+    pub fn mark(&self, name: &str, _: &File) {
+        let _ = std::fs::write(self.path.join(format!("{name}:Zone.Identifier")), "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+
     /// Whether something has that name, be it a link that leads nowhere.
     pub fn has(&self, name: &str) -> bool {
         self.path.join(name).symlink_metadata().is_ok()

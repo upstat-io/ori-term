@@ -1,3 +1,5 @@
+// Changed for Ori Term: a new window says when it was wanted, and does not ask to be raised; see README.md.
+
 use std::ffi::CString;
 use std::mem::replace;
 use std::os::raw::*;
@@ -505,12 +507,8 @@ impl UnownedWindow {
 
             // Set visibility (map window)
             if window_attrs.visible {
-                leap!(xconn.xcb_connection().map_window(window.xwindow)).ignore_error();
-                leap!(xconn.xcb_connection().configure_window(
-                    xwindow,
-                    &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE)
-                ))
-                .ignore_error();
+                let startup = window_attrs.platform_specific.activation_token.as_ref();
+                leap!(window.map(startup.map(|startup| startup.token.as_str())));
             }
 
             // Attempt to make keyboard input repeat detectable
@@ -551,7 +549,11 @@ impl UnownedWindow {
                 }
             }
 
-            leap!(window.set_window_level_inner(window_attrs.window_level)).ignore_error();
+            // A new window has no level to take away, and Muffin raises one that is asked to stay on
+            // top no more, with the same effect on the keyboard as in `map`.
+            if window_attrs.window_level != WindowLevel::Normal {
+                leap!(window.set_window_level_inner(window_attrs.window_level)).ignore_error();
+            }
         }
 
         window.set_cursor(window_attrs.cursor);
@@ -1119,6 +1121,55 @@ impl UnownedWindow {
         self.xconn.flush_requests().expect("Failed to set icons");
     }
 
+    /// Puts the window on the screen. By what it carries then, a window manager decides whether
+    /// it gets the keyboard: the name of the start that it belongs to, and when the person
+    /// pressed what led to it. Without a press that is known it carries no time, and the window
+    /// manager goes by its own rules.
+    fn map(&self, startup: Option<&str>) -> Result<(), X11Error> {
+        let atoms = self.xconn.atoms();
+        if let Some(startup) = startup {
+            self.xconn
+                .change_property(
+                    self.xwindow,
+                    atoms[_NET_STARTUP_ID],
+                    xproto::Atom::from(xproto::AtomEnum::STRING),
+                    xproto::PropMode::REPLACE,
+                    startup.as_bytes(),
+                )?
+                .ignore_error();
+        }
+        // A start has a time of its own, but the app may have run for long before its first window.
+        // One that says no time does not get that of an older press.
+        let pressed = match startup {
+            Some(startup) => time_of(startup).map(|time| newer(time, self.xconn.pressed())),
+            None => self.xconn.pressed(),
+        };
+        if let Some(pressed) = pressed {
+            self.xconn
+                .change_property(
+                    self.xwindow,
+                    atoms[_NET_WM_USER_TIME],
+                    xproto::Atom::from(xproto::AtomEnum::CARDINAL),
+                    xproto::PropMode::REPLACE,
+                    &[pressed],
+                )?
+                .ignore_error();
+        }
+        self.xconn.xcb_connection().map_window(self.xwindow)?.ignore_error();
+        // A window manager puts a new window where it belongs. Muffin takes a wish to be raised
+        // that comes before that as a reason to leave the keyboard where it is.
+        if !util::hint_is_supported(atoms[_NET_ACTIVE_WINDOW]) {
+            self.xconn
+                .xcb_connection()
+                .configure_window(
+                    self.xwindow,
+                    &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+                )?
+                .ignore_error();
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn set_visible(&self, visible: bool) {
         let mut shared_state = self.shared_state_lock();
@@ -1131,18 +1182,8 @@ impl UnownedWindow {
         }
 
         if visible {
-            self.xconn
-                .xcb_connection()
-                .map_window(self.xwindow)
-                .expect_then_ignore_error("Failed to call `xcb_map_window`");
-            self.xconn
-                .xcb_connection()
-                .configure_window(
-                    self.xwindow,
-                    &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
-                )
-                .expect_then_ignore_error("Failed to call `xcb_configure_window`");
-            self.xconn.flush_requests().expect("Failed to call XMapRaised");
+            self.map(None).expect("Failed to map the window");
+            self.xconn.flush_requests().expect("Failed to map the window");
             shared_state.visibility = Visibility::YesWait;
         } else {
             self.xconn
@@ -1918,6 +1959,17 @@ impl UnownedWindow {
     }
 }
 
+/// When the key or button was pressed that a start belongs to, by the rules for the names of
+/// starts. Some programs write 0 where they do not know.
+fn time_of(startup: &str) -> Option<u32> {
+    startup.rsplit_once("_TIME")?.1.parse().ok().filter(|time| *time != x11rb::CURRENT_TIME)
+}
+
+/// The later of two times of the X server, whose count begins again after some 50 days.
+fn newer(time: u32, other: Option<u32>) -> u32 {
+    other.filter(|other| (other.wrapping_sub(time) as i32) > 0).unwrap_or(time)
+}
+
 /// Cast a dimension value into a hinted dimension for `WmSizeHints`, clamping if too large.
 fn cast_dimension_to_hint(val: u32) -> i32 {
     val.try_into().unwrap_or(i32::MAX)
@@ -1934,5 +1986,25 @@ fn cast_size_to_hint(size: Size, scale_factor: f64) -> (i32, i32) {
     match size {
         Size::Physical(size) => cast_physical_size_to_hint(size),
         Size::Logical(size) => size.to_physical::<i32>(scale_factor).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{newer, time_of};
+
+    #[test]
+    fn the_later_time_counts_also_when_the_count_begins_again() {
+        assert_eq!([newer(5, None), newer(5, Some(9)), newer(9, Some(5))], [5, 9, 9]);
+        assert_eq!([newer(u32::MAX - 3, Some(7)), newer(7, Some(u32::MAX - 3))], [7, 7]);
+    }
+
+    #[test]
+    fn the_name_of_a_start_says_when_it_was_wanted() {
+        assert_eq!(time_of("cinnamon-1506-trial-menu-3_TIME4294967295"), Some(u32::MAX));
+        assert_eq!(time_of("a_TIME1_TIME2"), Some(2));
+        for unknown in ["", "menu", "_TIME", "menu_TIME0", "menu_TIMEx", "menu_TIME-1"] {
+            assert_eq!(time_of(unknown), None, "{unknown}");
+        }
     }
 }

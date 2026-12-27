@@ -8,7 +8,7 @@ use crate::keys::Chord;
 use crate::picker;
 use crate::select::Place;
 use crate::theme::Found;
-use ori_core::{Effect, Kind, Schema, Values};
+use ori_core::{Effect, Kind, Right, Schema, Values};
 use ori_render::folds::Folds;
 use ori_render::screen::Mark;
 use ori_ui::Field;
@@ -416,13 +416,14 @@ pub fn commands() -> [Declared; 6] {
         act("find.open", "Find", "Edit", Effect::Arranges, text, |app, _, at, given| {
             app.open_find(at, given.get("text").and_then(Value::as_str).map(String::from))?;
             Ok(Outcome::DONE)
-        }),
-        act("find.older", "Go to previous search match", "Edit", Effect::Arranges, none(), |app, _, at, _| {
+        // The view goes to what is found, which tells whether it stands there.
+        }).needs_for(|given| given.get("text").is_some_and(Value::is_string).then_some(Right::Screens)),
+        act("find.older", "Find previous match (up)", "Edit", Effect::Arranges, none(), |app, _, at, _| {
             app.reopen_find(at)?;
             app.step_find(at, Way::Older);
             Ok(Outcome::DONE)
         }),
-        act("find.newer", "Go to next search match", "Edit", Effect::Arranges, none(), |app, _, at, _| {
+        act("find.newer", "Find next match (down)", "Edit", Effect::Arranges, none(), |app, _, at, _| {
             app.reopen_find(at)?;
             app.step_find(at, Way::Newer);
             Ok(Outcome::DONE)

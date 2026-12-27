@@ -2,19 +2,53 @@
 //! programs in it can go on with whoever has it next.
 
 use super::direction;
-use super::locator::Locator;
 use super::osc::marks::INPUT;
 use super::written::{Counts, WAITS, looks, open_link, protect, write_text};
-use super::{Cursor, CursorShape, Event, Machine, Screen, Terminal, default_tabs};
+use super::{Cursor, Event, Machine, Screen, Terminal, default_tabs};
 use crate::bidi::Path;
 use crate::cell::{Flags, Pen};
 use crate::charsets::Charset;
 use crate::grid::Point;
 use crate::mode::{Mode, Modes, Space};
 use crate::sgr;
-use std::fmt::Write;
+use std::fmt::{self, Write};
+use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
 
+/// Where a terminal is written down: a text, or the sum of one. Neither can fail, so nobody has
+/// to look whether it did.
+pub(super) trait Out: Write {
+    fn push_str(&mut self, text: &str) {
+        let _ = self.write_str(text);
+    }
+}
+
+impl<W: Write + ?Sized> Out for W {}
+
+/// One number for all that is written, of which nothing is kept.
+#[derive(Default)]
+struct Sum(DefaultHasher);
+
+impl Write for Sum {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.write(text.as_bytes());
+        Ok(())
+    }
+}
+
+/// How much of a terminal is told.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Much {
+    /// All of it, with at most so many lines above the screen.
+    All(usize),
+    /// How it takes what is printed, and how it tells of input.
+    Manner,
+    /// The same without what programs change back and forth as they draw.
+    Lasting,
+}
+
+/// What passes with the picture on the screen.
+const PASSING: Modes = Modes::of(&[Mode::Synchronized, Mode::CursorVisible]);
 
 impl Terminal {
     /// Bytes that bring a new terminal of the same size into the state of this one, with at
@@ -26,7 +60,8 @@ impl Terminal {
         let state = &mut self.state;
         let joinable = state.joinable;
         let writes_status = state.leave_status();
-        let mut out = state.again(Some(most));
+        let mut out = String::new();
+        state.again(Much::All(most), &mut out);
         if writes_status {
             state.enter_status();
             state.joinable = joinable;
@@ -39,18 +74,31 @@ impl Terminal {
 
     /// The same without any text, or where the cursor is in it: how it takes what is printed, and how it tells of input.
     pub fn manner(&self) -> Vec<u8> {
-        self.state.again(None).into_bytes()
+        let mut out = String::new();
+        self.state.again(Much::Manner, &mut out);
+        out.into_bytes()
     }
 
-    /// Changes whenever [`Self::manner`] does in a way that outlives a picture on the screen,
-    /// and is cheap to ask for. Characters and macros that a program loaded are in neither, as they
-    /// may be large and this is written down with each change.
-    pub fn manner_key(&self) -> u128 {
-        let mut modes = self.state.modes;
-        modes.set(Mode::Synchronized, false);
-        modes.set(Mode::CursorVisible, true);
-        // Of the sets nothing is told: programs change them back and forth as they draw.
-        modes.bits() | (self.state.eight_bit as u128) << 64 | self.state.drops_key() << 65 | (self.state.ambiguous_wide as u128) << 104 | (self.state.key_changes as u128) << 105 | self.state.drags_key() << 113 | (self.state.wants_shift as u128) << 100 | (self.state.hides_pointer.map_or(0, |when| when + 1) as u128) << 101 | (self.state.path.leftwards as u128) << (121 - Locator::BITS) | (self.state.on_alternate as u128) << 127 | (self.keyboard_flags() as u128) << 122 | (self.state.locator.bits() as u128) << (122 - Locator::BITS)
+    /// Another number whenever [`Self::manner`] is another in a way that outlives a picture on
+    /// the screen: the sum of the same text, so that nothing can be told in the one and missing
+    /// in the other. Characters and macros that a program loaded are in neither, as they may be
+    /// large and this is written down with each change.
+    ///
+    /// It is only made anew after something came that may have changed it. Of 64 bits, two
+    /// manners that follow one another share a sum once in 10^19 changes, and the next change
+    /// makes good for it. A program that seeks such a pair spoils nothing but its own.
+    pub fn manner_key(&mut self) -> u64 {
+        let state = &mut self.state;
+        let key = state.manner.unwrap_or_else(|| state.sum_of_manner());
+        debug_assert_eq!(key, state.sum_of_manner(), "what changed the manner did not say so");
+        state.manner = Some(key);
+        key
+    }
+
+    /// Whether anything came since that number was last asked for that may have made it another.
+    /// It costs nothing to ask, so it can be asked after each piece of output.
+    pub fn manner_may_differ(&self) -> bool {
+        self.state.manner.is_none()
     }
 
     /// Whether a command runs of which the shell told, be it one that the shell does itself.
@@ -62,6 +110,7 @@ impl Terminal {
     /// there, only of what still holds, and nothing is answered again.
     pub fn go_on(&mut self, again: &[u8]) {
         self.state.printing_again = true;
+        self.state.manner = None;
         self.state.ambiguous_wide = false;
         self.state.keeps_width = false;
         self.advance(again);
@@ -78,7 +127,14 @@ impl Terminal {
 }
 
 impl Machine {
-    fn again(&self, most: Option<usize>) -> String {
+    fn sum_of_manner(&self) -> u64 {
+        let mut sum = Sum::default();
+        self.again(Much::Lasting, &mut sum);
+        sum.0.finish()
+    }
+
+    fn again(&self, much: Much, out: &mut dyn Write) {
+        let most = if let Much::All(most) = much { Some(most) } else { None };
         // Each field is named, so that a new one is not left out unseen. These are told below.
         let Self {
             screen: _,
@@ -91,7 +147,6 @@ impl Machine {
             loaded: _,
             macros: _,
             key_texts: _,
-            key_changes: _,
             eight_bit: _,
             level: _,
             single: _,
@@ -146,13 +201,14 @@ impl Machine {
             told: _,
             events: _,
             replies: _,
+            manner: _,
             // Where the letter before the cursor still counts, it is printed last.
             last_printed: _,
+            asked: _,
             repeatable: _,
             repeats_narrow: _,
             keeps_width: _,
         } = self;
-        let mut out = String::new();
         // It resets some of what follows.
         if self.level != super::LEVEL {
             let _ = write!(out, "\x1b[{}\"p", self.level);
@@ -165,16 +221,16 @@ impl Machine {
         let mut modes = Modes::default();
         // One empties the screen, one comes last, and two go with margins, which a program sets as
         // it draws.
-        let skipped = |m| matches!(m, Mode::Columns132 | Mode::GraphemeClusters) || most.is_none() && matches!(m, Mode::Origin | Mode::LeftRightMargins);
-        let all: Vec<Mode> = Mode::ALL.iter().map(|m| m.0).filter(|&m| !skipped(m)).collect();
+        const APART: Modes = Modes::of(&[Mode::Columns132, Mode::GraphemeClusters]);
+        let skipped = if most.is_some() { APART } else { APART.and(Modes::of(&[Mode::Origin, Mode::LeftRightMargins])) };
         if self.saved_modes != modes {
             // Those of `CSI h` are only saved with all others, which are as usual now.
             let ansi = Mode::ALL.iter().filter(|m| m.1 == Space::Ansi && self.saved_modes.get(m.0) != m.3);
             let turned: Vec<_> = ansi.map(|&(_, _, number, on)| (number, if on { ('l', 'h') } else { ('h', 'l') })).collect();
             if !turned.is_empty() {
-                out.extend(turned.iter().map(|(number, (saved, _))| format!("\x1b[{number}{saved}")));
+                turned.iter().for_each(|(number, (saved, _))| out.push_str(&format!("\x1b[{number}{saved}")));
                 out.push_str("\x1b[?s");
-                out.extend(turned.iter().map(|(number, (_, usual))| format!("\x1b[{number}{usual}")));
+                turned.iter().for_each(|(number, (_, usual))| out.push_str(&format!("\x1b[{number}{usual}")));
             }
             // One after the other, as some turn others off.
             for (_, _, number, on) in Mode::ALL.iter().filter(|m| m.1 == Space::Dec && self.saved_modes.get(m.0) != m.3) {
@@ -208,20 +264,20 @@ impl Machine {
         if let Some((input, keyboard)) = &self.before {
             let mut before = modes;
             INPUT.iter().zip(input).for_each(|(mode, on)| before.set(*mode, *on));
-            Self::set(&mut modes, before, &INPUT, &mut out);
+            Self::set(&mut modes, before, Modes::of(&INPUT), out);
             keyboard.iter().for_each(|flags| {
                 let _ = write!(out, "\x1b[>{flags}u");
             });
         }
         if most.is_some() {
-            self.loaded_again(&mut out);
+            self.loaded_again(out);
             out.push_str(&self.macros.as_ref().map_or(String::new(), |m| m.again()));
-            self.status_again(&mut out);
+            self.status_again(out);
         }
-        self.first().again(most, &mut out);
+        self.first().again(most, out);
         if most.is_some() {
-            self.first().ruled_again(&mut out);
-            self.pages_again(&mut out);
+            self.first().ruled_again(out);
+            self.pages_again(out);
         }
         // Whether a command runs is told on the other screen, which is emptied as it is left: its
         // prompt may be out of sight, and no line here is to get a mark that it had not. The
@@ -231,16 +287,16 @@ impl Machine {
             let _ = write!(out, "\x1b[?1047h\x1b]133;{}\x07\x1b[?1047l", if runs { 'C' } else { 'D' });
         }
         if let Some(alternate) = self.alternate()
-            && (self.on_alternate || !alternate.keyboard.is_empty() || alternate.grid.numbers().any(|n| alternate.grid.line(n).is_some_and(|r| r.used() > 0)))
+            && (self.on_alternate || !alternate.keyboard.is_empty() || alternate.shapes.current().is_some() || most.is_some() && alternate.grid.numbers().any(|n| alternate.grid.line(n).is_some_and(|r| r.used() > 0)))
         {
             out.push_str("\x1b[?47h");
             if most.is_some() {
-                Cursor::default().again((0, 0), &mut out);
+                Cursor::default().again((0, 0), out);
             }
-            alternate.again(most.map(|_| usize::MAX), &mut out);
-            alternate.saved_again(alternate.saved.as_ref().filter(|_| most.is_some()), &mut out);
+            alternate.again(most.map(|_| usize::MAX), out);
+            alternate.saved_again(alternate.saved.as_ref().filter(|_| most.is_some()), out);
             if most.is_some() {
-                alternate.ruled_again(&mut out);
+                alternate.ruled_again(out);
             }
             alternate.keyboard.iter().for_each(|flags| {
                 let _ = write!(out, "\x1b[>{flags}u");
@@ -251,31 +307,33 @@ impl Machine {
             out.push_str("\x1b[<99u");
         }
         self.primary().keyboard.iter().for_each(|flags| {
-                let _ = write!(out, "\x1b[>{flags}u");
-            });
+            let _ = write!(out, "\x1b[>{flags}u");
+        });
         if self.on_alternate {
             if most.is_some() {
-                self.primary().cursor.again((0, 0), &mut out);
+                self.primary().cursor.again((0, 0), out);
             }
             out.push_str("\x1b[?47h");
         }
 
-        self.titles.again(&mut out);
-        self.statuses.again(&mut out);
-        self.styles.again(&mut out);
-        super::osc::colors::again(&self.palette, most.is_some(), &mut out);
+        self.titles.again(out);
+        self.statuses.again(out);
+        self.styles.again(out);
+        super::osc::colors::again(&self.palette, most.is_some(), out);
         let other = &self.modify_other_keys;
         if *other != Default::default() {
             let _ = write!(out, "\x1b[>4;{}:{}m\x1b[>4;{}f", other.level, other.except.0, other.short as u8);
         }
-        self.locator.again(&mut out);
+        self.locator.again(out);
         out.push_str(if self.wants_shift { "\x1b[>1s" } else { "" });
         if let Some(when) = self.hides_pointer {
             let _ = write!(out, "\x1b[>{when}p");
         }
-        self.drops_again(&mut out);
-        self.drags_again(&mut out);
-        out.push_str(&self.extras.again());
+        self.drops_again(out);
+        self.drags_again(out);
+        if much != Much::Lasting {
+            out.push_str(&self.extras.again());
+        }
 
         let size = self.size();
         if most.is_some() && self.tabs != default_tabs(0..size.columns) {
@@ -285,20 +343,18 @@ impl Machine {
             });
         }
         // It sets whether the cursor blinks, which the modes then put right.
-        let _ = write!(out, "\x1b[{} q", match self.cursor_shape {
-            None => 0,
-            Some(CursorShape::Block) => 2,
-            Some(CursorShape::Underline) => 4,
-            Some(CursorShape::Bar) => 6,
-        });
+        let _ = write!(out, "\x1b[{} q", self.cursor_shape.map_or(0, |shape| shape.number(true)));
         modes.set(Mode::CursorBlink, false);
         let mut wanted = self.modes;
         self.calm.into_iter().for_each(|blinked| wanted.set(Mode::CursorBlink, blinked));
-        Self::set(&mut modes, wanted, &all, &mut out);
+        if much == Much::Lasting {
+            wanted.restore(PASSING);
+        }
+        Self::set(&mut modes, wanted, skipped.others(), out);
         if self.calm.is_some() {
             let _ = write!(out, "\x1b[{}l", super::multiplexers::CALM);
         }
-        direction::change(Path { leftwards: false, ..self.path }, self.path, &mut out);
+        direction::change(Path { leftwards: false, ..self.path }, self.path, out);
         if most.is_some() && self.rows != (0..size.rows) {
             let _ = write!(out, "\x1b[{};{}r", self.rows.start + 1, self.rows.end);
         }
@@ -308,36 +364,41 @@ impl Machine {
 
         let screen = self.screen();
         if most.is_none() {
-            // The text that comes before it may be another, so it goes on where that ends.
-            out.push_str(&screen.cursor.letters.again());
-            screen.cursor.looks(&mut out);
-            self.coding(&mut out);
-            return out;
+            if much == Much::Manner {
+                // The text that comes before it may be another, so it goes on where that ends.
+                out.push_str(&screen.cursor.letters.again());
+                screen.cursor.looks(out);
+            }
+            return self.coding(much, out);
         }
         let from = if self.modes.get(Mode::Origin) { (self.rows.start, self.columns.start) } else { (0, 0) };
         let insert = self.modes.get(Mode::Insert);
         // What is inserted outside the margins cannot be taken back.
         let known = !insert || screen.cursor.point.column.checked_sub(1).is_some_and(|c| self.columns.contains(&c));
-        screen.place_between(&screen.cursor, from, (self.joinable && known).then_some(insert), &self.columns, &mut out);
-        self.coding(&mut out);
-        out
+        let joins = self.joinable && known && !self.is_left_out();
+        screen.place_between(&screen.cursor, from, joins.then_some(insert), &self.columns, out);
+        self.coding(much, out);
     }
 
     /// How characters join, how wide what is ambiguous is, and what bytes above 7F are. It comes
     /// last, as each letter here is told whole and as wide as it stands, and all that is written
     /// is UTF-8.
-    fn coding(&self, out: &mut String) {
+    fn coding(&self, much: Much, out: &mut dyn Write) {
         out.push_str(if self.modes.get(Mode::GraphemeClusters) { "" } else { "\x1b[?2027l" });
+        // A sequence after it would end what may join it.
+        if let Much::All(_) = much {
+            self.left_out_again(out);
+        }
         out.push_str(if self.ambiguous_wide { Counts::Two.told() } else { "" });
         out.push_str(if self.eight_bit { "\x1b%@" } else { "" });
     }
 
     /// Sets those of `which` that differ. One of the mouse's turns the others off, so what goes
     /// on comes last.
-    pub(super) fn set(now: &mut Modes, wanted: Modes, which: &[Mode], out: &mut String) {
-        let was = *now;
+    pub(super) fn set(now: &mut Modes, wanted: Modes, which: Modes, out: &mut dyn Write) {
+        let differ = wanted.unlike(*now, which);
         for on in [false, true] {
-            for &(mode, space, number, _) in Mode::ALL.iter().filter(|m| which.contains(&m.0) && wanted.get(m.0) == on && was.get(m.0) != on) {
+            for &(mode, space, number, _) in differ.each().filter(|m| wanted.get(m.0) == on) {
                 let _ = write!(out, "\x1b[{}{number}{}", if space == Space::Dec { "?" } else { "" }, if on { 'h' } else { 'l' });
                 now.set(mode, on);
             }
@@ -347,7 +408,7 @@ impl Machine {
 
 impl Screen {
     /// What is on it. The margins are the whole screen.
-    pub(super) fn again(&self, most: Option<usize>, out: &mut String) {
+    pub(super) fn again(&self, most: Option<usize>, out: &mut dyn Write) {
         // Pictures stay behind, and the rest is told where it has its place.
         let Self { grid: _, graphics: _, ruled: _, cursor: _, saved: _, keyboard: _, shapes: _, prompt_open: _, redraws: _ } = self;
         if let Some(most) = most {
@@ -369,7 +430,7 @@ impl Screen {
     }
 
     /// Saves a cursor that was saved here.
-    pub(super) fn saved_again(&self, saved: Option<&(Cursor, bool)>, out: &mut String) {
+    pub(super) fn saved_again(&self, saved: Option<&(Cursor, bool)>, out: &mut dyn Write) {
         if let Some((cursor, origin)) = saved {
             out.push_str(if *origin { "\x1b[?6h" } else { "" });
             self.place_between(cursor, (0, 0), None, &(0..self.grid.size().columns), out);
@@ -381,7 +442,7 @@ impl Screen {
 
     /// The same as [`Self::place`] while `columns` are between the margins, for a cursor that
     /// may have come to wait at another margin than is there now.
-    pub(super) fn place_between(&self, cursor: &Cursor, from: (usize, usize), joins: Option<bool>, columns: &Range<usize>, out: &mut String) {
+    pub(super) fn place_between(&self, cursor: &Cursor, from: (usize, usize), joins: Option<bool>, columns: &Range<usize>, out: &mut dyn Write) {
         let end = cursor.point.column + 1;
         let limit = if end <= columns.end { columns.end } else { self.grid.size().columns }.min(self.edge_of_line(cursor.point));
         if !cursor.pending_wrap || end >= limit {
@@ -393,7 +454,7 @@ impl Screen {
 
     /// Puts the cursor where it is. If the next letter goes to the next row, or may
     /// join the last one, that is printed once more. `joins` says whether it was inserted.
-    pub(super) fn place(&self, cursor: &Cursor, from: (usize, usize), joins: Option<bool>, out: &mut String) {
+    pub(super) fn place(&self, cursor: &Cursor, from: (usize, usize), joins: Option<bool>, out: &mut dyn Write) {
         let row = self.grid.row(cursor.point.row);
         let before = if cursor.pending_wrap { Some(cursor.point.column) } else { cursor.point.column.checked_sub(1).filter(|_| joins.is_some()) };
         // Nothing joins a block, but the next letter may have to wait for the row after it.
@@ -441,7 +502,7 @@ impl Screen {
 }
 
 impl Cursor {
-    pub(super) fn again(&self, from: (usize, usize), out: &mut String) {
+    pub(super) fn again(&self, from: (usize, usize), out: &mut dyn Write) {
         // Whether it waits at the end of a row is for `Screen::place`, which prints the last letter.
         let Self { point: _, sent: _, pen: _, pending_wrap: _, letters: _ } = self;
         let _ = write!(out, "\x1b[{};{}H", self.point.row.saturating_sub(from.0) + 1, self.point.column.saturating_sub(from.1) + 1);
@@ -450,12 +511,72 @@ impl Cursor {
         self.link(out);
     }
 
-    fn looks(&self, out: &mut String) {
+    fn looks(&self, out: &mut dyn Write) {
         let _ = write!(out, "\x1b[{}m", sgr::describe(&Pen { link: None, ..self.pen.clone() }));
         out.push_str(protect(self.pen.flags.has(Flags::PROTECTED)));
     }
 
-    fn link(&self, out: &mut String) {
+    fn link(&self, out: &mut dyn Write) {
         out.push_str(&self.pen.link.as_ref().map_or("\x1b]8;;\x1b\\".into(), |link| open_link(link)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::Size;
+
+    fn lasting(t: &Terminal) -> String {
+        let mut out = String::new();
+        t.state.again(Much::Lasting, &mut out);
+        out
+    }
+
+    /// Whatever changes the manner has to say so, also where nobody thought of it: each sequence
+    /// there can be comes to a terminal whose key was asked for just before.
+    #[test]
+    fn no_sequence_changes_the_manner_unseen() {
+        const BEFORE: [&str; 3] = ["", "\x1b[?69h\x1b[?6h\x1b[>1u\x1b[>4;2m\x1b[1;2'z\x1b[1'{\x1b]2;t\x07\x1b[22t\x1b[#{\x1b]133;C\x07\x1b[?2004h", "\x1b[?1049h\x1b[>3u\x1b]22;help\x07\x1b[2$~\x1b[1$}\x1b7"];
+        let mut all = vec![];
+        for between in ["", "?", ">", "<", "=", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/", " ", "?$", "> "] {
+            let (first, last) = if between.starts_with(['?', '>', '<', '=']) { between.split_at(1) } else { ("", between) };
+            for action in '@'..='~' {
+                for numbers in ["", "0", "1", "2", "3", "4", "5", "6", "7", "12", "25", "47", "64", "1049", "2026", "2027", "4;2", "25;1000", "61;1"] {
+                    all.push(format!("\x1b[{first}{numbers}{last}{action}"));
+                }
+            }
+            if first.is_empty() {
+                all.extend(('0'..='~').filter(|c| !(between.is_empty() && "PX[]^_".contains(*c))).map(|action| format!("\x1b{last}{action}")));
+            }
+        }
+        all.extend(Mode::ALL.iter().flat_map(|m| ['h', 'l'].map(|on| format!("\x1b[{}{}{on}", if m.1 == Space::Dec { "?" } else { "" }, m.2))));
+        all.extend((0..32u8).map(|control| char::from(control).to_string()));
+        for number in (0..200).chain([633, 777, 1337, 3008, 5113, 5522, 7501, 9110, 30001, 30101]) {
+            all.extend(["", ";", ";1", ";a", ";1;red", ";?", ";A", ";D", ";t=a:i=1", ";state=idle"].map(|rest| format!("\x1b]{number}{rest}\x07")));
+        }
+        for before in BEFORE {
+            for sent in &all {
+                let mut t = Terminal::new(Size { rows: 4, columns: 20 }, 5);
+                t.advance(before.as_bytes());
+                let (key, text) = (t.manner_key(), lasting(&t));
+                t.advance(sent.as_bytes());
+                assert_eq!(lasting(&t) != text, t.state.manner.is_none_or(|kept| kept != key) && t.manner_key() != key, "{sent:?} after {before:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_programs_draw_with_leaves_the_key_as_it_was_made() {
+        for sent in ["text\r\n\t\x08", "\x1b[1;31m", "\x1b[2J\x1b[3;4H\x1b[K", "\x1b[2;3r", "\x1b7\x1b8\x1bM", "\x1b[s\x1b[u", "\x1b(0q\x1b(B", "\x1b[?25l\x1b[?12l\x1b[?25h", "\x1b[?25l", "\x1b[?2026h\x1b[?2026l", "\x1b[?2026;25h"] {
+            let mut t = Terminal::new(Size { rows: 4, columns: 20 }, 5);
+            t.manner_key();
+            t.advance(sent.as_bytes());
+            assert!(t.state.manner.is_some(), "{sent:?}");
+        }
+        let mut t = Terminal::new(Size { rows: 4, columns: 20 }, 5);
+        t.manner_key();
+        // Nobody knows this one, so it may be anything.
+        t.advance(b"\x1b[!~");
+        assert!(t.state.manner.is_none());
     }
 }

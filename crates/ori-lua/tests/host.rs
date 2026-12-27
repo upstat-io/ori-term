@@ -34,6 +34,11 @@ impl Host for App {
     fn log(&self, plugin: &str, text: &str) {
         self.tell(format!("{plugin}: {text}"));
     }
+    fn program(&self, name: &str) -> std::process::Command {
+        let mut command = std::process::Command::new(name);
+        command.env("HOST", "asked");
+        command
+    }
 }
 
 struct Stage {
@@ -211,7 +216,8 @@ fn stubs_name_every_command_with_its_arguments() {
 #[test]
 fn what_is_kept_is_there_at_the_next_start_and_bounded() {
     let folder = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join(format!("../../.local/test/storage-{}", std::process::id()));
-    let file = folder.join("clock.json");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("plugins/clock.json");
     let start = |init: &str| Stage::keeping(init, &[], Value::Null, Some(&file)).unwrap();
     let s = start("print(ori.storage.get('n')) ori.storage.set('n', { 1, 'zwei' }) ori.storage.set('gone', 1) ori.storage.set('gone', nil)");
     assert_eq!(s.next(), "clock: nil");
@@ -226,8 +232,66 @@ fn what_is_kept_is_there_at_the_next_start_and_bounded() {
     assert!(s.next().contains("clock.json"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
     std::fs::remove_dir_all(&folder).unwrap();
+    let s = start("print(pcall(ori.storage.set, 'n', 1))");
+    assert!(s.next().starts_with("clock: true"));
+    assert!(!folder.exists(), "what was taken away is back");
     let s = Stage::new("print(pcall(ori.storage.get, 'n'))");
     assert!(s.next().contains("no folder to store data"));
+}
+
+/// Answers a call only when it is told to, so that a plugin sits in the middle of its code.
+struct Held(Mutex<Sender<String>>, Mutex<Receiver<()>>);
+
+impl Host for Held {
+    fn call(&self, _: &str, _: &str, _: Values) -> Result<Value, String> {
+        self.0.lock().unwrap().send("asks".into()).unwrap();
+        self.1.lock().unwrap().recv_timeout(PATIENCE).unwrap();
+        Ok(Value::Null)
+    }
+    fn declare(&self, _: &str, _: Declaration) -> Result<(), String> {
+        Ok(())
+    }
+    fn log(&self, _: &str, text: &str) {
+        self.0.lock().unwrap().send(text.into()).unwrap();
+    }
+    fn program(&self, name: &str) -> std::process::Command {
+        self.0.lock().unwrap().send(format!("starts {name}")).unwrap();
+        std::process::Command::new(name)
+    }
+}
+
+#[test]
+fn a_plugin_that_was_dropped_in_the_middle_starts_no_program_and_keeps_nothing() {
+    let folder = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join(format!("../../.local/test/dropped-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("plugins/clock.json");
+    // In a handler, and in code that never got to its end.
+    for (before, after) in [("ori.on('a.b', function()", "end)"), ("", "")] {
+        let init = format!(
+            "{before}
+                ori.storage.set('n', 1)
+                ori.tab.new()
+                print(pcall(ori.run, {{ 'git', '--version' }}))
+                print(pcall(ori.run, {{ 'git', '--version' }}, function() end))
+                print(pcall(ori.storage.set, 'n', 2))
+            {after}"
+        );
+        let ((sender, heard), (go, wait)) = (channel(), channel());
+        let modules = Box::new(move |name: &str| (name == "init").then(|| init.clone()));
+        let spec = Spec { name: "clock".into(), modules, rights: [Right::Processes].into(), storage: Some(file.clone()), state: Value::Null };
+        let plugin = Plugin::start(spec, Limits::default(), Arc::new(Held(Mutex::new(sender), Mutex::new(wait))), |_| {}).unwrap();
+        plugin.event("a.b", Value::Null);
+        assert_eq!(heard.recv_timeout(PATIENCE).unwrap(), "asks");
+        drop(plugin);
+        go.send(()).unwrap();
+        for _ in 0..3 {
+            let said = heard.recv_timeout(PATIENCE).unwrap();
+            assert!(said.starts_with("false") && said.contains("The plugin was stopped"), "{said}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"n":1}"#);
+        std::fs::remove_file(&file).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]
@@ -249,6 +313,16 @@ fn a_program_runs_while_the_plugin_goes_on() {
     assert!(said[1].starts_with("clock: nil no-such-program: "), "{said:?}");
     let s = Stage::new("print(pcall(ori.run, { 'true' }, function() end))");
     assert!(s.next().contains("without the `processes` permission"));
+}
+
+#[test]
+fn the_host_prepares_each_program() {
+    if cfg!(windows) {
+        return;
+    }
+    let init = "print(ori.run({ 'sh', '-c', 'echo $HOST' }).output) ori.run({ 'sh', '-c', 'echo $HOST' }, function(r) print(r.output) end)";
+    let s = Stage::with(init, &[Right::Processes], Value::Null).unwrap();
+    assert_eq!([s.next(), s.next()], ["clock: asked\n", "clock: asked\n"]);
 }
 
 #[test]

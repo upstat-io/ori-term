@@ -7,14 +7,16 @@ use crate::commands::{Declared, Outcome, act};
 use crate::handing::{self, Handing, Load};
 use crate::pane::Pane;
 use crate::percent;
+use crate::quoting::{self, Shell};
 use crate::system::{Files, Pointer, SurfaceId};
+use crate::tmux::Tie;
 use crate::window::{Under, Window};
 use anyhow::Context;
 use ori_core::{Effect, Kind, Right, Schema};
 use ori_mux::{ContentId, PaneId, Rect, WindowId};
 use ori_vt::terminal::{Drag, Want};
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How often it is asked where a file is.
@@ -32,40 +34,8 @@ pub struct Dropping {
     fallen: Option<(WindowId, Vec<PathBuf>)>,
 }
 
-/// Whether a shell takes it for a part of a word, wherever it stands.
-fn plain(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"/._-+,:@%".contains(&b) || b >= 0x80
-}
-
-/// A name as a word for the shells of Unix. One that has more in it than can be typed is
-/// written with codes: a line break in a name must not run what stands before it.
-fn unix_word(name: &[u8]) -> String {
-    let typed = std::str::from_utf8(name).ok().filter(|n| !n.chars().any(char::is_control));
-    match typed {
-        Some(name) if !name.is_empty() && !name.starts_with('-') && name.bytes().all(plain) => name.into(),
-        Some(name) => format!("'{}'", name.replace('\'', r"'\''")),
-        None => {
-            let mut word = String::from("$'");
-            for part in name.utf8_chunks() {
-                for c in part.valid().chars() {
-                    match c {
-                        '\'' | '\\' => word.extend(['\\', c]),
-                        c if c.is_control() => c.to_string().bytes().for_each(|b| word += &format!("\\x{b:02x}")),
-                        c => word.push(c),
-                    }
-                }
-                part.invalid().iter().for_each(|b| word += &format!("\\x{b:02x}"));
-            }
-            word + "'"
-        }
-    }
-}
-
-/// A name as a word for the shells of Windows. It can have no quotes in it.
-fn windows_word(name: &str) -> String {
-    let plain = !name.is_empty() && name.bytes().all(|b| plain(b) && b != b'%' && b != b',' && b != b'@' || b == b'\\');
-    if plain { name.into() } else { format!("\"{name}\"") }
-}
+/// Told when a name has no form that the shell is sure to read as that name.
+const UNTYPED: &str = "Nothing was typed: a dropped file or folder name has invisible characters, or this shell cannot treat it as just a name";
 
 /// What a Linux inside Windows calls a file of Windows, or one of its own.
 fn inside(name: &str) -> Cow<'_, str> {
@@ -79,36 +49,9 @@ fn inside(name: &str) -> Cow<'_, str> {
     }
 }
 
-/// How the program in a pane wants files named.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Shell {
-    Unix,
-    Windows,
-    /// Linux in a pane of Windows.
-    Inside,
-}
-
-impl Shell {
-    fn of(command: &[String]) -> Self {
-        let program = command.first().map(|c| c.rsplit(['/', '\\']).next().unwrap_or(c).to_lowercase()).unwrap_or_default();
-        match program.trim_end_matches(".exe") {
-            _ if !cfg!(windows) => Self::Unix,
-            "wsl" | "ubuntu" | "debian" => Self::Inside,
-            "bash" | "sh" | "zsh" | "fish" => Self::Unix,
-            _ => Self::Windows,
-        }
-    }
-
-    fn word(self, path: &std::path::Path) -> String {
-        match self {
-            #[cfg(unix)]
-            Self::Unix => unix_word(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())),
-            #[cfg(not(unix))]
-            Self::Unix => unix_word(path.to_string_lossy().as_bytes()),
-            Self::Windows => windows_word(&path.to_string_lossy()),
-            Self::Inside => unix_word(inside(&path.to_string_lossy()).as_bytes()),
-        }
-    }
+/// How this shell is told of a file, if there is a way.
+fn named(shell: Shell, path: &Path) -> Option<String> {
+    if shell == Shell::Inside { shell.name(Path::new(&*inside(path.to_str()?))) } else { shell.name(path) }
 }
 
 /// The lines of a list of addresses, as desktops hand files over, and the files of this
@@ -144,11 +87,19 @@ enum Fallen {
 
 impl Fallen {
     /// As a person would have typed it. Names have a blank after each, so that one can type on.
-    fn typed(self, shell: Shell) -> String {
+    /// Nothing if one of them has no form for this shell: a part would pass for all.
+    fn typed(&self, shell: Shell) -> Option<String> {
+        let spaced = |word: Option<String>| Some(word? + " ");
         match self {
-            Self::Files(files) => files.iter().map(|f| shell.word(f) + " ").collect(),
-            Self::List(list) => listed(&list).map(|(line, file)| file.map_or_else(|| unix_word(line.as_bytes()), |f| shell.word(&f)) + " ").collect(),
-            Self::Text(text) => text,
+            Self::Files(files) => files.iter().map(|f| spaced(named(shell, f))).collect(),
+            Self::List(list) => listed(list)
+                .map(|(line, file)| match file {
+                    Some(file) => spaced(named(shell, &file)),
+                    // An address of something else, which no program must take for an option.
+                    None => spaced(shell.word(line.as_bytes()).filter(|_| !line.starts_with('-'))),
+                })
+                .collect(),
+            Self::Text(text) => Some(text.clone()),
         }
     }
 }
@@ -236,6 +187,50 @@ impl App {
         }
     }
 
+    /// Who reads what is typed into a pane now, which may be a shell in a shell.
+    fn shell_of(&self, content: ContentId) -> Shell {
+        // What reads on another machine is known to nobody here.
+        if self.hosts.of(content).is_some() {
+            return Shell::Other;
+        }
+        let Some(console) = self.consoles.get(&content) else {
+            let Some(was) = self.asleep.get(&content) else { return Shell::Other };
+            let usual = || self.settings.profile(&self.registry, was.profile.as_deref()).command;
+            return match &was.host {
+                Some(_) => Shell::Other,
+                None if was.with.is_empty() => Shell::of(&usual()),
+                None => Shell::of(&was.with),
+            };
+        };
+        match &console.tmux {
+            Some(Tie::Pane { runs: Some(runs), .. }) => return Shell::named(runs),
+            Some(_) => return Shell::Other,
+            None => {}
+        }
+        let first = Shell::of(&console.command);
+        // What runs in a Linux inside Windows is not seen from here.
+        if first == Shell::Inside {
+            return first;
+        }
+        console.pane.pid().and_then(quoting::reads).unwrap_or(if cfg!(windows) { Shell::OtherOfWindows } else { first })
+    }
+
+    /// Types the names of what fell into a pane, and into those that are typed into with it, each
+    /// in the form of its own shell.
+    fn type_names(&mut self, at: usize, content: ContentId, fallen: &Fallen) {
+        let mut untyped = false;
+        for to in self.receivers(content) {
+            match fallen.typed(self.shell_of(to)) {
+                // None of them has a line break in it that would have to be asked about.
+                Some(names) => self.paste_now(at, &[to], &names),
+                None => untyped = true,
+            }
+        }
+        if untyped {
+            self.fail(UNTYPED.into());
+        }
+    }
+
     /// Gives what has fallen to the pane that it hung over, which gets the keyboard.
     fn falls(&mut self, fallen: Fallen) {
         let over = self.dropping.over.take();
@@ -244,22 +239,24 @@ impl App {
         let Some(at) = self.windows.iter().position(|w| w.id == window) else { return };
         let Some(content) = self.content(pane) else { return };
         let Some(console) = self.consoles.get_mut(&content) else { return };
-        let shell = if self.hosts.of(content).is_some() { Shell::Unix } else { Shell::of(&console.command) };
         // One that has not said a word may be long gone, and its shell would get nothing.
-        let typed = match console.handing.as_mut().and_then(|h| Some((h.would?, h))) {
+        let left = match console.handing.as_mut().and_then(|h| Some((h.would?, h))) {
             Some((true, handing)) => {
                 handing.falls(fallen.into(), console.pane.writer());
                 None
             }
             Some((false, _)) => return self.leaves(pane),
-            None => Some(fallen.typed(shell)),
+            None => Some(fallen),
         };
         if self.session.focus_pane(pane).is_ok() {
             self.windows[at].refresh();
         }
-        if let Some(typed) = typed {
+        if let Some(fallen) = left {
             self.leaves(pane);
-            self.paste(at, Some(content), &typed);
+            match &fallen {
+                Fallen::Text(text) => self.paste(at, Some(content), text),
+                names => self.type_names(at, content, names),
+            }
         }
     }
 
@@ -382,22 +379,27 @@ mod tests {
 
     #[test]
     fn a_name_is_one_word_whatever_is_in_it() {
-        for (name, word) in [
-            ("/home/a/b-1.txt", "/home/a/b-1.txt"),
-            ("/a b", "'/a b'"),
-            ("/a&rm -rf ~", "'/a&rm -rf ~'"),
-            ("/it's", r"'/it'\''s'"),
-            ("/$(id)`id`", "'/$(id)`id`'"),
-            ("/日本", "/日本"),
-            ("/a\nid\n", r"$'/a\x0aid\x0a'"),
-            ("/a\x1b[201~'\\", r"$'/a\x1b[201~\'\\'"),
-            ("/~", "'/~'"),
-            ("-rf", "'-rf'"),
+        let files = |names: &[&str]| Fallen::Files(names.iter().map(PathBuf::from).collect());
+        for (shell, names, typed) in [
+            (Shell::Ansi, &["/home/a/b-1.txt", "/a b"][..], Some("/home/a/b-1.txt '/a b' ")),
+            (Shell::Ansi, &["/a\nid\n", "/it's"], Some(r"$'/a\012id\012' '/it'\''s' ")),
+            (Shell::Ansi, &["-rf", "~"], Some("./-rf '~' ")),
+            // A quote in one shell is none in another.
+            (Shell::Fish, &["/it's"], Some(r"'/it\'s' ")),
+            (Shell::Power, &["/it's"], Some("'/it''s' ")),
+            // As it is only named, nothing stands before it that would run it.
+            (Shell::Power, &[r"C:\a b\c.exe"], Some(r"'C:\a b\c.exe' ")),
+            (Shell::Cmd, &[r"C:\a&b", r"C:\%a%"], Some("\"C:\\a&b\" C:\\^%a^% ")),
+            (Shell::Inside, &[r"C:\Users\a b"], Some("'/mnt/c/Users/a b' ")),
+            // One that cannot be told keeps the others back.
+            (Shell::Posix, &["/a", "/b\nid"], None),
+            (Shell::Other, &["/a", "/it's $x"], None),
         ] {
-            assert_eq!(unix_word(name.as_bytes()), word);
+            assert_eq!(files(names).typed(shell).as_deref(), typed, "{shell:?} {names:?}");
         }
-        assert_eq!(unix_word(b"/a\xff"), r"$'/a\xff'");
-        assert_eq!([windows_word(r"C:\a\b.txt"), windows_word(r"C:\a b"), windows_word(r"C:\a&b"), windows_word(r"C:\%a%")], [r"C:\a\b.txt", "\"C:\\a b\"", "\"C:\\a&b\"", "\"C:\\%a%\""]);
+        let list = |list: &str| Fallen::List(list.into()).typed(Shell::Ansi);
+        assert_eq!(list("file:///a%20b\r\nhttps://a.example/?q=1&r\r\n").as_deref(), Some("'/a b' 'https://a.example/?q=1&r' "));
+        assert_eq!(list("-rf\r\n"), None);
     }
 
     #[cfg(unix)]
@@ -419,16 +421,6 @@ mod tests {
         let said = (0..1000).find_map(|_| give(&pane, &mut handing, want)).unwrap();
         assert!(said.starts_with("The program stopped accepting what was dragged into the pane, so the rest was not delivered: the program in the pane is not accepting input"), "{said}");
         assert!(handing.is_none());
-    }
-
-    /// What the shells here make of the words is what the file is called.
-    #[cfg(unix)]
-    #[test]
-    fn shells_read_the_name_back() {
-        let names = ["/a b", "/it's", "/$HOME`id`", "/a\nb", "/x;y&z|", "/*?[a]", "/\\n", "/\u{85}", "/tab\there"];
-        let line = names.map(|n| unix_word(n.as_bytes())).join(" ");
-        let out = std::process::Command::new("bash").args(["--norc", "-c", &format!("printf '%s\\0' {line}")]).output().unwrap();
-        assert_eq!(String::from_utf8(out.stdout).unwrap().split_terminator('\0').collect::<Vec<_>>(), names);
     }
 
     #[test]

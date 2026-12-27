@@ -5,6 +5,7 @@ mod names;
 pub use names::named;
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type Rgb = [u8; 3];
@@ -304,13 +305,19 @@ impl Palette {
     }
 }
 
+/// How much light each strength of a colour gives, from 0 to 1. With a least contrast this is asked
+/// many times for each cell of a page, and a power takes far longer than to look it up.
+static LIGHT: LazyLock<[f64; 256]> = LazyLock::new(|| std::array::from_fn(|c| light(c as u8)));
+
+fn light(strength: u8) -> f64 {
+    let c = strength as f64 / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
 /// How bright a colour looks, from 0 to 1 (WCAG 2).
 pub fn luminance(rgb: Rgb) -> f64 {
-    let linear = |c: u8| {
-        let c = c as f64 / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    };
-    0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
+    let [r, g, b] = rgb.map(|c| LIGHT[c as usize]);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 /// From 1, the same, to 21, black on white (WCAG 2).
@@ -435,6 +442,17 @@ pub fn format_short([r, g, b]: Rgb) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colour_is_as_bright_as_the_formula_says() {
+        for c in 0..=255 {
+            for (rgb, share) in [([c, 0, 0], 0.2126), ([0, c, 0], 0.7152), ([0, 0, c], 0.0722)] {
+                assert_eq!(luminance(rgb), share * light(c), "{rgb:?}");
+            }
+        }
+        assert_eq!([0, 10, 11, 128, 255].map(|c| (light(c) * 1e6).round()), [0.0, 3035.0, 3347.0, 215_861.0, 1e6]);
+        assert!((contrast([0; 3], [255; 3]) - 21.0).abs() < 1e-9);
+    }
 
     #[test]
     fn whoever_keeps_colours_is_told_of_every_change() {

@@ -1,6 +1,6 @@
 //! Which fonts the desktop is set to: one for interfaces, and one whose letters are all as wide.
 
-use crate::fonts::found::Wish;
+use crate::system::Wish;
 use std::path::PathBuf;
 
 /// It is not sure of them until the desktop itself was asked.

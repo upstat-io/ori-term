@@ -41,7 +41,8 @@ local function words(text)
 end
 
 -- The hosts of a file and of those it includes, in their order, each once. A name with a
--- wildcard is a rule for others and none to connect to.
+-- wildcard is a rule for others and none to connect to, and ssh reads one that begins with a
+-- dash as an option, which can start a program here.
 local function read(path, base, hosts, depth)
     local ok, file = pcall(ori.files.read, { path = path, most = LONGEST })
     if not ok then return ori.log(file) end
@@ -52,7 +53,7 @@ local function read(path, base, hosts, depth)
         if key == "host" then
             now = {}
             for _, name in ipairs(words(rest)) do
-                if not name:find("[*?!]") and not hosts[name] then
+                if not name:find("[*?!]") and name:sub(1, 1) ~= "-" and not hosts[name] then
                     local host = { name = name }
                     hosts[name], hosts[#hosts + 1], now[#now + 1] = host, host, host
                 end

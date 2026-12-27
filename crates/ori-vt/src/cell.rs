@@ -7,7 +7,7 @@
 use crate::line::{Bit, Facts, Stature};
 use crate::loaded::Loaded;
 use crate::parser::{TOP, first_character};
-use crate::width::{alone, alone_beyond_ascii};
+use crate::width::{alone, alone_beyond_ascii, may_turn};
 pub use crate::line::{Hyperlink, LineSize, Mark};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
@@ -358,12 +358,6 @@ impl DerefMut for Row {
     }
 }
 
-/// Whether a character may run from right to left. Asked of nearly each that is not ASCII, so
-/// only for the ranges.
-pub(crate) fn may_turn(ch: char) -> bool {
-    matches!(ch, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{1efff}')
-}
-
 impl Holds {
     /// What a row holds when plain text beyond ASCII was added.
     fn with_more(self) -> Self {
@@ -380,6 +374,9 @@ pub(crate) struct Run {
 
 /// So many letters of ASCII are worth being put apart from what is around them.
 pub(crate) const LONG: usize = 24;
+
+/// Bounds what a stream of combining marks can store in one cell, in bytes.
+pub(crate) const MAX_CLUSTER: usize = 128;
 
 /// Where the characters of a run go, each if there is room for it.
 trait Room {
@@ -637,7 +634,9 @@ impl Row {
     /// Writes the characters at the start of a text that join nothing, as far as these columns go.
     /// `WIDE` is whether those of ambiguous width take two.
     /// They are read and written in one pass, as each step for one character counts.
-    #[inline]
+    // It stays apart, as what is around it would otherwise take registers from the loop that each
+    // letter passes, and any change there could make all such text dearer.
+    #[inline(never)]
     pub(crate) fn write_alone<const WIDE: bool>(&mut self, columns: std::ops::Range<usize>, text: &[u8], pen: &Pen) -> Run {
         let start = columns.start;
         // Plain text where nothing stands yet, which is most, only needs its characters. For any
@@ -677,25 +676,26 @@ impl Row {
         self.cells[column].extra = self.intern(extra);
     }
 
-    /// What a cell would hold with one more character, with room for just that.
-    pub(crate) fn cluster_with(&self, column: usize, ch: char) -> String {
-        let (mut one, first) = ([0; 4], self.cells[column].ch);
-        let before = self.extra(column).and_then(|e| e.cluster.as_deref()).unwrap_or_else(|| first.encode_utf8(&mut one));
-        let mut text = String::with_capacity(before.len() + ch.len_utf8());
-        text.push_str(before);
+    /// Makes a text what a cell would hold with one more character.
+    #[inline]
+    pub(crate) fn cluster_with(&self, column: usize, ch: char, text: &mut String) {
+        text.clear();
+        match self.extra(column).and_then(|e| e.cluster.as_deref()) {
+            Some(cluster) => text.push_str(cluster),
+            None => text.push(self.cells[column].ch),
+        }
         text.push(ch);
-        text
     }
 
     /// Appends to the grapheme cluster in a cell.
     pub fn combine(&mut self, column: usize, ch: char) {
-        self.set_cluster(column, self.cluster_with(column, ch));
+        let mut text = String::new();
+        self.cluster_with(column, ch, &mut text);
+        self.set_cluster(column, &text);
     }
 
     /// Gives a cell the grapheme cluster that [`Self::cluster_with`] made of it.
-    pub(crate) fn set_cluster(&mut self, column: usize, cluster: String) {
-        /// Bounds what a stream of combining marks can store in one cell.
-        const MAX_CLUSTER: usize = 128;
+    pub(crate) fn set_cluster(&mut self, column: usize, cluster: &str) {
         if cluster.len() > MAX_CLUSTER {
             return;
         }
@@ -830,12 +830,13 @@ impl Row {
     }
 
     pub(crate) fn fill(&mut self, start: usize, end: usize, cell: Cell) {
-        self.holds = Holds::Anything;
         let end = end.min(self.cells.len());
         if start < end {
             self.split_wide(start, end);
             self.cells[start..end].fill(cell);
+            // Plain text of which a piece was erased is plain text still.
             if !cell.is_blank() {
+                self.holds = Holds::Anything;
                 self.occupy(end);
             } else if end >= self.occupied {
                 self.occupied = self.occupied.min(start);
@@ -924,6 +925,19 @@ impl Row {
 
     /// The same columns of another row in place of its own, as if these were blank before.
     pub(crate) fn replace_from(&mut self, source: &Row, columns: std::ops::Range<usize>, blank: Cell) {
+        // Letters of ASCII have no other half to be cut off at an edge, and nothing beside them
+        // that has to come along. Between margins each line that scrolls goes this way.
+        if self.holds == Holds::Ascii && source.holds == Holds::Ascii && !source.is_tall() {
+            // What lies past the content of both is blank in both.
+            let filled = source.occupied.clamp(columns.start, columns.end);
+            if filled < self.occupied {
+                self.cells[filled..self.occupied.min(columns.end)].fill(Cell::default());
+            }
+            self.cells[columns.start..filled].copy_from_slice(&source.cells[columns.start..filled]);
+            self.occupy(filled);
+            self.wrapped = false;
+            return;
+        }
         self.split_wide(columns.start, columns.end);
         // Then nothing is left that has any of them.
         if columns.start == 0 && columns.end >= self.occupied && blank.is_blank() && !self.extras.is_empty() {
@@ -1032,6 +1046,54 @@ mod tests {
                 assert_eq!(run.last, last, "{text:x?} in {most}");
             }
         }
+    }
+
+    /// The same is done to rows of which it is known what they hold, and to others of which it
+    /// never is.
+    #[test]
+    fn rows_known_to_be_ascii_take_the_columns_of_others_as_any_do() {
+        const COLUMNS: usize = 12;
+        let mut seed = 0x2545_f491_u32;
+        let mut below = |most: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % most
+        };
+        let (blank, bold) = (Cell::default(), Pen { flags: Flags::BOLD, ..Pen::default() });
+        let mut known: [Row; 3] = std::array::from_fn(|_| Row::new(COLUMNS, blank));
+        let (mut unknown, mut short) = (known.clone(), 0);
+        for round in 0..100_000 {
+            let (at, other, does) = (below(3), below(3), below(32));
+            let start = below(COLUMNS);
+            let end = start + 1 + below(COLUMNS - start);
+            let from = [known[other].clone(), unknown[other].clone()];
+            short += (does < 10 && known[at].holds == Holds::Ascii && from[0].holds == Holds::Ascii) as usize;
+            unknown[at].holds = Holds::Anything;
+            for (row, from) in [&mut known[at], &mut unknown[at]].into_iter().zip(&from) {
+                match does {
+                    0..10 => row.replace_from(from, start..end, blank),
+                    10..15 => row.write_ascii(start, &b"letters here"[..end - start], &Pen::default()),
+                    15..19 => row.fill(start, end, blank),
+                    19 => row.fill(start, end, Cell { bg: Color::rgb(1, 2, 3), ..blank }),
+                    20 => row.write_ascii(start, &b"letters here"[..end - start], &bold),
+                    21 => drop(row.write_alone::<false>(start..end, "\u{e9}\u{6f22}\u{e9}\u{6f22}".as_bytes(), &Pen::default())),
+                    22..24 => row.wrapped = true,
+                    // Often, or soon all rows would have something of the three before.
+                    _ => row.clear(blank),
+                }
+            }
+            unknown[at].holds = Holds::Anything;
+            let (one, two) = (&known[at], &unknown[at]);
+            assert!(one.cells == two.cells && one.wrapped == two.wrapped && one.extras == two.extras, "round {round}: {one:?} and {two:?}");
+            assert!(one.cells[one.occupied..].iter().all(Cell::is_blank), "round {round}: {one:?}");
+            assert!(one.holds != Holds::Ascii || one.cells.iter().all(|c| c.ch.is_ascii() && Cell { ch: ' ', ..*c } == blank), "round {round}: {one:?}");
+        }
+        assert!(short > 5_000, "only {short} rounds had two such rows");
+        let mut row = Row::new(COLUMNS, blank);
+        row.write_ascii(0, b"letters here", &Pen::default());
+        row.fill(3, 5, blank);
+        assert_eq!(row.holds, Holds::Ascii, "a piece that was erased leaves the rest what it was");
     }
 
     #[test]

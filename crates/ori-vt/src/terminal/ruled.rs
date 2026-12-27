@@ -131,7 +131,7 @@ impl Ruled {
 
 impl Screen {
     /// The bytes that draw the lines of the screen on another.
-    pub(super) fn ruled_again(&self, out: &mut String) {
+    pub(super) fn ruled_again(&self, out: &mut dyn Write) {
         for row in 0..self.grid.size().rows {
             let edges = self.ruled.edges(self.grid.number(row));
             for edge in [BELOW, RIGHT, ABOVE, LEFT] {

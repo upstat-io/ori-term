@@ -1,7 +1,7 @@
 //! The clipboard of Windows, which has numbers for its oldest kinds of data and names for
 //! all others. Programs on it ask by the names that the web gave them.
 
-use crate::clipboard::MOST;
+use crate::system::MOST;
 use ori_vt::terminal::clip::{Part, Trouble};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};

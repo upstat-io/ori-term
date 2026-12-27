@@ -16,17 +16,18 @@ pub enum Owner {
     Plugin(String),
 }
 
-/// What a plugin may do beyond arranging things, once the person has agreed.
+/// What a plugin may do beyond arranging things, once the person has agreed. The gravest come
+/// first, as whoever is asked reads them in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Right {
+    /// Type and click as the person would.
+    Input,
     /// Run programs.
     Processes,
     Network,
     Files,
     Clipboard,
-    /// Type and click as the person would.
-    Input,
     /// Read what terminals show.
     Screens,
 }
@@ -36,11 +37,12 @@ pub enum Right {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
-    /// Changes nothing.
+    /// Changes nothing, and tells only of the app and of what its windows show.
     Reads,
     /// Changes how things look or lie, and can be taken back.
     Arranges,
-    /// Runs, types, closes or overwrites something.
+    /// Runs, types, closes or overwrites something, or gives out what the person keeps:
+    /// files, and the variables of their programs.
     Risks,
 }
 
@@ -166,6 +168,9 @@ pub struct Meaning {
     /// What it does at length, if `help` does not say it all.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub docs: String,
+    /// The word that it had before. That is still taken from files and scripts, and shown to nobody.
+    #[serde(skip)]
+    pub earlier: Option<String>,
 }
 
 /// The long text if there is one, and else the short one.
@@ -177,6 +182,14 @@ impl Setting {
     /// Whether it does something on this system.
     pub fn counts(&self) -> bool {
         self.systems.is_empty() || System::is_among(&self.systems)
+    }
+
+    /// Checks a value for it, and puts the present word in the place of an earlier one.
+    pub fn check(&self, value: &mut Value) -> Result<(), Invalid> {
+        if let Some(now) = self.options.iter().find(|o| o.earlier.as_ref().is_some_and(|word| *value == *word)) {
+            *value = now.word.as_str().into();
+        }
+        self.kind.check(value)
     }
 
     /// What it is for and what each choice does at length, in one text.
@@ -234,23 +247,29 @@ impl<T> Default for Table<T> {
 }
 
 impl<T> Table<T> {
-    fn add(&mut self, owner: &Owner, id: &str, entry: T) -> Result<(), RegistryError> {
+    fn add(&mut self, owner: &Owner, id: Id, entry: T) -> Result<(), RegistryError> {
         let segment = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
         if !id.contains('.') || !id.split('.').all(segment) {
-            return Err(RegistryError::Malformed(id.into()));
+            return Err(RegistryError::Malformed(id));
         }
         if let Owner::Plugin(name) = owner
             && !id.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('.'))
         {
-            return Err(RegistryError::Foreign { id: id.into(), owner: name.clone() });
+            return Err(RegistryError::Foreign { id, owner: name.clone() });
         }
-        if let Some((by, ..)) = self.entries.get(id) {
-            return Err(RegistryError::Taken { id: id.into(), by: by.clone() });
+        if let Some((by, ..)) = self.entries.get(&id) {
+            return Err(RegistryError::Taken { by: by.clone(), id });
         }
-        self.entries.insert(id.into(), (owner.clone(), entry, self.declared));
+        self.entries.insert(id, (owner.clone(), entry, self.declared));
         self.declared += 1;
         self.changed += 1;
         Ok(())
+    }
+
+    fn remove(&mut self, id: &str) {
+        if self.entries.remove(id).is_some() {
+            self.changed += 1;
+        }
     }
 
     fn take(&mut self, owner: &Owner) -> Self {
@@ -291,18 +310,18 @@ impl<H> Default for Registry<H> {
 
 impl<H> Registry<H> {
     pub fn add_command(&mut self, owner: &Owner, command: Command<H>) -> Result<(), RegistryError> {
-        self.commands.add(owner, &command.id.clone(), command)
+        self.commands.add(owner, command.id.clone(), command)
     }
 
     /// Refuses a setting whose own default is not allowed.
     pub fn add_setting(&mut self, owner: &Owner, mut setting: Setting) -> Result<(), RegistryError> {
         let invalid = |error| RegistryError::Invalid { id: setting.id.clone(), error };
         setting.kind.check(&mut setting.default).map_err(invalid)?;
-        self.settings.add(owner, &setting.id.clone(), setting)
+        self.settings.add(owner, setting.id.clone(), setting)
     }
 
     pub fn add_event(&mut self, owner: &Owner, event: Event) -> Result<(), RegistryError> {
-        self.events.add(owner, &event.id.clone(), event)
+        self.events.add(owner, event.id.clone(), event)
     }
 
     /// Takes out everything an owner declared, so that it can be loaded again.
@@ -318,7 +337,7 @@ impl<H> Registry<H> {
     }
 
     pub fn remove_setting(&mut self, id: &str) {
-        self.settings.entries.remove(id);
+        self.settings.remove(id);
     }
 
     /// Another number once any command came or went, for whoever keeps what it made of them.
@@ -363,7 +382,7 @@ impl<H> Registry<H> {
 
     pub fn check_setting(&self, id: &str, value: &mut Value) -> Result<&Setting, RegistryError> {
         let setting = self.settings.get(id)?;
-        setting.kind.check(value).map_err(|error| RegistryError::Invalid { id: id.into(), error })?;
+        setting.check(value).map_err(|error| RegistryError::Invalid { id: id.into(), error })?;
         Ok(setting)
     }
 
@@ -446,5 +465,11 @@ mod tests {
         assert!(r.add_setting(&Owner::App, setting(json!(2))).is_err());
         r.add_setting(&Owner::App, setting(json!(1))).unwrap();
         assert!(r.check_setting("window.opacity", &mut json!("x")).is_err());
+        // One that goes is news as one that comes, and one that was never there is none.
+        let before = r.settings.changed;
+        r.remove_setting("window.gone");
+        assert_eq!(r.settings.changed, before);
+        r.remove_setting("window.opacity");
+        assert!(r.settings.changed > before && r.setting("window.opacity").is_err());
     }
 }

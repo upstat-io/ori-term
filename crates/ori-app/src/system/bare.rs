@@ -1,12 +1,11 @@
 //! What Linux and Windows do alike.
 
-use crate::app::Signal;
-use crate::chrome::Buttons;
+use crate::system::Tell;
+use crate::system::Buttons;
 use anyhow::Result;
 use ori_mux::WindowId;
 use ori_render::quad::{Rect, Rgba};
 use std::path::Path;
-use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
 /// Windows may have an edge and buttons of ours.
@@ -16,7 +15,7 @@ pub const OWN_FRAME: bool = true;
 pub struct Native;
 
 impl Native {
-    pub fn new(_: &Window, _: WindowId, _: &EventLoopProxy<Signal>, _: Rgba) -> Self {
+    pub fn new(_: &Window, _: WindowId, _: &Tell, _: Rgba) -> Self {
         Self
     }
 
@@ -51,7 +50,7 @@ pub fn direct(_: &ori_render::wgpu::Device) -> Option<Box<dyn ori_render::gpu::D
 }
 
 /// Shows a folder, or a file in its folder.
-pub fn reveal(path: &Path, folder: bool, token: crate::opening::Token, failed: impl FnOnce(String) + Send + 'static) -> Result<()> {
+pub fn reveal(path: &Path, folder: bool, token: crate::system::Token, failed: impl FnOnce(String) + Send + 'static) -> Result<()> {
     let folder = if folder { path } else { path.parent().unwrap_or(path) };
     super::hand_over(&folder.display().to_string(), token, failed)
 }

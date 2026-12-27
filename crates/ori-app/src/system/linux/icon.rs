@@ -2,7 +2,7 @@
 //! and has none for a program that was only copied somewhere.
 
 use super::foreign;
-use crate::app::Signal;
+use crate::system::Tell;
 use crate::system::bare;
 use ori_mux::WindowId;
 use ori_render::quad::Rgba;
@@ -22,7 +22,6 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
-use winit::event_loop::EventLoopProxy;
 use winit::platform::wayland::WindowExtWayland;
 use winit::window::{Icon, Window};
 
@@ -44,7 +43,7 @@ pub struct Native {
 }
 
 impl Native {
-    pub fn new(window: &Window, id: WindowId, proxy: &EventLoopProxy<Signal>, ground: Rgba) -> Self {
+    pub fn new(window: &Window, id: WindowId, proxy: &Tell, ground: Rgba) -> Self {
         Self { all: bare::Native::new(window, id, proxy, ground), drawn: Cell::new(0) }
     }
 

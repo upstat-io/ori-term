@@ -2,13 +2,14 @@
 
 use super::files::{Incoming, Listing, Mark, Outgoing};
 use super::{Open, names};
-use super::rules::{Answer, Deed, End, Granted, News, Same, Wish};
+use super::rules::{Answer, Deed, End, Granted, News, Same, Shown, Wish};
 use crate::app::App;
 use crate::asking;
 use crate::chrome::Sign;
 use crate::clipboard::reading::Leave;
 use crate::commands::{Declared, Outcome, act};
 use crate::overlay::Open as Over;
+use crate::painting::OVERLAY;
 use crate::links::Reading;
 use crate::opening::{News as Found, What};
 use crate::picker::{Choice, Item, Picker};
@@ -18,6 +19,7 @@ use anyhow::Context;
 use ori_core::{Effect, Kind, Right, Schema, Values};
 use ori_mux::{ContentId, WindowId};
 use ori_pty::Writer;
+use ori_ui::Ruler;
 use ori_vt::terminal::transfer::{Fault, Status};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -34,6 +36,15 @@ const SAID: Duration = Duration::from_secs(10);
 /// Letters of a path in the status bar and in the question.
 const SHORT: usize = 40;
 const LONG: usize = 90;
+/// Letters of a name that stay however little room there is, and the most of one that stands by
+/// itself.
+const LEAST: usize = 9;
+const WHOLE: usize = 300;
+/// The sizes of the text of a question and of the lines above its answers.
+const ASKED: f64 = 13.0;
+const ABOVE: f64 = 12.0;
+/// What a list takes of its width for its edges and the space inside them.
+const AROUND: f64 = 34.0;
 
 /// A folder as the person writes it.
 fn called(folder: &Path) -> String {
@@ -45,29 +56,119 @@ fn count(files: usize) -> String {
     if files == 1 { "1 file".into() } else { format!("{files} files") }
 }
 
-/// The question, for a program that is known to run there. What it says of itself does not count.
-fn question(wish: &Wish, listing: Option<&Listing>, running: Option<&str>, folder: &str) -> String {
-    let who = names::shown(running.filter(|n| !n.is_empty()).unwrap_or("an unknown program"), SHORT);
-    let size = |size: Option<u64>| size.map_or(String::new(), |s| format!(" ({})", names::size(s)));
-    match (wish.deed, listing) {
-        (Deed::Take, _) => {
-            let what = match (&wish.name, wish.files) {
-                (Some(name), _) => names::shown(&names::top(name), SHORT) + &size(wish.size),
-                (None, 0) => "files".into(),
-                (None, files) => count(files) + &size(wish.size),
-            };
-            format!("Allow {who} to save {what} in {folder}?")
-        }
-        (Deed::Give, Some(listing)) => {
-            let what = match &listing.asked[..] {
-                [path] => names::shown(path, SHORT),
-                paths => format!("{} files and folders", paths.len()),
-            };
-            let hidden = if listing.hidden.is_empty() { String::new() } else { format!(", including hidden: {}", names::shown(&listing.hidden.join(", "), SHORT)) };
-            format!("Allow {who} to read {what} from this computer ({}, {}{hidden})?", count(listing.files), names::size(listing.size))
-        }
-        (Deed::Give, None) => format!("Allow {who} to read files from this computer (not yet known which ones)?"),
+enum Part {
+    Says(String),
+    /// What may be shortened, as nobody here chose its length.
+    Name(String),
+}
+
+/// What the person is asked.
+struct Question {
+    /// Stands above the answers, so that the question itself stays short.
+    before: Option<&'static str>,
+    parts: Vec<Part>,
+}
+
+impl Question {
+    /// For a program that is known to run there. What it says of itself does not count.
+    fn of(wish: &Wish, listing: Option<&Listing>, running: Option<&str>, folder: &str) -> Self {
+        let says = |text: &str| Part::Says(text.into());
+        let who = Part::Name(running.filter(|n| !n.is_empty()).unwrap_or("an unknown program").into());
+        let into = Part::Name(folder.into());
+        let size = |size: Option<u64>| size.map_or(String::new(), |s| format!(" ({})", names::size(s)));
+        let what = |after: &str| match &wish.name {
+            Some(name) => [Part::Name(names::top(name)), Part::Says(size(wish.size) + after)],
+            None => [Part::Says(count(wish.files)), Part::Says(size(wish.size) + after)],
+        };
+        let (before, parts) = match (wish.deed, listing) {
+            (Deed::Take, _) if wish.agreed > 0 => {
+                let [what, after] = what(" from ");
+                (Some("This was not part of what you allowed."), vec![says("Also save "), what, after, who, says(" in "), into, says("?")])
+            }
+            (Deed::Take, _) if wish.files == 0 => (Some("Names and count are unknown until you say yes."), vec![says("Save every file from "), who, says(" in "), into, says("?")]),
+            (Deed::Take, _) => {
+                let [what, after] = what(" in ");
+                (None, vec![says("Allow "), who, says(" to save "), what, after, into, says("?")])
+            }
+            (Deed::Give, Some(listing)) => {
+                let what = match &listing.asked[..] {
+                    [path] => Part::Name(path.clone()),
+                    paths => Part::Says(format!("{} files and folders", paths.len())),
+                };
+                let mut parts = vec![says("Allow "), who, says(" to read "), what, Part::Says(format!(" from this computer ({}, {}", count(listing.files), names::size(listing.size)))];
+                if !listing.hidden.is_empty() {
+                    parts.extend([says(", including hidden: "), Part::Name(listing.hidden.join(", "))]);
+                }
+                parts.push(says(")?"));
+                (None, parts)
+            }
+            (Deed::Give, None) => (None, vec![says("Allow "), who, says(" to read files from this computer (not yet known which ones)?")]),
+        };
+        Self { before, parts }
     }
+
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.parts.iter().filter_map(|p| if let Part::Name(name) = p { Some(name.as_str()) } else { None })
+    }
+
+    /// With each name in so many letters at most.
+    fn says(&self, mut most: impl Iterator<Item = usize>) -> String {
+        let one = |part: &Part| match part {
+            Part::Says(text) => text.clone(),
+            Part::Name(name) => names::shown(name, most.next().unwrap_or(SHORT)),
+        };
+        self.parts.iter().map(one).collect()
+    }
+
+    /// In a line that is as wide as this: the widest name gives way first, in its middle, for as
+    /// long as that helps. With it, what stands above: names that were shortened stand there whole.
+    fn fitted(&self, room: f64, mut wide: impl FnMut(&str, f64) -> f64) -> (String, Vec<String>) {
+        let mut most: Vec<_> = self.names().map(|_| SHORT).collect();
+        let says = loop {
+            let says = self.says(most.iter().copied());
+            if wide(&says, ASKED) <= room {
+                break says;
+            }
+            let shown = self.names().enumerate().map(|(i, name)| (i, names::shown(name, most[i])));
+            let long = shown.map(|(i, name)| (i, name.chars().count(), wide(&name, ASKED))).filter(|n| n.1 > LEAST);
+            let Some((i, letters, _)) = long.max_by(|a, b| a.2.total_cmp(&b.2)) else { break says };
+            most[i] = letters - 1;
+        };
+        let mut above: Vec<_> = self.before.map(String::from).into_iter().collect();
+        for (name, most) in self.names().zip(most) {
+            let whole = names::shown(name, WHOLE);
+            if whole == names::shown(name, most) {
+                continue;
+            }
+            let mut line = String::new();
+            for letter in whole.chars() {
+                line.push(letter);
+                if wide(&line, ABOVE) > room {
+                    line.pop();
+                    above.push(std::mem::replace(&mut line, letter.into()));
+                }
+            }
+            above.push(line);
+        }
+        (says, above)
+    }
+}
+
+/// The answers that end it, and those for files that come, each with what stands beside it.
+fn answers_to_take(wish: &Wish, same: Same, into: &str) -> Vec<(&'static str, String, Answer)> {
+    let refused = if wish.agreed > 0 { "Still saves what you allowed; this transfer won't ask again" } else { "" };
+    let lost = |known: String| if wish.files == 0 { "Any file in that folder may be replaced".into() } else { known };
+    let replace = |known| ("Allow and overwrite (cannot be undone)", lost(known), Answer::Replace);
+    let mut all = vec![("Deny once", refused.into(), Answer::Refused)];
+    match same {
+        // The person set that already, so there is nothing else to choose.
+        Same::Replace => all.push(replace(format!("Saves in the folder {into}"))),
+        Same::Number => all.extend([
+            ("Allow once", format!("Saves in {into}; if a name exists, the new file gets a number added"), Answer::Once),
+            replace("Existing file contents will be lost".into()),
+        ]),
+    }
+    all
 }
 
 /// What the status bar says of one that ended, if it brought anything.
@@ -133,8 +234,8 @@ impl App {
             let rules = &self.settings.now.files;
             match if wish.deed == Deed::Take { rules.receive } else { rules.send } {
                 Leave::Ask => break,
-                Leave::Always => self.answer_files(content, open, Answer::Once, wish.number),
-                Leave::Never => self.answer_files(content, open, Answer::Refused, wish.number),
+                Leave::Always => self.answer_files(content, open, Answer::Once, wish.number, Shown::All),
+                Leave::Never => self.answer_files(content, open, Answer::Refused, wish.number, Shown::All),
             }
         }
         for (deed, end) in open.desk.ends() {
@@ -149,15 +250,18 @@ impl App {
         }
     }
 
-    fn answer_files(&mut self, content: ContentId, open: &Arc<Open>, answer: Answer, number: u64) {
+    fn answer_files(&mut self, content: ContentId, open: &Arc<Open>, answer: Answer, number: u64, shown: Shown) {
         let Some(writer) = self.consoles.get(&content).map(|c| c.pane.writer()) else { return };
+        let same = if answer == Answer::Replace { Same::Replace } else { self.settings.now.files.same };
+        if open.desk.answer_later(number, answer, shown, same) {
+            return;
+        }
         let listing = open.listings().remove(&number);
-        let granted = match open.desk.answer(number, answer) {
+        let granted = match open.desk.answer(number, answer, shown) {
             Ok(granted) => granted,
             Err(refused) => return tell(&writer, refused.and_then(|t| t.status("", Status::Fault(Fault::Refused, "the file transfer was declined")))),
         };
         self.came = None;
-        let same = if answer == Answer::Replace { Same::Replace } else { self.settings.now.files.same };
         let (into, notes, deed) = (self.receives_into(), super::notes(&self.settings.state()), granted.deed);
         let theirs = open.clone();
         let run = move || {
@@ -192,13 +296,13 @@ impl App {
         Some(open)
     }
 
-    fn files_asked_in(&self, window: WindowId) -> Option<(ContentId, Arc<Open>, Wish, String)> {
+    fn files_asked_in(&self, window: WindowId) -> Option<(ContentId, Arc<Open>, Wish, Question)> {
         let (content, open, wish) = self.contents(window).find_map(|c| {
             let open = self.files_in(c)?;
             let wish = open.desk.first()?;
             Some((c, open, wish))
         })?;
-        let asks = question(&wish, open.listings().get(&wish.number), self.running(content).as_deref(), &called(&self.receives_into()));
+        let asks = Question::of(&wish, open.listings().get(&wish.number), self.running(content).as_deref(), &called(&self.receives_into()));
         Some((content, open, wish, asks))
     }
 
@@ -207,8 +311,8 @@ impl App {
         if super::is_quiet() && self.came.is_none() {
             return None;
         }
-        if let Some((.., says)) = self.files_asked_in(window) {
-            return Some(Sign { says, warns: false, leads: ANSWER });
+        if let Some((.., asks)) = self.files_asked_in(window) {
+            return Some(Sign { says: asks.says(std::iter::empty()), warns: false, leads: ANSWER });
         }
         if let Some((_, deed, progress)) = self.contents(window).find_map(|c| self.files_in(c)?.desk.running().into_iter().next()) {
             return Some(Sign { says: progress.says(deed), warns: false, leads: STOP });
@@ -227,31 +331,28 @@ impl App {
         let Some((content, open, wish, asks)) = self.files_asked_in(self.windows[at].id) else { return };
         let Some(pane) = self.session.showing(content).map(|(p, _)| p.id.0) else { return };
         let item = |title: &str, detail: &str, answer: Answer| {
-            let choice = Choice::Sure(ANSWER.into(), asking::says(Answer::WORDS[answer as usize], pane, wish.number));
+            let choice = Choice::Sure(ANSWER.into(), asking::says(Answer::WORDS[answer as usize], pane, wish.request()));
             Item { title: title.into(), detail: detail.into(), keys: String::new(), also: String::new(), choice }
         };
-        let mut items = vec![item("Deny once", "", Answer::Refused)];
-        // A long question is cut, so what matters most stands beside the answers as well.
         let into = names::shown(&called(&self.receives_into()), SHORT);
-        match wish.deed {
-            // The person set that already, so there is nothing else to choose.
-            Deed::Take if self.settings.now.files.same == Same::Replace => items.push(item("Allow and overwrite (cannot be undone)", &format!("Saves in the folder {into}"), Answer::Replace)),
-            Deed::Take => items.extend([
-                item("Allow once", &format!("Saves in {into}; if a name exists, the new file gets a number added"), Answer::Once),
-                item("Allow and overwrite (cannot be undone)", "Existing file contents will be lost; this cannot be undone", Answer::Replace),
-            ]),
+        let mut items: Vec<_> = match wish.deed {
+            Deed::Take => answers_to_take(&wish, self.settings.now.files.same, &into).into_iter().map(|(title, detail, answer)| item(title, &detail, answer)).collect(),
             Deed::Give => {
                 let hidden = open.listings().get(&wish.number).map(|l| l.hidden.join(", ")).unwrap_or_default();
                 let gets = if hidden.is_empty() { "The program can read only what is listed below".into() } else { format!("Includes hidden files: {}", names::shown(&hidden, SHORT)) };
-                items.push(item("Allow once", &gets, Answer::Once));
+                vec![item("Deny once", "", Answer::Refused), item("Allow once", &gets, Answer::Once)]
             }
-        }
+        };
         items.push(item("Deny until this pane closes", "Does not ask again for requests from this pane", Answer::Never));
         // Each path by itself, so that none is hidden among the others. They answer nothing.
         if let Some(listing) = open.listings().get(&wish.number) {
             items.extend(listing.asked.iter().map(|path| Item { title: names::shown(path, LONG), detail: String::new(), keys: String::new(), also: String::new(), choice: Choice::Value(Value::Null) }));
         }
-        self.open_overlay(at, Over::list(Picker::question(asks, items)), None);
+        let (scale, width) = (self.windows[at].handle.scale_factor(), self.windows[at].size.width);
+        let across = Picker::question("", Vec::new()).width().min(f64::from(width) / scale - 2.0 * OVERLAY);
+        let mut ruler = Ruler { text: &mut self.text, scale };
+        let (asks, above) = asks.fitted(across - AROUND, |text, size| ruler.wide(text, size));
+        self.open_overlay(at, Over::list(Picker::telling(asks, above, items)), None);
     }
 
     /// The pane that is meant, or the first of the window for which `fits` holds.
@@ -308,8 +409,10 @@ pub fn commands() -> Vec<Declared> {
             };
             let (content, open) = app.files_pane(at, given, |open| open.desk.first().is_some())?;
             let first = open.desk.first().context("No program is waiting for an answer")?;
-            if given.get("request").and_then(Value::as_u64).is_none_or(|n| n == first.number) {
-                app.answer_files(content, &open, answer, first.number);
+            // A yes is for what was on show, and more may have been named since.
+            let request = given.get("request").and_then(Value::as_u64).unwrap_or_else(|| first.request());
+            if let Some(shown) = first.shown(request) {
+                app.answer_files(content, &open, answer, first.number, shown);
                 // The next that waits may be decided by a setting.
                 drop(open);
                 app.files_said();
@@ -343,16 +446,69 @@ mod tests {
     use super::*;
 
     fn wish(files: usize, name: Option<&str>, size: Option<u64>) -> Wish {
-        Wish { number: 0, deed: Deed::Take, files, name: name.map(String::from), size }
+        Wish { number: 0, deed: Deed::Take, files, name: name.map(String::from), size, agreed: 0 }
+    }
+
+    /// The question and what stands above it, where there is room for all of it.
+    fn question(wish: &Wish, listing: Option<&Listing>, running: Option<&str>, folder: &str) -> String {
+        let (says, above) = Question::of(wish, listing, running, folder).fitted(f64::MAX, |_, _| 0.0);
+        above.into_iter().chain([says]).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn a_question_fits_into_its_line_and_keeps_both_ends_of_each_name() {
+        let mut text = ori_render::text::Text::new(ori_render::text::TextOptions::default(), 2048);
+        let mut ruler = Ruler { text: &mut text, scale: 1.0 };
+        let mut wide = |text: &str, size: f64| ruler.wide(text, size);
+        let room = Picker::question("", Vec::new()).width() - AROUND;
+        let (who, folder, name) = ("begins-a-program-of-forty-letters-in-all", "~/begins/a/folder/of/forty/letters/i/all", "begins-a-file-of-forty-letters-in-al.tgz");
+        assert!([who, folder, name].iter().all(|n| n.len() == 40));
+        for wish in [wish(0, None, None), wish(1, Some(name), Some(3_000_000)), wish(3, None, None), Wish { agreed: 1, ..wish(3, None, None) }, Wish { agreed: 1, ..wish(1, Some(name), Some(3_000_000)) }] {
+            let (says, above) = Question::of(&wish, None, Some(who), folder).fitted(room, &mut wide);
+            assert!(wide(&says, ASKED) <= room, "{says}");
+            let named = [(who, "be", "all"), (folder, "~/b", "all")].into_iter().chain(wish.name.is_some().then_some((name, "be", "tgz")));
+            for (whole, begin, end) in named {
+                assert!(says.split(' ').any(|word| word.starts_with(begin) && word.trim_end_matches('?').ends_with(end)), "{says}");
+                assert!(says.contains(whole) || above.iter().any(|l| l == whole), "{says} {above:?}");
+            }
+            assert!(above.iter().all(|line| wide(line, ABOVE) <= room), "{above:?}");
+            // What is lost is not cut either. It stands beside its answer, with a space between.
+            let (title, detail, _) = answers_to_take(&wish, Same::Number, folder).into_iter().find(|a| a.2 == Answer::Replace).unwrap();
+            assert!(wide(title, 12.0) + 16.0 + wide(&detail, 11.0) <= room, "{detail}");
+            // Short names need none of this.
+            let (says, above) = Question::of(&Wish { name: None, files: wish.files.min(3), ..wish }, None, Some("ssh"), "~/Downloads").fitted(room, &mut wide);
+            assert!(!says.contains('\u{2026}') && above.len() <= 1, "{says} {above:?}");
+        }
+        // One that no line has room for stands in several.
+        let long = format!("/{}", "deep/".repeat(50));
+        let above = Question::of(&wish(0, None, None), None, Some("ssh"), &long).fitted(room, &mut wide).1;
+        assert_eq!(above[1..].concat(), long);
     }
 
     #[test]
     fn the_question_says_who_and_what_and_where() {
         let asks = |wish: &Wish| question(wish, None, Some("ssh"), "~/Downloads");
-        assert_eq!(asks(&wish(0, None, None)), "Allow ssh to save files in ~/Downloads?");
+        assert_eq!(asks(&wish(0, None, None)), "Names and count are unknown until you say yes. Save every file from ssh in ~/Downloads?");
         assert_eq!(asks(&wish(1, Some("a\u{202e}b.txt"), Some(3_000_000))), "Allow ssh to save ab.txt (3.0 MB) in ~/Downloads?");
         assert_eq!(asks(&wish(3, None, None)), "Allow ssh to save 3 files in ~/Downloads?");
-        assert_eq!(question(&wish(0, None, None), None, None, "/x"), "Allow an unknown program to save files in /x?");
+        assert_eq!(question(&wish(0, None, None), None, None, "/x"), "Names and count are unknown until you say yes. Save every file from an unknown program in /x?");
+        let more = |files, name| asks(&Wish { agreed: 1, ..wish(files, name, None) });
+        assert_eq!(more(3, None), "This was not part of what you allowed. Also save 3 files from ssh in ~/Downloads?");
+        assert_eq!(more(1, Some("a.txt")), "This was not part of what you allowed. Also save a.txt from ssh in ~/Downloads?");
+    }
+
+    #[test]
+    fn the_answers_say_what_is_not_known_and_what_stays() {
+        let beside = |wish: &Wish, same, answer| answers_to_take(wish, same, "~").into_iter().find(|a| a.2 == answer).unwrap().1;
+        let more = Wish { agreed: 1, ..wish(2, None, None) };
+        for same in [Same::Number, Same::Replace] {
+            assert_eq!(beside(&wish(0, None, None), same, Answer::Replace), "Any file in that folder may be replaced");
+            for known in [&wish(1, Some("a"), None), &wish(3, None, None), &more] {
+                assert!(!beside(known, same, Answer::Replace).contains("that folder"));
+            }
+            assert_eq!([beside(&wish(1, Some("a"), None), same, Answer::Refused), beside(&more, same, Answer::Refused)], ["", "Still saves what you allowed; this transfer won't ask again"]);
+        }
+        assert_eq!(answers_to_take(&more, Same::Replace, "~").len(), 2);
     }
 
     #[test]

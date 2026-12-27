@@ -2,7 +2,7 @@
 //! what they printed. None of the person's files is touched: a shell is started so that it
 //! reads a few lines of ours beside them.
 
-use ori_config::file::{How, replace};
+use ori_config::file::{self, How, replace};
 use ori_pty::Spec;
 use std::io;
 use std::path::Path;
@@ -33,7 +33,7 @@ pub fn marked(spec: &Spec, home: &Path) -> io::Result<Spec> {
     };
     let name = Path::new(program).file_stem().map_or(String::new(), |n| n.to_string_lossy().to_lowercase());
     let plain = |known: &[&str]| arguments.iter().all(|a| known.contains(&a.to_lowercase().as_str()));
-    let known = |name: &str| spec.environment.get(name).cloned().unwrap_or_else(|| std::env::var(name).ok());
+    let known = |name: &str| spec.variable(name);
     let mut marked = spec.clone();
     // What a pane runs without being told is a login shell where there are such.
     let login = (spec.command.is_empty() && cfg!(unix)).then(|| "-l".to_string());
@@ -43,7 +43,7 @@ pub fn marked(spec: &Spec, home: &Path) -> io::Result<Spec> {
     };
     match name.as_str() {
         "bash" if cfg!(unix) && plain(&["-l", "--login", "-i"]) && !is_of_macos(program, known("PATH").as_deref()) => {
-            let script = placed(home, folder, "ori.bash", BASH)?;
+            let script = not_run(placed(home, folder, "ori.bash", BASH)?)?;
             run(&["--posix"], &[]);
             marked.environment.insert("ORI_ENV".into(), known("ENV"));
             marked.environment.insert("ENV".into(), Some(script));
@@ -51,10 +51,7 @@ pub fn marked(spec: &Spec, home: &Path) -> io::Result<Spec> {
         // The bash of Git, and not the one of Windows, which starts WSL. It reads paths with
         // these slashes, and takes the others for quotes.
         "bash" if cfg!(windows) && plain(&["-l", "--login", "-i"]) && is_of_git(program) => {
-            let script = placed(home, &std::path::absolute(folder)?, "ori.bash", &format!("{BASH}\n{INSIDE}"))?;
-            if script.contains(['$', '`']) {
-                return Err(io::Error::other("shell script folder location contains a dollar sign or backtick, which bash would run"));
-            }
+            let script = not_run(placed(home, &std::path::absolute(folder)?, "ori.bash", &format!("{BASH}\n{INSIDE}"))?)?;
             run(&["--posix"], &[]);
             marked.environment.insert("ORI_ENV".into(), known("ENV"));
             marked.environment.insert("ENV".into(), Some(script.replace('\\', "/")));
@@ -88,6 +85,15 @@ pub fn marked(spec: &Spec, home: &Path) -> io::Result<Spec> {
         _ => {}
     }
     Ok(marked)
+}
+
+/// The place of a script for bash, which puts in what stands for a variable in it, and runs what
+/// looks like a command.
+fn not_run(script: String) -> io::Result<String> {
+    if script.contains(['$', '`']) {
+        return Err(io::Error::other("shell script folder location contains a dollar sign or backtick, which bash would run"));
+    }
+    Ok(script)
 }
 
 /// Whether a name leads to the bash that comes with macOS. It is so old that it reads nothing of
@@ -125,7 +131,7 @@ const FIRST: &str = "eval \"$ORI_INSIDE\"";
 
 /// Has WSL hand these variables on to its systems, beside those that the person shares.
 pub fn share(spec: &mut Spec, names: &[&str]) {
-    let own = spec.environment.get("WSLENV").cloned().unwrap_or_else(|| std::env::var("WSLENV").ok());
+    let own = spec.variable("WSLENV");
     let names = names.iter().map(|n| format!("{n}/u"));
     let all: Vec<_> = own.filter(|o| !o.is_empty()).into_iter().chain(names).collect();
     spec.environment.insert("WSLENV".into(), Some(all.join(":")));
@@ -138,9 +144,17 @@ fn code(script: &str) -> String {
 
 /// Puts a script where only this user can change it, unless it is there already.
 fn placed(home: &Path, folder: &Path, name: &str, script: &str) -> io::Result<String> {
-    // Who may change the folder above could put another in its place.
-    ori_api::private(home)?;
-    ori_api::private(folder)?;
+    if cfg!(windows) {
+        // It lies where the app keeps things, which nobody makes again. Without it the shell starts
+        // as it is.
+        if !file::folder(folder)? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+    } else {
+        // Who may change the folder above could put another in its place.
+        ori_api::private(home)?;
+        ori_api::private(folder)?;
+    }
     let path = folder.join(name);
     if std::fs::read(&path).ok().as_deref() != Some(script.as_bytes()) {
         // Another terminal may be reading it.
@@ -208,6 +222,9 @@ mod tests {
         let home = |name: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../.local/test/{name}-{}", std::process::id()));
         let given = spec(&[r"C:\Program Files\Git\bin\bash.exe", "--login", "-i"]);
         let (good, bad) = (home("shells of git"), home("shells $(calc)"));
+        assert!(marked(&given, &good).is_err() && !good.exists(), "what was taken away is back");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::create_dir_all(&bad).unwrap();
         let told = marked(&given, &good).unwrap();
         assert_eq!(told.command[1..], ["--posix", "--login", "-i"]);
         let file = told.environment["ENV"].clone().unwrap();
@@ -353,6 +370,15 @@ mod tests {
             if let Some((t, all)) = talk(&home, &["bash", "-l"], &["echo $login $(shopt -q login_shell && echo so) $(shopt -qo posix || echo usual) $HISTFILE"]) {
                 assert!(all.contains("yes so usual") && all.contains(".bash_history"), "{all:?}");
                 assert_eq!(commands(&t).len(), 1);
+            }
+        }
+
+        #[test]
+        fn no_shell_runs_what_the_place_of_our_lines_looks_like() {
+            let home = Home::new("names", &[]);
+            for name in ["$(echo bad)", "`echo bad`", "$HOME"] {
+                let refused = marked(&spec(&["/opt/new/bash", "-l"]), &home.0.join(name)).unwrap_err().to_string();
+                assert!(refused.contains("which bash would run"), "{name}: {refused}");
             }
         }
 

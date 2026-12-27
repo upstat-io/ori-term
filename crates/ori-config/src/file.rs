@@ -43,6 +43,18 @@ pub fn replace(path: &Path, bytes: &[u8], how: How) -> Result<()> {
     write().inspect_err(|_| drop(std::fs::remove_file(&part)))
 }
 
+/// Makes a folder but none above it, and says whether it is there. The app makes the one that
+/// holds all it keeps at its start and never again: whoever removes the app takes that away, also
+/// while a window is open, and nothing may come back after that.
+pub fn folder(path: &Path) -> Result<bool> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) if path.is_dir() => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// Where it is until it is whole: beside its place, with the number of this process.
 fn part(path: &Path) -> Result<PathBuf> {
     let mut name: OsString = path.file_name().ok_or(ErrorKind::InvalidInput)?.into();
@@ -54,7 +66,18 @@ fn part(path: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
-    fn folder(name: &str) -> PathBuf {
+    #[test]
+    fn a_folder_is_made_only_where_the_one_above_it_is() {
+        let root = place("above");
+        let (inner, file) = (root.join("a"), root.join("f"));
+        assert!(!folder(&inner.join("b")).unwrap() && !inner.exists());
+        assert!(folder(&inner).unwrap() && folder(&inner).unwrap() && folder(&inner.join("b")).unwrap());
+        std::fs::write(&file, "").unwrap();
+        assert!(folder(&file).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn place(name: &str) -> PathBuf {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/test").join(format!("file-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
@@ -63,7 +86,7 @@ mod tests {
 
     #[test]
     fn a_file_is_replaced_whole_and_nothing_else_is_left() {
-        let folder = folder("whole");
+        let folder = place("whole");
         let file = folder.join("a.json");
         for (text, synced) in [("one", false), ("two", true)] {
             replace(&file, text.as_bytes(), How { synced, ..How::default() }).unwrap();
@@ -83,7 +106,7 @@ mod tests {
     #[cfg(unix)]
     fn rights_stay_unless_only_the_person_may_read_it() {
         use std::os::unix::fs::PermissionsExt;
-        let folder = folder("rights");
+        let folder = place("rights");
         let file = folder.join("a");
         let rights = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         std::fs::write(&file, "old").unwrap();

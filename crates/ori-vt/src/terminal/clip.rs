@@ -3,6 +3,7 @@
 //! put together.
 
 use super::base64::Fours;
+use super::event::weight_of;
 use super::words::{Pairs, plain};
 use super::{Event, Machine};
 use base64::Engine;
@@ -51,9 +52,9 @@ pub enum Clip {
 impl Clip {
     pub(super) fn weight(&self) -> usize {
         match self {
-            Self::List(_) => 0,
-            Self::Read(_, kinds) => kinds.iter().map(String::len).sum(),
-            Self::Write(_, parts) => parts.iter().map(|p| p.data.len()).sum(),
+            Self::List(asker) => asker.weight(),
+            Self::Read(asker, kinds) => asker.weight() + weight_of(kinds),
+            Self::Write(asker, parts) => asker.weight() + parts.iter().map(|Part { kinds, data }| weight_of(kinds) + data.len()).sum::<usize>(),
         }
     }
 }
@@ -228,6 +229,11 @@ impl Machine {
 }
 
 impl Asker {
+    fn weight(&self) -> usize {
+        let Self { id, primary: _, known_by } = self;
+        id.len() + known_by.as_ref().map_or(0, |(word, name)| word.len() + name.len())
+    }
+
     fn packet(&self, out: &mut String, what: &str, status: &str, kind: &str, data: &[u8]) {
         let _ = write!(out, "\x1b]5522;type={what}:status={status}");
         if !kind.is_empty() {

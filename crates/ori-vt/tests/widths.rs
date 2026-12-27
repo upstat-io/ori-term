@@ -111,7 +111,7 @@ fn what_stands_there_keeps_its_columns_when_the_choice_changes() {
 
 #[test]
 fn whoever_takes_over_counts_alike_and_has_each_as_wide_as_it_was() {
-    let (narrow, wide) = (screen(false, ""), screen(true, ""));
+    let (mut narrow, mut wide) = (screen(false, ""), screen(true, ""));
     assert_ne!(narrow.manner_key(), wide.manner_key());
     for (first, then) in [(false, true), (true, false), (true, true)] {
         for (text, more) in [("\u{3b1}\u{2606}x", "\u{2500}"), ("\u{3b1}\x1b7\r\n\u{24c2}\u{fe0f}\u{24c2}", "\u{301}"), ("12345678\u{2500}", "\x1b8\u{2606}"), ("123456789\u{2500}", "\u{301}\u{2606}"), ("\x1b(0qqq", "q\x1b(B\u{2500}")] {

@@ -23,9 +23,9 @@ pub use font::{GUESSES_FONTS, font_rules, fonts};
 pub use super::without::{Adapter, Carrier, Gift, READERS_ASK, SHOWN_AT_ONCE, SurfaceId, ask_for_token, mixes, raise};
 
 use super::{Area, without};
-use crate::app::Signal;
+use crate::system::Tell;
 use crate::buttons::Controls;
-use crate::workspace::Shown;
+use crate::system::Shown;
 use anyhow::Result;
 use std::fs::OpenOptions;
 use std::os::windows::process::CommandExt;
@@ -40,7 +40,7 @@ use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess,
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, GetCursorPos, SPI_GETWORKAREA, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, ShowWindow, SystemParametersInfoW};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
 use winit::platform::windows::{BackdropType, WindowExtWindows};
 use winit::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
@@ -75,7 +75,7 @@ pub fn leave(code: i32) -> ! {
 pub struct Desktop;
 
 impl Desktop {
-    pub fn watch(_: &EventLoopProxy<Signal>) -> Self {
+    pub fn watch(_: &Tell) -> Self {
         Self
     }
 
@@ -232,7 +232,7 @@ impl Pointer {
     }
 }
 
-pub fn hand_over(what: &str, _: crate::opening::Token, failed: impl FnOnce(String) + Send + 'static) -> Result<()> {
+pub fn hand_over(what: &str, _: crate::system::Token, failed: impl FnOnce(String) + Send + 'static) -> Result<()> {
     let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (what, verb) = (wide(what), wide(if Path::new(what).is_absolute() { "explore" } else { "open" }));
     // It can take seconds until a browser answers.

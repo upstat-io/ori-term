@@ -2,9 +2,9 @@
 //! middle one is. Only so does it offer its places for windows there, and what it then says
 //! of the pointer goes on to the window as if nothing was between.
 
-use crate::app::Signal;
+use crate::system::Tell;
 use crate::buttons::{Controls, Face, Faces, Ink, Layer, Order};
-use crate::chrome::Buttons;
+use crate::system::Buttons;
 use crate::system::bare;
 use ori_mux::WindowId;
 use ori_render::ori_font::Drawing;
@@ -22,7 +22,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetClientRect, GetCursorPos, GetWindowLongW, GetWindowPlacement, GetWindowRect, HTMAXBUTTON, IsIconic, IsZoomed, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WINDOWPLACEMENT, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCCALCSIZE,
     WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETTINGCHANGE, WM_STYLECHANGING, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WindowFromPoint,
 };
-use winit::event_loop::EventLoopProxy;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -146,7 +145,7 @@ fn handle(window: &Window) -> Option<HWND> {
 }
 
 impl Native {
-    pub fn new(window: &Window, id: WindowId, proxy: &EventLoopProxy<Signal>, ground: Rgba) -> Self {
+    pub fn new(window: &Window, id: WindowId, proxy: &Tell, ground: Rgba) -> Self {
         let shared = Rc::new(Shared::default());
         if let Some(handle) = handle(window) {
             compose_edge(handle);

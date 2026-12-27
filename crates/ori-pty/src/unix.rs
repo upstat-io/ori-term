@@ -3,9 +3,7 @@
 pub mod peer;
 mod start;
 
-pub use start::{Command, First};
-#[cfg(target_os = "macos")]
-pub use start::{as_before, open_more};
+pub use start::{Command, First, open_more, program};
 
 use crate::{Master, Size, To, Writer, line};
 use anyhow::Result;

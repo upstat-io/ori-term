@@ -5,6 +5,7 @@ use crate::bindings::{self, Binding, Found, Now};
 use crate::console::Console;
 use crate::keys::{self, Chord, Pressed, Ways};
 use crate::modes::{Does, Mode};
+use crate::outside::Maker;
 use crate::system;
 use crate::{flags, secret};
 use crate::tmux::Tie;
@@ -63,8 +64,8 @@ const LENT: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq)]
 enum Goes {
     Nowhere,
-    /// The command, and the name of the mode that has it.
-    Run(String, Values, Option<String>),
+    /// The command, and who made the mode that has it.
+    Run(String, Values, Option<Maker>),
     Program,
 }
 
@@ -212,12 +213,13 @@ impl Keying {
             if does != Does::Usual {
                 self.begun.clear();
             }
-            let name = mode.name.clone();
+            // The mode may be over before its command runs.
+            let maker = mode.maker.clone();
             if mode.once || does == Does::Leave {
                 left = self.leave();
             }
             match does {
-                Does::Run(command, arguments) => return (Goes::Run(command, arguments, Some(name)), left),
+                Does::Run(command, arguments) => return (Goes::Run(command, arguments, Some(maker)), left),
                 Does::Leave | Does::Nothing | Does::Wait(_) => return (Goes::Nowhere, left),
                 Does::Program => usual = false,
                 Does::Usual => {}
@@ -349,7 +351,7 @@ impl App {
             }
             match goes {
                 Goes::Nowhere => return,
-                Goes::Run(command, arguments, Some(mode)) => return self.command_of(event_loop, at, &mode, command, arguments),
+                Goes::Run(command, arguments, Some(maker)) => return self.command_of(event_loop, at, &maker, command, arguments),
                 Goes::Run(command, arguments, None) => return self.command(event_loop, at, &command, arguments),
                 Goes::Program => {}
             }
@@ -478,13 +480,28 @@ mod tests {
         let goes = |key: &str| {
             let (goes, left) = keying.route(&bindings, &Pressed::parse(key).unwrap(), Now::default());
             let what = match goes {
-                Goes::Run(command, _, Some(mode)) => format!("{command} of {mode}"),
+                Goes::Run(command, _, Some(_)) => format!("{command} of m"),
                 Goes::Run(command, _, None) => command,
                 goes => format!("{goes:?}"),
             };
             if left.is_some() { what + ", ends" } else { what }
         };
         keys.split(' ').map(goes).collect()
+    }
+
+    #[test]
+    fn a_key_of_a_mode_is_of_whoever_made_the_mode_whatever_that_is_called() {
+        for once in [false, true] {
+            let given = json!({ "keys": { "x": { "run": "input.text", "text": "id" } }, "once": once });
+            for maker in [Maker::Person, Maker::Outside, Maker::Plugin("mine".into())] {
+                let mut mode = modes::read(&crate::commands::registry(), "other.mode", &given).unwrap().0;
+                mode.maker = maker.clone();
+                let mut keying = Keying::default();
+                keying.enter(mode);
+                let (goes, _) = keying.route(&[], &Pressed::parse("x").unwrap(), Now::default());
+                assert!(matches!(goes, Goes::Run(command, _, Some(of)) if command == "input.text" && of == maker));
+            }
+        }
     }
 
     #[test]

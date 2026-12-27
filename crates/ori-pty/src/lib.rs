@@ -15,11 +15,10 @@ mod unix;
 pub mod windows;
 
 pub use home::host;
-#[cfg(target_os = "macos")]
-pub use system::{as_before, open_more};
+pub use running::family;
 pub use system::{Terminal, shell};
 #[cfg(unix)]
-pub use unix::peer;
+pub use unix::{open_more, peer, program};
 #[cfg(unix)]
 use unix as system;
 #[cfg(windows)]
@@ -37,9 +36,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::Duration;
 
-/// Only a Mac has so few files for a program that we raise it for ourselves.
-#[cfg(not(target_os = "macos"))]
-pub fn as_before(_: &mut std::process::Command) {}
+/// A program that is to be started. Nothing has to be taken back for it here.
+#[cfg(windows)]
+pub fn program(name: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    std::process::Command::new(name)
+}
 
 /// Receives what the process produces, on background threads.
 pub trait Sink: Send + 'static {
@@ -234,6 +235,12 @@ pub trait Host {
     fn kept(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Whether somebody who may have programs does not answer. Then `left` and `kept` do not tell of
+    /// all there are.
+    fn is_silent(&self) -> bool {
+        false
+    }
 }
 
 /// Returns freed memory to the system. glibc keeps the pages of many small pieces, such as
@@ -325,6 +332,36 @@ pub struct Spec {
     /// systems it means nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub systems_console: bool,
+    /// What the program inherits instead of the variables of whoever starts it. It goes to another
+    /// process beside this and not in it, as it need not be text.
+    #[serde(skip)]
+    pub inherited: Option<Arc<Inherited>>,
+}
+
+/// Variables of another program. They may hold secrets, so nothing prints them or writes them down.
+#[derive(Clone, PartialEq)]
+pub struct Inherited(pub Variables);
+
+impl std::fmt::Debug for Inherited {
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(out, "{} variables", self.0.len())
+    }
+}
+
+impl Spec {
+    /// What a variable will be there, unless what tells a program its terminal changes it.
+    pub fn variable(&self, name: &str) -> Option<String> {
+        let own = |(known, value): &(OsString, OsString)| (if cfg!(windows) { known.eq_ignore_ascii_case(name) } else { known == name }).then(|| value.to_str().map(String::from));
+        match (self.environment.get(name), self.inherited()) {
+            (Some(value), _) => value.clone(),
+            (None, Some(all)) => all.iter().find_map(own).flatten(),
+            (None, None) => std::env::var(name).ok(),
+        }
+    }
+
+    pub fn inherited(&self) -> Option<&Variables> {
+        self.inherited.as_ref().map(|i| &i.0)
+    }
 }
 
 /// A path as it is, though it may be no text.
@@ -546,7 +583,7 @@ pub struct Session {
 impl Session {
     /// `sink` gets the writer first, so that it can answer what it reads.
     pub fn spawn<S: Sink>(spec: &Spec, size: Size, sink: impl FnOnce(Writer) -> S) -> Result<Self> {
-        let (program, terminal) = Program::start(spec, size, None)?;
+        let (program, terminal) = Program::start(spec, size, spec.inherited())?;
         let ends = system::open(&terminal, &program.0)?;
         let (told, code) = channel();
         let session = Self::with(terminal, ends, program.pid(), code, sink)?;
@@ -850,6 +887,17 @@ mod tests {
         spec.directory = Some("/usr".into());
         let (_session, receiver) = start(&spec);
         assert_eq!(finish(&receiver), ("xterm-256color yes unset\r\n/usr\r\n".into(), 7));
+    }
+
+    #[test]
+    fn what_a_program_inherits_from_another_start_names_no_other_terminal_and_is_not_told() {
+        let given = [("KITTY_WINDOW_ID", "1"), ("TMUX", "/x,1,0"), ("TERM_PROGRAM", "WezTerm"), ("TERM", "dumb"), ("THEIRS", "hush")];
+        let inherited = Inherited(given.map(|(name, value)| (name.into(), value.into())).into());
+        let spec = Spec { inherited: Some(Arc::new(inherited)), ..shell("echo ${KITTY_WINDOW_ID-none} ${TMUX-none} $TERM_PROGRAM $TERM $THEIRS ${CARGO_PKG_NAME-none}") };
+        let (_session, receiver) = start(&spec);
+        assert_eq!(finish(&receiver).0, "none none ori-term xterm-256color hush none\r\n");
+        assert_eq!((spec.variable("THEIRS").as_deref(), spec.variable("CARGO_PKG_NAME")), (Some("hush"), None));
+        assert!(!format!("{:?}", spec.inherited).contains("hush") && !format!("{:?}", spec.inherited).contains("THEIRS"));
     }
 
     #[test]

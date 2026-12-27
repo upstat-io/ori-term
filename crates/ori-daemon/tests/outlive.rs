@@ -322,7 +322,13 @@ fn a_shell_has_the_folder_and_the_variables_of_its_window() {
     spec.environment = [("ADDED".into(), Some("yes".into()))].into();
     let (running, heard) = start(&daemon, &spec);
     until(&heard, &mut String::new(), "[none] [yes] [/dev] [ours]");
-    drop((running, daemon));
+    // Those of another start take the place of the window's, but for what names its terminal.
+    let given = [("KITTY_WINDOW_ID", "1"), ("TMUX", "/x,1,0"), ("TERM_PROGRAM", "WezTerm"), ("TERM", "dumb"), ("THEIRS", "yes")];
+    let inherited = ori_pty::Inherited(given.map(|(name, value)| (name.into(), value.into())).into());
+    let spec = Spec { inherited: Some(std::sync::Arc::new(inherited)), ..shell("echo [${KITTY_WINDOW_ID-none}] [${TMUX-none}] [$TERM_PROGRAM] [$TERM] [$THEIRS] [${CARGO_PKG_NAME-none}]; exec cat") };
+    let (other, heard) = start(&daemon, &spec);
+    until(&heard, &mut String::new(), "[none] [none] [ori-term] [xterm-256color] [yes] [none]");
+    drop((running, other, daemon));
     place.until_over();
 }
 
@@ -462,7 +468,7 @@ fn how_a_terminal_was_set_is_known_after_its_window_died() {
     let (one, two) = (place.connect(), place.connect());
     let (running, _heard) = start(&one, &shell("stty -echo; exec cat"));
     let mut screen = ori_vt::Terminal::new(ori_vt::grid::Size { rows: 24, columns: 80 }, 100);
-    screen.advance(b"secret\x1b[?1049h\x1b[?1002h\x1b[>1u");
+    screen.advance(b"secret\x1b[?1049h\x1b[?1002h\x1b[>1u\x1b[>4;2m\x1b[6 q\x1b]2;a title\x07\x1b]11;#102030\x07");
     running.note(&screen.manner());
     // As if it died: nothing is said, and the connection ends.
     one.cut();
@@ -471,6 +477,8 @@ fn how_a_terminal_was_set_is_known_after_its_window_died() {
     let mut next = ori_vt::Terminal::new(screen.grid().size(), 100);
     next.go_on(&before);
     assert!(next.is_alternate() && next.mode(ori_vt::mode::Mode::MouseButton) && next.keyboard_flags() == 1);
+    assert_eq!((next.modify_other_keys(), next.cursor_shape(), next.title()), (screen.modify_other_keys(), ori_vt::terminal::CursorShape::Bar, "a title"));
+    assert_eq!(next.manner_key(), screen.manner_key());
     assert!(!String::from_utf8_lossy(&before).contains("secret"));
     drop((kept, one, two));
     place.until_over();

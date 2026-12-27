@@ -2,6 +2,7 @@
 //! `current` there leads to the one in use. So a version is put in place by exchanging one
 //! link, which the system does whole or not at all, and a program that runs keeps its files.
 
+use crate::desktops::{self, Choice};
 use crate::folder::BESIDE;
 use crate::pack::Pack;
 use crate::place::{self, Installed};
@@ -25,6 +26,8 @@ struct Places {
     /// The command, a link.
     command: PathBuf,
     share: PathBuf,
+    /// Where desktops keep what the person chose.
+    config: PathBuf,
     /// What the app wrote for the person.
     own: Vec<PathBuf>,
 }
@@ -43,12 +46,18 @@ impl Places {
             lib: home.join(".local/lib").join(APP),
             command: home.join(".local/bin").join(APP),
             share: folder("XDG_DATA_HOME", ".local/share"),
+            config: folder("XDG_CONFIG_HOME", ".config"),
             own: vec![folder("XDG_CONFIG_HOME", ".config").join(APP), folder("XDG_STATE_HOME", ".local/state").join(APP)],
         })
     }
 
     fn list(&self) -> PathBuf {
         self.lib.join("installed")
+    }
+
+    /// Where programs may add to the menus of the desktop.
+    fn menus(&self) -> PathBuf {
+        self.config.join("menus/applications-merged")
     }
 
     /// The folder of the version in use.
@@ -59,6 +68,10 @@ impl Places {
     fn led(&self, link: &str) -> Option<PathBuf> {
         let name = fs::read_link(self.lib.join(link)).ok()?;
         Some(self.lib.join(name.file_name()?)).filter(|f| f.is_dir())
+    }
+
+    fn choice(&self) -> Choice {
+        Choice::new(&self.lib, &self.config, &self.command, &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default())
     }
 
     /// Lets nobody else work here until it is dropped.
@@ -94,6 +107,10 @@ pub fn back() -> Result<()> {
     let now = places.current();
     let before = places.led(BEFORE).filter(|b| Some(b) != now.as_ref()).ok_or(words::NO_BEFORE)?;
     let to = place::says(&before.join(APP))?;
+    // That version would not put it back when it is removed, and leave a desktop with none.
+    if !before.join("share").join(desktops::HELPER).exists() && places.choice().give_back()? {
+        println!("{}", words::DEFAULT_BACK);
+    }
     change(&places, &before, &Installed::read(&places.list()))?;
     crate::update::went_back(&folder, &to)
 }
@@ -101,6 +118,45 @@ pub fn back() -> Result<()> {
 pub fn update(itself: bool) -> Result<()> {
     let places = ours()?;
     crate::update::run(&places.lib.join(BESIDE), itself, |package, _| crate::update::start(std::process::Command::new("sh").arg(package).arg("--quiet")))
+}
+
+/// Makes the app the terminal that the desktop opens, or brings back the one before.
+pub fn default(yes: bool) -> Result<()> {
+    let places = ours()?;
+    let _lock = places.lock()?;
+    if yes {
+        return take(&places);
+    }
+    let was = places.choice().give_back()?;
+    println!("{}", if stand_aside(&places)? || was { words::DEFAULT_BACK } else { words::DEFAULT_NOT_OURS });
+    Ok(())
+}
+
+/// Folders that are made for the choice go with the app, if nothing else is in them by then.
+fn note_folders(places: &Places, choice: &Choice) -> Result<()> {
+    let mut installed = Installed::read(&places.list());
+    for file in choice.files() {
+        installed.folder(file.parent().unwrap_or(&places.config));
+    }
+    installed.write(&places.list()).map_err(|e| told(&places.list(), e))
+}
+
+/// Keeps the desktop from taking the app for its terminal only because it is there.
+fn stand_aside(places: &Places) -> Result<bool> {
+    let choice = places.choice();
+    note_folders(places, &choice)?;
+    choice.stand_aside()
+}
+
+fn take(places: &Places) -> Result<()> {
+    let choice = places.choice();
+    if !choice.can() {
+        return Err(words::NO_DESKTOP.into());
+    }
+    note_folders(places, &choice)?;
+    choice.take()?;
+    println!("{}", words::default_set(&places.lib.join(CURRENT).join(SETUP).display().to_string()));
+    Ok(())
 }
 
 /// Asks where the person is, even if this was started by a script that reads a file.
@@ -133,13 +189,13 @@ fn install(places: &Places, asked: &Asked) -> Result<()> {
         println!("{}", words::STOPPED);
         return Ok(());
     }
-    let folder = places.lib.join(BESIDE);
-    let updates = if !asked.quiet && crate::update::is_open(&folder) {
-        println!("\n{}", words::UPDATES_TEXT);
-        Some(!matches!(asks(words::UPDATES, "[Y/n]")?.as_str(), "n" | "N" | "no"))
-    } else {
-        None
+    let would = |text: &str, question: &str| {
+        println!("\n{text}");
+        asks(question, "[Y/n]").map(|said| !matches!(said.as_str(), "n" | "N" | "no"))
     };
+    let default = !asked.quiet && before.is_none() && places.choice().can() && would(words::DEFAULT_TEXT, words::DEFAULT)?;
+    let folder = places.lib.join(BESIDE);
+    let updates = if !asked.quiet && crate::update::is_open(&folder) { Some(would(words::UPDATES_TEXT, words::UPDATES)?) } else { None };
     let mut installed = Installed::read(&places.list());
     installed.folder(&places.lib);
     fs::create_dir_all(&places.lib).map_err(|e| told(&places.lib, e))?;
@@ -163,6 +219,17 @@ fn install(places: &Places, asked: &Asked) -> Result<()> {
         crate::update::answer(&folder, yes)?;
     }
     println!("{}", words::done(APP));
+    // An update changes nothing about what the desktop opens.
+    if before.is_none() {
+        let done = places.lock().and_then(|_lock| {
+            stand_aside(places)?;
+            if default { take(places) } else { Ok(()) }
+        });
+        // The app is there all the same.
+        if let Err(why) = done {
+            println!("\n{}", words::default_failed(&why));
+        }
+    }
     if !finds_fonts(Path::new("/")) {
         println!("\n{}", words::NO_FONTS);
     }
@@ -188,6 +255,8 @@ fn put(places: &Places, pack: &mut Pack, own: &Path, old: Installed, replace: bo
     pack.unpack(&new)?;
     place::keep_setup(own, &new.join(SETUP)).map_err(|e| told(own, e))?;
     place::starts(&new.join(APP), env!("CARGO_PKG_VERSION"))?;
+    let helper = new.join("share").join(desktops::HELPER);
+    fs::create_dir_all(helper.parent().unwrap_or(&new)).and_then(|()| fs::write(&helper, desktops::helper(&places.command))).map_err(|e| told(&helper, e))?;
 
     let shared = shared(&new);
     let taken = shared.iter().map(|n| places.share.join(n)).chain([places.command.clone()]).find(|to| to.symlink_metadata().is_ok() && !old.files.contains(to));
@@ -226,6 +295,10 @@ fn change(places: &Places, folder: &Path, old: &Installed) -> Result<()> {
         installed.file(&to);
         installed.folder(to.parent().unwrap_or(&places.share));
     }
+    let unseen = !places.share.join("applications").is_dir();
+    if unseen {
+        installed.folder(&places.menus());
+    }
     let both = Installed { files: old.files.iter().filter(|f| !installed.files.contains(f)).chain(&installed.files).cloned().collect(), folders: installed.folders.clone() };
     both.write(&places.list()).map_err(|e| told(&places.list(), e))?;
 
@@ -240,6 +313,10 @@ fn change(places: &Places, folder: &Path, old: &Installed) -> Result<()> {
     }
     if let Some(before) = before.as_deref().and_then(Path::file_name) {
         lead(Path::new(before), &places.lib.join(BEFORE)).map_err(|e| told(&places.lib, e))?;
+    }
+    if unseen {
+        // Without that the entry shows after the next login.
+        let _ = read_menus_anew(&places.menus());
     }
     // Desktops read icons anew only when the folder of the theme is newer than what they kept.
     if let Ok(theme) = File::open(places.share.join("icons/hicolor")) {
@@ -267,6 +344,16 @@ fn show(places: &Places, folder: &Path, shared: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Cinnamon and MATE pass over a folder of entries that was not there at login, until something
+/// changes about their menus. So a menu without anything in it comes and goes. The folder has to
+/// stay, as they look for a new one only every few seconds.
+fn read_menus_anew(menus: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(menus)?;
+    let file = menus.join(format!("{APP}.menu"));
+    File::create_new(&file)?.write_all(b"<!DOCTYPE Menu PUBLIC \"-//freedesktop//DTD Menu 1.0//EN\" \"http://www.freedesktop.org/standards/menu-spec/1.0/menu.dtd\">\n<Menu></Menu>\n")?;
+    fs::remove_file(file)
+}
+
 /// A link that takes the place of an older one in one step.
 fn lead(to: &Path, link: &Path) -> std::io::Result<()> {
     let part = place::beside(link);
@@ -286,8 +373,11 @@ fn starting(entry: &str, command: &Path) -> String {
         '%' => vec!['%', '%'],
         c => vec![c],
     }).collect();
+    // Nemo, Cinnamon's file manager, takes quotes for a part of the name.
+    let bare = path.chars().all(|c| c.is_alphanumeric() || "/._-+%".contains(c));
+    let quoted = if bare { quoted } else { format!("\"{quoted}\"") };
     let line = |line: &str| match line.split_once('=') {
-        Some(("Exec", rest)) if rest.split(' ').next() == Some(APP) => format!("Exec=\"{quoted}\"{}\n", &rest[APP.len()..]),
+        Some(("Exec", rest)) if rest.split(' ').next() == Some(APP) => format!("Exec={quoted}{}\n", &rest[APP.len()..]),
         Some(("TryExec", _)) => format!("TryExec={}\n", path.replace('\\', "\\\\")),
         _ => format!("{line}\n"),
     };
@@ -333,6 +423,12 @@ fn remove(places: &Places, asked: &Asked) -> Result<()> {
     let ours = |f: &PathBuf| *f != places.command || fs::read_link(f).is_ok_and(|to| to.starts_with(&places.lib));
     let list = Installed { files: installed.files.iter().filter(|f| ours(f)).cloned().collect(), folders: Vec::new() };
     let runs = running(&places.lib).iter().any(|p| p.ends_with(APP));
+    // First, so that no desktop is left with a terminal that is gone.
+    match places.choice().leave() {
+        Ok(true) => println!("{}", words::DEFAULT_BACK),
+        Ok(false) => {}
+        Err(why) => println!("{}", words::default_failed(&why)),
+    }
     let mut left = list.remove();
     let own = own.into_iter().filter(|_| settings);
     for folder in own.chain([&places.lib]) {
@@ -366,6 +462,13 @@ mod tests {
     }
 
     #[test]
+    fn a_path_is_in_quotes_only_if_it_must_be() {
+        for (path, line) in [("/home/zoë/.local/bin/ori-term", "/home/zoë/.local/bin/ori-term"), ("/home/50%/ori-term", "/home/50%%/ori-term"), ("/home/a;b/ori-term", "\"/home/a;b/ori-term\"")] {
+            assert_eq!(starting("Exec=ori-term --dropdown\n", Path::new(path)), format!("Exec={line} --dropdown\n"));
+        }
+    }
+
+    #[test]
     fn a_system_without_the_library_for_fonts_is_known() {
         let root = crate::Trial::new("fonts");
         for folder in ["usr/lib64".to_string(), format!("usr/lib/{}-linux-gnu", std::env::consts::ARCH)] {
@@ -375,6 +478,19 @@ mod tests {
             fs::write(system.join(&folder).join("libfontconfig.so.1"), "").unwrap();
             assert!(finds_fonts(&system), "{folder}");
         }
+    }
+
+    #[test]
+    fn menus_are_read_anew_without_a_trace_in_them() {
+        let menus = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../.local/test/menus-{}/menus/applications-merged", std::process::id()));
+        read_menus_anew(&menus).unwrap();
+        assert_eq!(fs::read_dir(&menus).unwrap().count(), 0);
+        // What somebody else has there by that name stays.
+        let file = menus.join("ori-term.menu");
+        fs::write(&file, "theirs").unwrap();
+        assert!(read_menus_anew(&menus).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"theirs");
+        fs::remove_dir_all(menus.ancestors().nth(2).unwrap()).unwrap();
     }
 
     #[test]

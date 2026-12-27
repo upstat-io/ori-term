@@ -19,10 +19,11 @@ use windows_sys::Win32::Foundation::{DuplicateHandle, FILETIME, HANDLE, INVALID_
 use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessId, GetProcessTimes, INFINITE,
-    InitializeProcThreadAttributeList, OpenProcess, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessId, GetProcessTimes, GetThreadTimes, INFINITE,
+    InitializeProcThreadAttributeList, OpenProcess, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTF_USESTDHANDLES, STARTUPINFOEXW, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
@@ -43,6 +44,10 @@ const YOUNG: Duration = Duration::from_secs(3);
 pub struct Process(OwnedHandle);
 
 impl Process {
+    pub fn of(process: OwnedHandle) -> Self {
+        Self(process)
+    }
+
     pub fn copy(&self) -> std::io::Result<Self> {
         Ok(Self(self.0.try_clone()?))
     }
@@ -140,6 +145,11 @@ impl Console {
         }
         // If the other end stayed open here as well, the output would never end.
         drop((typed, prints));
+        if !host.systems
+            && let Some(process) = process(host, console)
+        {
+            until_ready(&process);
+        }
         match run(command, console) {
             Ok(first) => Ok(Some((Self { console: Mutex::new(Some(console)), host, begun: Instant::now(), first }, [output, input]))),
             Err(why) => {
@@ -345,6 +355,47 @@ fn clear(host: &OwnedHandle, first: Option<&Process>) {
     unsafe { TerminateProcess(host.as_raw_handle(), 1) };
 }
 
+/// Waits until the newer console has set itself up. It lets programs in a moment before that, and
+/// where one is quicker, the console never reads what is typed: the program shows its prompt and
+/// hears nothing. The console tells nobody when it is done, but the thread that it begins with
+/// does all of that and nothing else, and then ends. If it is not found, it has ended already.
+fn until_ready(host: &OwnedHandle) {
+    /// In milliseconds. Usually it takes some tens. With a console that hangs, or one that keeps
+    /// that thread, the program starts after this all the same, which would be felt with every
+    /// shell. The console comes with this program, so a test sees that before anybody has it.
+    const MOST: u32 = 3_000;
+    if let Some(first) = first_thread(host) {
+        // SAFETY: the thread is open.
+        unsafe { WaitForSingleObject(first.as_raw_handle(), MOST) };
+    }
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    /// Gives the thread of a process that began after another, or the oldest. The library has no
+    /// name for it. A list of all threads there are would take longer than a console to begin.
+    fn NtGetNextThread(process: HANDLE, after: HANDLE, rights: u32, attributes: u32, flags: u32, thread: *mut HANDLE) -> i32;
+}
+
+/// The thread with which a process began, if that still runs.
+fn first_thread(process: &OwnedHandle) -> Option<OwnedHandle> {
+    // It begins within microseconds of its process, and all others milliseconds later. In the
+    // count of the system, which is of 100 nanoseconds.
+    const NEAR: u64 = 10_000;
+    let mut oldest = null_mut();
+    // SAFETY: the process is open, and the handle is written to where it says.
+    let done = unsafe { NtGetNextThread(process.as_raw_handle(), null_mut(), THREAD_SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &mut oldest) };
+    let oldest = (done == 0).then(|| owned(oldest).ok())??;
+    let begin_of = |of: unsafe extern "system" fn(HANDLE, *mut FILETIME, *mut FILETIME, *mut FILETIME, *mut FILETIME) -> i32, whose: &OwnedHandle| {
+        let [mut begin, mut end, mut inside, mut outside] = [FILETIME::default(); 4];
+        // SAFETY: it is open, and there is room for each.
+        let done = unsafe { of(whose.as_raw_handle(), &mut begin, &mut end, &mut inside, &mut outside) };
+        (done != 0).then(|| u64::from(begin.dwHighDateTime) << 32 | u64::from(begin.dwLowDateTime))
+    };
+    let (process, thread) = (begin_of(GetProcessTimes, process)?, begin_of(GetThreadTimes, &oldest)?);
+    (thread.saturating_sub(process) < NEAR).then_some(oldest)
+}
+
 /// Every program whose console is that process, and that still runs.
 fn programs(host: u32) -> Vec<OwnedHandle> {
     let mut numbers = vec![0_u32; 4096];
@@ -386,7 +437,7 @@ fn thread(name: &str, act: impl FnOnce() + Send + 'static) -> std::io::Result<()
 
 /// The process of a console, to wait for and to end.
 fn process(by: Host, console: HPCON) -> Option<OwnedHandle> {
-    const RIGHTS: u32 = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    const RIGHTS: u32 = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION;
     let Some(ask) = by.process else { return kept(console, RIGHTS) };
     let mut whose = null_mut();
     // SAFETY: the console is open and of that library, and the handle is written to where it says.
@@ -419,6 +470,17 @@ fn file_of(process: &OwnedHandle) -> Option<PathBuf> {
     // SAFETY: there is room for as many letters as it is told.
     let done = unsafe { QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length) };
     (done != 0).then(|| OsString::from_wide(&path[..length as usize]).into())
+}
+
+/// The number of a program that runs in a console: the first, or another if that has ended.
+pub fn somebody_in(console: &Console) -> Option<u32> {
+    if matches!(console.first.ended(0), Ok(None)) {
+        return console.first.process_id();
+    }
+    let open = console.console.lock().unwrap_or_else(PoisonError::into_inner);
+    let host = process(console.host, (*open)?)?;
+    // SAFETY: the processes are open.
+    unsafe { programs(GetProcessId(host.as_raw_handle())).first().map(|p| GetProcessId(p.as_raw_handle())) }.filter(|id| *id != 0)
 }
 
 /// Whether nothing but `cmd` runs in the console that this program has.
@@ -472,12 +534,7 @@ impl Drop for Attributes {
 fn run(command: &CommandBuilder, console: HPCON) -> Result<Process> {
     let words = command.get_argv();
     let program = found(words.first().context("no program was named")?, command);
-    let mut line = Vec::new();
-    quote(program.as_os_str(), &mut line)?;
-    for word in &words[1..] {
-        line.push(b' '.into());
-        quote(word, &mut line)?;
-    }
+    let (program, mut line) = line_for(program, &words[1..])?;
     line.push(0);
     let mut variables: Vec<u16> = command.iter_full_env_as_str().flat_map(|(name, value)| wide(format!("{name}={value}"))).collect();
     variables.push(0);
@@ -530,6 +587,95 @@ fn found(name: &OsStr, command: &CommandBuilder) -> PathBuf {
     std::env::split_paths(folders).filter(|f| f.is_absolute()).find_map(|f| of(f.join(&own))).unwrap_or(own)
 }
 
+/// The program to start and the line that it is given, so that `program` gets the words as they are.
+fn line_for(program: PathBuf, words: &[OsString]) -> Result<(PathBuf, Vec<u16>)> {
+    // As the system sees it, which drops blanks and dots at the end of a name.
+    let whole = std::path::absolute(&program)?;
+    let mut line = Vec::new();
+    if is_batch(&whole) {
+        // The outer quotes are for the shell, which takes off the first and the last of the line.
+        line.extend("cmd.exe /e:ON /v:OFF /d /c \"\"".encode_utf16());
+        batch_letters(whole.as_os_str(), &mut line)?;
+        line.push(b'"'.into());
+        for word in words {
+            line.push(b' '.into());
+            batch_quote(word, &mut line)?;
+        }
+        line.push(b'"'.into());
+        return Ok((system_folder()?.join("cmd.exe"), line));
+    }
+    quote(program.as_os_str(), &mut line)?;
+    for word in words {
+        line.push(b' '.into());
+        quote(word, &mut line)?;
+    }
+    Ok((program, line))
+}
+
+/// Whether the system has its shell run that file, which reads the line by rules of its own.
+fn is_batch(program: &Path) -> bool {
+    program.extension().is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+}
+
+/// Asked of the system, as a variable for it may say anything.
+fn system_folder() -> Result<PathBuf> {
+    let mut path = [0_u16; 1024];
+    // SAFETY: there is room for as many letters as it is told.
+    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    if length == 0 || length > path.len() {
+        return Err(last()).context("the folder of the system");
+    }
+    Ok(OsString::from_wide(&path[..length]).into())
+}
+
+/// Writes a word so that a batch file gets it as it is, and the shell that runs that finds nothing
+/// in it to act on. The same way as in the standard library of Rust. One that holds nothing but
+/// what is known to be harmless stays without quotes, as batch files compare such words.
+fn batch_quote(word: &OsStr, line: &mut Vec<u16>) -> Result<()> {
+    const PLAIN: &[u8] = b"#$*+-./:?@\\_";
+    // One at the end would take away the meaning of a quote that the file itself puts behind it.
+    let ends_so = word.encode_wide().last().is_none_or(|l| l == u16::from(b'\\'));
+    let is_plain = |letter: u16| match u8::try_from(letter) {
+        Ok(l) if l.is_ascii() => l.is_ascii_alphanumeric() || PLAIN.contains(&l),
+        Ok(l) => l > 0x9f,
+        Err(_) => true,
+    };
+    if !ends_so && word.encode_wide().all(is_plain) {
+        return batch_letters(word, line);
+    }
+    line.push(b'"'.into());
+    batch_letters(word, line)?;
+    let slashes = word.encode_wide().collect::<Vec<_>>().iter().rev().take_while(|l| **l == u16::from(b'\\')).count();
+    line.extend(std::iter::repeat_n(u16::from(b'\\'), slashes));
+    line.push(b'"'.into());
+    Ok(())
+}
+
+/// The letters of a word that stands in quotes, or that needs none.
+fn batch_letters(word: &OsStr, line: &mut Vec<u16>) -> Result<()> {
+    const QUOTE: u16 = b'"' as u16;
+    const SLASH: u16 = b'\\' as u16;
+    const PERCENT: u16 = b'%' as u16;
+    let mut slashes = 0;
+    for letter in word.encode_wide() {
+        if [0, u16::from(b'\r'), u16::from(b'\n')].contains(&letter) {
+            bail!("a batch file cannot be given a word with a zero or a line break in it: {word:?}");
+        }
+        if letter == QUOTE {
+            line.extend(std::iter::repeat_n(SLASH, slashes));
+            line.push(QUOTE);
+        }
+        if letter == PERCENT {
+            // Names a part of a variable that is always there, and none of its letters. What
+            // follows then begins no name of another one.
+            line.extend("%%cd:~,".encode_utf16());
+        }
+        slashes = if letter == SLASH { slashes + 1 } else { 0 };
+        line.push(letter);
+    }
+    Ok(())
+}
+
 /// Writes a word so that programs read it as it is.
 fn quote(word: &OsStr, line: &mut Vec<u16>) -> Result<()> {
     const QUOTE: u16 = b'"' as u16;
@@ -572,6 +718,78 @@ mod tests {
             assert_eq!(of(word), written);
         }
         assert!(quote("a\0b".as_ref(), &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_batch_file_gets_a_line_that_its_shell_does_not_act_on() {
+        let of = |program: &str, words: &[&str]| {
+            let (program, line) = line_for(program.into(), &words.iter().map(OsString::from).collect::<Vec<_>>()).unwrap();
+            (program.file_name().unwrap().to_ascii_lowercase(), String::from_utf16(&line).unwrap())
+        };
+        for name in ["a.cmd", "a.BAT", "a.cMd", "a.cmd. ", "a.bat ."] {
+            let (program, line) = of(&format!(r"C:\b c\{name}"), &["x"]);
+            let written = format!(r#"cmd.exe /e:ON /v:OFF /d /c ""C:\b c\{}" x""#, name.trim_end_matches([' ', '.']));
+            assert_eq!((program, line), ("cmd.exe".into(), written));
+        }
+        for name in ["a.exe", "a.cmd.exe", "cmd", "a.cmdx"] {
+            let whole = format!(r"C:\{name}");
+            assert_eq!(of(&whole, &["x&y"]), (name.into(), format!("{whole} x&y")));
+        }
+        for (word, written) in [
+            ("plain-1.txt", "plain-1.txt"),
+            (r"C:\a\b", r"C:\a\b"),
+            ("ü日", "ü日"),
+            ("", r#""""#),
+            (r"C:\a\", r#""C:\a\\""#),
+            ("a&b", r#""a&b""#),
+            ("a|b^c!(d)", r#""a|b^c!(d)""#),
+            ("%PATH%", r#""%%cd:~,%PATH%%cd:~,%""#),
+            (r#"a"b"#, r#""a""b""#),
+            (r#"a\"b"#, r#""a\\""b""#),
+        ] {
+            assert_eq!(of(r"C:\a.cmd", &[word]).1, format!(r#"cmd.exe /e:ON /v:OFF /d /c ""C:\a.cmd" {written}""#));
+        }
+        for bad in ["a\0b", "a\nb", "a\rb"] {
+            assert!(line_for(r"C:\a.cmd".into(), &[bad.into()]).is_err());
+        }
+    }
+
+    const TOLD: &str = "ORI_TEST_TOLD";
+    const OWN: &str = "ORI_TEST_OWN";
+
+    /// Not a test by itself: a batch file starts this program again, and this writes down the
+    /// words that came.
+    #[test]
+    fn tells_its_words() {
+        if let Some(file) = std::env::var_os(TOLD) {
+            let words: Vec<_> = std::env::args().skip_while(|word| word != "--").skip(1).collect();
+            std::fs::write(file, words.join("\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn words_reach_a_batch_file_as_they_are_and_nothing_else_runs() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../.local/test/batch & %PATH% {}", std::process::id()));
+        let folder = std::path::absolute(folder).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let (script, told) = (folder.join("run (it).cmd"), folder.join("told"));
+        std::fs::write(&script, format!("@\"%{OWN}%\" --exact windows::console::tests::tells_its_words -- %*\r\n")).unwrap();
+        let words = ["plain", "", "a b", "a&echo x>ran", "a|b", "a^b", "%PATH%", "%", "!PATH!", "a\"b", "a\"&echo x>ran&\"b", "(a) [b]", r"C:\a b\", "a<b", "ü日"];
+        for systems in host::to_try() {
+            let mut command = CommandBuilder::new(&script);
+            command.args(words);
+            command.cwd(&folder);
+            command.env(TOLD, &told);
+            command.env(OWN, std::env::current_exe().unwrap());
+            let (console, [_output, input]) = Console::start(&command, SIZE, systems).unwrap();
+            std::io::Write::write_all(&mut std::fs::File::from(input.try_clone().unwrap()), b"\x1b[1;1R\x1b[?62c").unwrap();
+            assert_eq!(console.first.ended(BOUND).unwrap().unwrap().exit_code(), 0);
+            assert_eq!(std::fs::read_to_string(&told).unwrap().split('\n').collect::<Vec<_>>(), words);
+            std::fs::remove_file(&told).unwrap();
+            let left: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name()).collect();
+            assert_eq!(left, ["run (it).cmd"], "something else ran");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     const SIZE: Size = Size { rows: 24, columns: 80, width: 640, height: 384 };
@@ -707,6 +925,22 @@ mod tests {
         assert!(!console.host.systems);
         let host = process(console.host, console.console.lock().unwrap().unwrap()).unwrap();
         (console, ends, host)
+    }
+
+    /// One that came sooner would now and then hear nothing of what is typed.
+    #[test]
+    fn a_program_comes_when_the_newer_console_has_set_itself_up() {
+        if !host::to_try().contains(&false) {
+            return;
+        }
+        for _ in 0..20 {
+            let (console, _ends, host) = newer(&more());
+            // The program waits for a key, so the thread it began with is there to be found.
+            assert!(first_thread(&console.first.0).is_some(), "threads are not found any more");
+            // SAFETY: the thread is open.
+            let ended = |thread: OwnedHandle| unsafe { WaitForSingleObject(thread.as_raw_handle(), 0) == WAIT_OBJECT_0 };
+            assert!(first_thread(&host).is_none_or(ended), "the console still sets itself up");
+        }
     }
 
     #[test]

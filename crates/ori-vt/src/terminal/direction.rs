@@ -1,5 +1,6 @@
 //! Which way lines run, as programs say it.
 
+use super::again::Out;
 use super::{Machine, Terminal};
 use crate::bidi::Path;
 use crate::mode::{Mode, Modes};
@@ -38,7 +39,7 @@ impl Machine {
 }
 
 /// What brings one direction into force after another.
-pub(super) fn change(from: Path, to: Path, out: &mut String) {
+pub(super) fn change(from: Path, to: Path, out: &mut dyn Write) {
     let mut mode = |was: bool, on: bool, what: &str| {
         if was != on {
             let _ = write!(out, "\x1b[{what}{}", if on { 'h' } else { 'l' });

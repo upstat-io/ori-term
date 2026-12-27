@@ -37,6 +37,12 @@ fn selection_name(text: &str) -> Option<&str> {
     }
 }
 
+/// Nearly every address is ASCII, for which one look at all bytes together is enough.
+fn has_controls(text: &str) -> bool {
+    let printable = text.bytes().fold(true, |all, b| all & matches!(b, b' '..=b'~'));
+    !printable && text.chars().any(char::is_control)
+}
+
 impl Machine {
     pub(super) fn operating_system_command(&mut self, data: &mut Vec<u8>, bell: bool) {
         if data.starts_with(ITERM2) {
@@ -64,13 +70,11 @@ impl Machine {
             "4" => self.set_indexed(rest, bell),
             "5" => self.set_styles(rest, bell),
             "6" if self.tab_or_styles(rest) => {}
-            "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17" | "18" | "19" => self.set_named(number, rest, bell),
             // For xterm this is a title, which has sequences enough.
             "21" => self.control_colors(rest, bell),
             "104" => self.reset_indexed(rest),
             "105" => self.reset_styles(rest),
             "106" if self.use_styles(rest) => {}
-            "110" | "111" | "112" | "113" | "114" | "115" | "116" | "117" | "118" | "119" => self.reset_named(number),
             "30001" => self.palette.push(),
             "30101" => {
                 self.palette.pop();
@@ -94,16 +98,24 @@ impl Machine {
             "72" => self.dragging(rest),
             "99" => self.notice_piece(rest),
             "777" => self.notice(rest),
+            _ if self.named_color(number, rest, bell) => {}
             _ => self.events.push(Event::Unhandled { kind: Sequence::Osc, data: data.to_vec() }),
         }
     }
 
     fn set_link(&mut self, rest: &str) {
-        let (params, uri) = rest.split_once(';').unwrap_or(("", ""));
-        let id = plain(Pairs::new(params, ':').first("id").filter(|id| id.len() <= MAX_LINK_ID).unwrap_or(""));
+        let open = &mut self.cursor().pen.link;
+        let Some((params, uri)) = rest.split_once(';').filter(|(_, uri)| !uri.is_empty()) else {
+            *open = None;
+            return;
+        };
+        let id = Pairs::new(params, ':').first("id").filter(|id| id.len() <= MAX_LINK_ID).unwrap_or("");
+        if open.as_ref().is_some_and(|open| open.uri == uri && open.id == id) {
+            return;
+        }
         // A cut address would open something else, so a long one is no link.
-        let usable = !uri.is_empty() && uri.len() <= MAX_LINK && !uri.chars().any(char::is_control);
-        self.cursor().pen.link = usable.then(|| Arc::new(Hyperlink { id, uri: uri.to_string() }));
+        let usable = uri.len() <= MAX_LINK && !has_controls(uri);
+        *open = usable.then(|| Arc::new(Hyperlink { id: plain(id), uri: uri.to_string() }));
     }
 
     fn shape_pointer(&mut self, rest: &str) {

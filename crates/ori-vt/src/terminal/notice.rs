@@ -1,6 +1,7 @@
 //! What programs want announced: OSC 9, OSC 777 and kitty's OSC 99, which comes in pieces.
 
 use super::base64::BASE64;
+use super::event::weight_of;
 use super::words::Pairs;
 use base64::Engine;
 use std::collections::VecDeque;
@@ -90,7 +91,9 @@ impl Notice {
     }
 
     pub(super) fn weight(&self) -> usize {
-        self.title.len() + self.body.len() + self.picture.as_ref().map_or(0, |p| p.len())
+        let Self { id, title, body, app, kinds, icons, badges, picture, sound, buttons, urgency: _, occasion: _, leads: _, reports: _, reports_end: _, stays: _ } = self;
+        let texts = [title, body, app, sound].map(String::len).iter().sum::<usize>() + id.as_ref().map_or(0, String::len);
+        size_of::<Self>() + texts + [kinds, icons, badges, buttons].map(|names| weight_of(names)).iter().sum::<usize>() + picture.as_ref().map_or(0, |p| p.len())
     }
 
     /// What tells the program of a click, on a button if one is named.
@@ -316,6 +319,33 @@ mod tests {
         assert_eq!(all.waiting[0].picture.len(), MAX_ICON + 1);
         assert!(matches!(all.take("i=2;x"), Piece::Whole(n) if n.picture.is_none()));
         assert_eq!(whole(&["N=Zm9v:n=YmFy;x"]).badges, ["foo"]);
+    }
+
+    /// Each word of the answer to a question does what no unknown word does.
+    #[test]
+    fn what_is_said_to_be_there_is() {
+        let usual = whole(&["i=1;x"]);
+        for (key, words) in ABLE.split(':').map(|f| f.split_once('=').unwrap()) {
+            for word in words.split(',') {
+                match key {
+                    "p" => {
+                        let told = |kind: &str| {
+                            let mut all = Pieces::default();
+                            let first = all.take(&format!("i=1:d=0:p={kind};x"));
+                            (first, format!("{:?}", all.take("i=1;y")))
+                        };
+                        assert_ne!(told(word), told("unknown"), "{word}");
+                    }
+                    // Whoever plays it knows the names.
+                    "s" => assert_eq!(whole(&[&format!("s={};x", BASE64.encode(word))]).sound, word),
+                    // A program is known by these from the start, and they can be taken away.
+                    "a" => assert_ne!(whole(&[&format!("i=1:a={word};x")]), whole(&[&format!("i=1:a=-{word};x")]), "{word}"),
+                    "N" => assert_eq!(whole(&["N=Zm9v;x"]).badges, ["foo"]),
+                    _ if matches!((key, word), ("o", "always") | ("u", "1")) => assert_eq!(whole(&[&format!("i=1:{key}={word};x")]), usual),
+                    _ => assert_ne!(whole(&[&format!("i=1:{key}={word};x")]), usual, "{key}={word}"),
+                }
+            }
+        }
     }
 
     #[test]

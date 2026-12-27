@@ -1,5 +1,6 @@
 //! What programs announce, shown by the desktop. A click leads to the pane that called.
 
+pub use crate::system::Notified as News;
 use crate::choice::words;
 use crate::app::{App, Signal};
 use crate::commands::{act, Declared, Outcome};
@@ -46,13 +47,6 @@ impl When {
             Self::Never => false,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum News {
-    /// On a button, if one is named. The token lets a window come forward.
-    Clicked { key: u64, button: Option<usize>, token: Option<String> },
-    Ended { key: u64 },
 }
 
 struct Shown {

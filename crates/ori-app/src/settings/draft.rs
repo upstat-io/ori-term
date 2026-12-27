@@ -81,7 +81,7 @@ impl Saved {
 pub fn asks() -> Picker {
     let item = |title: &str, value: Value| Item { title: title.into(), detail: String::new(), keys: String::new(), also: String::new(), choice: Choice::Value(value) };
     let answers = vec![item("Save and close", json!(true)), item("Discard and close", json!(false)), item("Keep editing", Value::Null)];
-    Picker::question("Save changes to your settings before closing?", answers)
+    Picker::question("Save changes to settings before closing?", answers)
 }
 
 impl Store {
@@ -153,7 +153,7 @@ impl Store {
         let written: Vec<Change> = self.draft.iter().filter(|c| is_written(registry, c)).cloned().collect();
         let changed = ori_config::change(&text, &written)?;
         if text != self.text {
-            bail!("Nothing was saved because the settings file changed elsewhere. Its new values and your edits are shown. Check them and save again.");
+            bail!("Nothing was saved: the settings file changed elsewhere. The new values are shown, and your edits remain. Review and save again.");
         }
         if let Some(problem) = self.drafted(registry)?.problem_beside(self) {
             bail!("{}", problem.what);
@@ -183,7 +183,7 @@ impl App {
     /// Takes the last save back, or does it again after that.
     pub fn revert(&mut self) -> Result<()> {
         if !self.settings.draft.is_empty() {
-            bail!("Cannot undo the last save while the settings window has unsaved changes. Save or discard them first.");
+            bail!("Cannot undo the last save while there are unsaved changes on the settings screen. Save or discard them first.");
         }
         if self.settings.saved.is_none() {
             bail!("Cannot undo the last save because no settings have been saved since the app started");
@@ -196,7 +196,7 @@ impl App {
         self.saved(result)?;
         if !left.is_empty() {
             let names = left.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ");
-            bail!("The last save was undone, except for settings edited in the settings file since then: {names}. Review or change them here.");
+            bail!("All changes were undone except those edited directly in the settings file since then: {names}");
         }
         Ok(())
     }
@@ -208,7 +208,7 @@ impl App {
         // Also if it failed: somebody else may have changed the file.
         self.reload_settings();
         if !before && blurs(self) && self.windows.iter().any(|w| w.is_refused_blur()) {
-            self.fail("Desktop blur is off, so nothing is blurred. In KDE, turn on Blur in System Settings under Desktop Effects. Once it is on, change a setting or restart the app.".into());
+            self.fail("Desktop blur is off, so the background is not blurred. In KDE, turn on Blur in System Settings under Desktop Effects. Then change a setting or restart the app.".into());
         }
         result
     }

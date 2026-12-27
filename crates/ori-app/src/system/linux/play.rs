@@ -1,14 +1,14 @@
 //! Plays a sound through whichever player the machine has. A sound library of our own would
 //! weigh on everybody for what most have turned off, and hold a device open.
 
-use crate::sounding::{RATE, Sound};
+use crate::system::{RATE, Sound};
 use anyhow::{Context, Result, bail};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use std::fs::File;
 use std::io::{Seek, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 /// A song by mistake, or a player that hangs, must come to an end.
@@ -34,7 +34,7 @@ fn play_with(folders: &[PathBuf], sound: &Sound, longest: Duration) -> Result<()
     for (name, for_file, for_samples) in PLAYERS {
         // A relative folder is whichever one the app was started in.
         let Some(program) = folders.iter().filter(|f| f.is_absolute()).map(|f| f.join(name)).find(|p| p.is_file()) else { continue };
-        let mut command = Command::new(program);
+        let mut command = ori_pty::program(program);
         match sound {
             Sound::File(path) => command.args(for_file).arg(path).stdin(Stdio::null()),
             Sound::Samples(samples) => command.arg(format!("--rate={RATE}")).args(for_samples).stdin(input(samples)?),
@@ -88,7 +88,7 @@ mod tests {
         /// whatever another test starts at that moment, and cannot be run.
         fn program(&self, name: &str, text: &str) {
             let text = format!("#!/bin/sh\ncd '{}'\n{text}", self.0.display());
-            let write = Command::new("/bin/sh").args(["-c", "printf '%s\\n' \"$1\" > \"$0\"; chmod 755 \"$0\""]).arg(self.0.join(name)).arg(text).status();
+            let write = std::process::Command::new("/bin/sh").args(["-c", "printf '%s\\n' \"$1\" > \"$0\"; chmod 755 \"$0\""]).arg(self.0.join(name)).arg(text).status();
             assert!(write.unwrap().success());
         }
 

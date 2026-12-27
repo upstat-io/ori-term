@@ -204,12 +204,22 @@ fn signed(lines: Range<u64>) -> Range<i64> {
     lines.start as i64..lines.end as i64
 }
 
+const ALL: u8 = u8::MAX;
+
 /// One screen's pictures. Without any it holds no memory.
 #[derive(Debug)]
 pub struct Graphics {
     images: BTreeMap<u32, Image>,
     /// Those of them that no program can speak of.
     nameless: Vec<u32>,
+    /// So many of the last of those were not looked for yet. The others are shown somewhere, as
+    /// nothing went since. From `ALL` on it may be any of them.
+    ///
+    /// A byte, as this and `free` have room beside the flags. Where this struct is larger the compiler
+    /// may lay out the terminal otherwise, and then each line of plain output can cost more.
+    new: u8,
+    /// No id above this one is free.
+    free: u32,
     /// How many there are of each size, in bytes of a frame.
     sizes: BTreeMap<usize, usize>,
     placements: Vec<Placement>,
@@ -245,7 +255,7 @@ impl Default for Graphics {
 impl Graphics {
     /// One that keeps so many bytes at the most.
     pub(crate) fn new(most: usize) -> Self {
-        Self { most, images: BTreeMap::new(), nameless: Vec::new(), sizes: BTreeMap::new(), placements: Vec::new(), held: 0, revision: 0, fixed: false, loose: false, moving: false, colors: None, key: 0, spare: None, gone: Vec::new() }
+        Self { most, images: BTreeMap::new(), nameless: Vec::new(), new: 0, free: u32::MAX, sizes: BTreeMap::new(), placements: Vec::new(), held: 0, revision: 0, fixed: false, loose: false, moving: false, colors: None, key: 0, spare: None, gone: Vec::new() }
     }
 
     /// The memory of all pictures.
@@ -294,9 +304,11 @@ impl Graphics {
     }
 
     /// An id for a picture whose program gave none. Counted from the top, away
-    /// from those that programs choose.
-    pub(crate) fn spare_id(&self) -> u32 {
-        (1..=u32::MAX).rev().find(|id| !self.images.contains_key(id)).unwrap_or(u32::MAX)
+    /// from those that programs choose, and on from where the last was found.
+    pub(crate) fn spare_id(&mut self) -> u32 {
+        let taken = self.images.range(..=self.free).rev().zip((1..=self.free).rev());
+        self.free -= taken.take_while(|((id, _), free)| *id == free).count() as u32;
+        self.free
     }
 
     /// What has a place of its own in some rows, the lowest layer first.
@@ -318,6 +330,7 @@ impl Graphics {
         *self.sizes.entry(image.frame().pixels.len()).or_default() += 1;
         if !image.named {
             self.nameless.push(id);
+            self.new = self.new.saturating_add(1);
         }
         self.moving |= image.film.is_some();
         self.images.insert(id, image);
@@ -371,15 +384,16 @@ impl Graphics {
         self.sizes.clear();
         self.gone.extend(self.spare.take());
         self.gone.extend(std::mem::take(&mut self.images).into_values().flat_map(Image::into_memory));
-        (self.held, self.fixed, self.loose, self.moving) = (0, false, false, false);
+        (self.held, self.new, self.free) = (0, 0, u32::MAX);
+        (self.fixed, self.loose, self.moving) = (false, false, false);
         self.revision += 1;
     }
 
     fn remove(&mut self, id: u32) {
         if let Some(image) = self.images.remove(&id) {
-            self.forget(&image);
+            self.forget(id, &image);
             self.nameless.retain(|n| *n != id);
-            self.placements.retain(|p| p.image != id);
+            self.keep_placements(|p| p.image != id);
             self.drop_orphans();
             self.revision += 1;
             self.keep_spare(Some(image.frame().pixels.clone()));
@@ -402,8 +416,21 @@ impl Graphics {
         Ok(())
     }
 
+    /// Takes away all placements but these, which is done nowhere else, and says whether any went.
+    fn keep_placements(&mut self, keep: impl FnMut(&Placement) -> bool) -> bool {
+        let count = self.placements.len();
+        self.placements.retain(keep);
+        let went = count != self.placements.len();
+        if went {
+            self.new = ALL;
+        }
+        went
+    }
+
     /// Counts a picture no longer.
-    fn forget(&mut self, image: &Image) {
+    fn forget(&mut self, id: u32, image: &Image) {
+        self.new = ALL;
+        self.free = self.free.max(id);
         self.held -= image.held();
         let size = image.frame().pixels.len();
         if let Some(count) = self.sizes.get_mut(&size) {
@@ -420,13 +447,13 @@ impl Graphics {
         let mut last = None;
         for id in ids {
             let Some(image) = self.images.remove(id) else { continue };
-            self.forget(&image);
+            self.forget(*id, &image);
             last = Some(image.frame().pixels.clone());
             self.gone.extend(image.into_memory());
         }
         if last.is_some() {
             self.nameless.retain(|id| !goes(id));
-            self.placements.retain(|p| !goes(&p.image));
+            self.keep_placements(|p| !goes(&p.image));
             self.drop_orphans();
             self.revision += 1;
             self.keep_spare(last);
@@ -477,7 +504,7 @@ impl Graphics {
         let id = placement.image;
         self.images.get(&id).ok_or(Fault::Missing)?;
         if opaque {
-            self.placements.retain(|p| !placement.hides(p));
+            self.keep_placements(|p| !placement.hides(p));
         }
         if self.placements.len() >= MOST_PLACEMENTS {
             self.sweep();
@@ -509,7 +536,7 @@ impl Graphics {
         {
             image.frames = vec![Frame::new(pixels)];
             self.gone.extend([layers.top, layers.bottom]);
-            self.placements.retain(|p| p.image != layers.below);
+            self.keep_placements(|p| p.image != layers.below);
             self.revision += 1;
             self.sweep();
         }
@@ -527,7 +554,7 @@ impl Graphics {
         self.fixed = self.placements.iter().any(|p| p.is_fixed());
         if self.placements.iter().any(|p| p.is_fixed() && p.meets(&lines, &columns)) {
             self.split(&lines, &columns);
-            self.placements.retain(|p| !p.is_fixed() || !p.meets(&lines, &columns));
+            self.keep_placements(|p| !p.is_fixed() || !p.meets(&lines, &columns));
             self.revision += 1;
             self.sweep();
         }
@@ -550,7 +577,7 @@ impl Graphics {
         let screen = signed(screen);
         let mut touched = Vec::new();
         let places = self.places(&[]);
-        self.placements.retain(|p| {
+        self.keep_placements(|p| {
             let gone = match (which, places.of(p)) {
                 (Which::Image { id, placement }, _) => p.image == id && (placement == 0 || p.id == placement),
                 (Which::Ids { first, last }, _) => first <= p.image && p.image <= last,
@@ -590,13 +617,20 @@ impl Graphics {
     /// Lets go of pictures that are shown nowhere and cannot be spoken of.
     pub(crate) fn sweep(&mut self) {
         self.drop_orphans();
-        if !self.nameless.is_empty() {
-            let shown: BTreeSet<u32> = self.placements.iter().map(|p| p.image).collect();
-            let mut gone: Vec<u32> = self.nameless.iter().copied().filter(|id| !shown.contains(id)).collect();
-            gone.sort_unstable();
-            // The next of a film can take the place of the last.
-            self.remove_all(&gone);
-        }
+        let known = if self.new == ALL { 0 } else { self.nameless.len() - self.new as usize };
+        let mut gone = match self.nameless[known..] {
+            [] => return,
+            // The last that came, which is mostly the last that was placed.
+            [one] => Vec::from_iter(Some(one).filter(|one| !self.placements.iter().rev().any(|p| p.image == *one))),
+            ref some => {
+                let shown: BTreeSet<u32> = self.placements.iter().map(|p| p.image).collect();
+                some.iter().copied().filter(|id| !shown.contains(id)).collect()
+            }
+        };
+        gone.sort_unstable();
+        // The next of a film can take the place of the last.
+        self.remove_all(&gone);
+        self.new = 0;
     }
 
     /// Rows from here on got higher numbers, because some above them went into the
@@ -626,18 +660,14 @@ impl Graphics {
                 self.revision += 1;
             }
         }
-        let count = self.placements.len();
-        self.placements.retain(|p| !p.shown.is_empty());
-        if count != self.placements.len() {
+        if self.keep_placements(|p| !p.shown.is_empty()) {
             self.sweep();
         }
     }
 
     /// Forgets what was in rows that are no longer kept.
     pub(crate) fn forget_before(&mut self, first: u64) {
-        let count = self.placements.len();
-        self.placements.retain(|p| p.loose.is_some() || p.shown.end > first as i64);
-        if count != self.placements.len() {
+        if self.keep_placements(|p| p.loose.is_some() || p.shown.end > first as i64) {
             self.revision += 1;
             self.sweep();
         }
@@ -658,7 +688,7 @@ impl Graphics {
             }
         }
         let rows = signed(rows);
-        self.placements.retain(|p| p.loose.is_some() || p.seen_in(&rows));
+        self.keep_placements(|p| p.loose.is_some() || p.seen_in(&rows));
         self.revision += 1;
         self.sweep();
     }
@@ -792,6 +822,47 @@ mod tests {
         assert!(graphics.image(1).is_some() && graphics.image(2).is_none() && graphics.image(100).is_some());
         assert_eq!(graphics.held, graphics.images.values().map(Image::held).sum());
         assert_eq!(graphics.sizes.into_iter().collect::<Vec<_>>(), [(4_000_000, graphics.images.len())]);
+    }
+
+    /// Pictures that come, are laid, cut, moved and deleted in any order: each gets the highest id
+    /// that is free, and none stays that is shown nowhere and has no name.
+    #[test]
+    fn what_is_remembered_of_ids_and_places_is_what_looking_at_all_would_say() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut below = |most: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % most
+        };
+        for _ in 0..200 {
+            // Room for some of them only.
+            let mut graphics = Graphics::new(12 * OVERHEAD + 12 * 800);
+            for _ in 0..150 {
+                let (line, column) = (below(10) as u64, below(6) as usize);
+                match below(10) {
+                    0..=4 => {
+                        let free = (1..=u32::MAX).rev().find(|id| graphics.image(*id).is_none()).unwrap();
+                        let id = graphics.spare_id();
+                        assert_eq!(id, free);
+                        let one = Image { named: below(4) == 0, ..image(20, 10) };
+                        let placement = Placement::fixed(id, (line as i64, column), one.whole(), Fixed { size: (20, 10), cell: CELL }, line as i64..line as i64 + 1);
+                        graphics.add(id, one).unwrap();
+                        graphics.lay(placement, below(2) == 0).unwrap();
+                    }
+                    5 => graphics.cut(line..line + 2, column..column + 1),
+                    6 => graphics.scroll(line..line + 4, 0..80, below(5) as i64 - 2),
+                    7 => graphics.delete(Which::Ids { first: u32::MAX - below(8), last: u32::MAX }, 0..10, below(2) == 0),
+                    8 => graphics.forget_before(below(3) as u64),
+                    _ if below(8) == 0 => graphics.clear(),
+                    _ => graphics.keep_at_most(12 * OVERHEAD + 12 * 800),
+                }
+                graphics.sweep();
+                for (id, image) in &graphics.images {
+                    assert!(image.named || graphics.placements.iter().any(|p| p.image == *id), "{id} is shown nowhere");
+                }
+            }
+        }
     }
 
     #[test]

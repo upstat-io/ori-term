@@ -48,18 +48,13 @@ impl Drag {
 }
 
 impl Machine {
-    pub(super) fn drops_again(&self, out: &mut String) {
+    pub(super) fn drops_again(&self, out: &mut dyn Write) {
         if let Some(taker) = &self.takes_drops {
             let _ = write!(out, "\x1b]72;t=a:i={}\x1b\\", taker.id);
             if !taker.machine.is_empty() {
                 let _ = write!(out, "\x1b]72;t=a:x=1;{}\x1b\\", taker.machine);
             }
         }
-    }
-
-    /// Another number, of 34 bits at most, whenever that is another.
-    pub(super) fn drops_key(&self) -> u128 {
-        self.takes_drops.as_ref().map_or(0, |t| (t.id as u128) << 2 | (!t.machine.is_empty() as u128) << 1 | 1)
     }
 
     pub(super) fn dragging(&mut self, rest: &str) {

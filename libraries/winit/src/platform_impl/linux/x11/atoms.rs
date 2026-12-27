@@ -1,3 +1,5 @@
+// Changed for Ori Term: one atom more, for when a window was wanted; see README.md.
+
 //! Collects every atom used by the platform implementation.
 
 use core::ops::Index;
@@ -61,6 +63,7 @@ atom_manager! {
     _NET_STARTUP_INFO_BEGIN,
     _NET_STARTUP_INFO,
     _NET_STARTUP_ID,
+    _NET_WM_USER_TIME,
 
     // WM window types.
     _NET_WM_WINDOW_TYPE_DESKTOP,

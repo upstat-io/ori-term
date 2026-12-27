@@ -1,14 +1,14 @@
 //! Sounds on macOS. The system's own player reads every format that the system knows, and
 //! nothing of ours holds a device open.
 
-use crate::sounding::{Sound, wave};
+use crate::system::{Sound, wave};
 use anyhow::{Context, Result, ensure};
 use objc2_app_kit::NSBeep;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use winit::window::Window;
 
 /// The alert that the person chose, as loud as they have it. It always has one.
@@ -34,7 +34,7 @@ pub fn play(sound: &Sound) -> Result<()> {
 }
 
 fn heard(path: &Path) -> Result<()> {
-    let mut player = Command::new("/usr/bin/afplay");
+    let mut player = ori_pty::program("/usr/bin/afplay");
     let status = player.args(["--time", "60"]).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().context("sound player afplay could not start")?;
     ensure!(status.success(), "sound player afplay reported an error: {}", path.display());
     Ok(())

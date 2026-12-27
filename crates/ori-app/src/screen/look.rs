@@ -39,7 +39,15 @@ pub struct Pen<'a> {
     preedit: &'a str,
 }
 
+/// The settings that hold for every profile.
+pub const GLOBAL: &str = "Global";
+
 impl Screen {
+    /// Whose settings these are, as the button for it says and as it is read out.
+    pub fn whose(&self) -> String {
+        self.profile.as_deref().map_or(GLOBAL.into(), |p| format!("Profile: {p}"))
+    }
+
     /// The whole of it.
     pub fn view(&self, c: &Chrome, hover: Option<Area>, preedit: &str, width: f64, ruler: &mut Ruler) -> View<Area> {
         let hover = if let Some(Area::Setting(spot)) = hover { Some(spot) } else { None };
@@ -53,7 +61,7 @@ impl Screen {
             Some(page) => page.name.clone(),
             None => String::new(),
         };
-        let shown = self.profile.as_deref().map_or("Global".into(), |p| format!("Profile: {p}"));
+        let shown = self.whose();
         let title = View::text(title.to_uppercase(), 18.0, c.text_bright).bold().length(Length::Share(1.0));
         let title = View::row(vec![title, self.opener(&pen, Spot::Profile, &shown).length(Length::Fixed(190.0_f64.min(room * 0.45))), self.sign(&pen, Spot::Close, Icon::Cross)]).gap(12.0).length(Length::Fixed(32.0));
         let head = View::column(vec![title]).padding([14.0, PADDING, 12.0, PADDING]);
@@ -103,9 +111,12 @@ impl Screen {
         View { id: Some(Area::Panel), ..whole }.fill(c.surface).borders([border(EDGE, c.border_strong); 4])
     }
 
-    /// Takes the place where the scrolled part ended up.
-    pub fn painted(&mut self, offset: Option<f64>) {
-        self.offset = offset.unwrap_or(self.offset);
+    /// Takes the places where the list of pages and the settings ended up.
+    pub fn painted(&mut self, offsets: &[f64]) {
+        if let [down, offset] = *offsets {
+            (self.down, self.offset) = (down, offset);
+            self.brought = Some(self.pointed());
+        }
     }
 
     pub(super) fn line(&self, pen: &Pen, field: &Field, hint: &str) -> View<Area> {
@@ -239,8 +250,9 @@ impl Screen {
             }
             rows.push(if active || pen.hover == Some(spot) { view.fill(c.hover) } else { view });
         }
-        let shown = if let Spot::Page(p) = self.at { p } else { self.page };
-        let mut rows = vec![search, View::scroll(View::column(rows), 0.0, Some(Area::Setting(Spot::Page(shown)))).length(Length::Share(1.0)), View::empty().length(Length::Fixed(8.0))];
+        let bring = Some(self.pointed()).filter(|p| self.brought != Some(*p)).map(|p| Area::Setting(Spot::Page(p)));
+        let list = View::scroll(View::column(rows), self.down, bring).barred(c.border_strong).id(Area::Pages);
+        let mut rows = vec![search, list.length(Length::Share(1.0)), View::empty().length(Length::Fixed(8.0))];
         let small = |text: String| View::text(text, 10.0, c.text_muted).padding([0.0, 16.0, 4.0, 16.0]);
         rows.push(small(format!("ori-term {}", env!("CARGO_PKG_VERSION"))));
         rows.push(small(self.facts.path.clone()).fixed().padding([0.0, 16.0, 12.0, 16.0]));

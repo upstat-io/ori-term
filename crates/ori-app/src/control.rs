@@ -102,10 +102,74 @@ pub fn write_private(path: impl AsRef<std::path::Path>, bytes: &[u8]) -> std::io
     replace(path.as_ref(), bytes, How { private: true, ..How::default() })
 }
 
-/// Some events tell what is on a screen.
+/// Whether an event tells what the person types into a list of a plugin.
+fn is_typed(given: &Values) -> bool {
+    given.get("event").and_then(Value::as_str).is_some_and(|told| [crate::overlay::MOVED, crate::overlay::CLOSED].contains(&told))
+}
+
+/// A plugin listens to its own lists. By waiting it would hear those of the others.
+fn only_its_own(plugin: &str, given: &Values) -> Result<(), String> {
+    if is_typed(given) { Err(format!("Plugin {plugin} cannot use `app.wait` for list events. Only the plugin that opened the list receives them; use `ori.on` instead.")) } else { Ok(()) }
+}
+
+/// Some events tell what is on a screen. What is typed into a list is for no caller from outside
+/// but one that may do everything.
 fn what_is_told(given: &Values) -> Option<Right> {
+    if is_typed(given) {
+        return Some(Right::Input);
+    }
     let told = given.get("event").and_then(Value::as_str)?;
     [crate::printed::EVENT, crate::events::COMMAND_FINISHED, crate::watching::ASKED].contains(&told).then_some(Right::Screens)
+}
+
+/// What there is to know of a window, of a tab and of a pane without a text that stands on a
+/// screen, that the person typed, selected or looks for, or that is in a list. Titles, and what a
+/// program tells the terminal of itself, are none of those. Whatever is not named here is left
+/// out for those who may not read screens, so something new is kept back until it is put here.
+const OF_A_WINDOW: [&str; 22] = [
+    "id", "title", "focused", "marked", "frames", "on_gpu", "scale", "font_size", "position", "width", "height", "cell", "pointer_hidden", "pictured", "dividers", "areas", "mode", "hidden", "dropdown", "left_out",
+    // These hold more, and are looked through.
+    "overlay", "tabs",
+];
+const OF_A_TAB: [&str; 8] = ["id", "name", "color", "active", "zoomed", "floats", "left_out", "panes"];
+const OF_A_PANE: [&str; 38] = [
+    "id", "title", "tab_title", "program", "contexts", "running", "variables", "flags", "doing", "tmux", "directory", "watches", "news", "done", "area", "origin", "rows", "columns", "first_line", "text_steps", "shift", "lines", "cursor", "alternate", "mouse", "drops", "drags", "ended", "selected", "asleep", "focused",
+    "scrollbar", "together", "left_out",
+    // What is known of one that is not restored yet.
+    "profile", "host", "shell", "beside",
+];
+
+/// Leaves out of the state of a window what only those may know who may read screens, and says
+/// where something is missing.
+pub fn without_texts(window: &mut Value) {
+    fn keep(of: &mut Value, plain: &[&str]) {
+        let Value::Object(fields) = of else { return };
+        let all = fields.len();
+        fields.retain(|name, value| value.is_null() || plain.contains(&name.as_str()));
+        if fields.len() < all {
+            fields.insert("left_out".into(), json!(true));
+        }
+    }
+    fn each<'a>(of: &'a mut Value, name: &str) -> impl Iterator<Item = &'a mut Value> {
+        of.get_mut(name).and_then(Value::as_array_mut).into_iter().flatten()
+    }
+    keep(window, &OF_A_WINDOW);
+    // That something is open can be known, and whose list it is.
+    if let Some(overlay) = window.get_mut("overlay") {
+        keep(overlay, &["id"]);
+    }
+    for tab in each(window, "tabs") {
+        keep(tab, &OF_A_TAB);
+        for pane in each(tab, "panes") {
+            keep(pane, &OF_A_PANE);
+            // The shell may say there what was typed at the prompt.
+            for context in each(pane, "contexts") {
+                if context.as_object_mut().is_some_and(|c| c.remove("cmdline").is_some()) {
+                    context["left_out"] = json!(true);
+                }
+            }
+        }
+    }
 }
 
 /// Takes one step after the other where `find` says. Any of them may close the window that
@@ -167,14 +231,19 @@ pub fn commands() -> Vec<Declared> {
     let mods = |s: Schema| s.with_default("mods", Kind::choice(&MODS.map(|m| m.0)).list(), json!([]), "Modifier keys held down during the action.");
     vec![
         act("app.state", "Returns windows, tabs, panes, and everything else on screen as structured data", "Scripting", Effect::Reads, none(), |app, _, _, _| {
-            let problem = json!(app.problem());
+            let (all, texts) = (app.tells_all(), app.tells_texts());
+            let problem = app.problem();
+            let problem = json!(if !all && problem == app.settings.problem() { app.settings.problem_place() } else { problem });
             let state = |w: &crate::window::Window| {
-                let mut state = w.state(app.session.window(w.id)?, &app.consoles, &app.asleep, &app.together);
+                let mut state = w.state(app.session.window(w.id)?, &app.consoles, &app.asleep, &app.together, all);
                 state["problem"] = problem.clone();
                 state["mode"] = json!(app.keying.mode().map(|m| &m.name));
                 state["signs"] = app.signs(w.id).iter().map(|s| s.says.as_str()).collect();
                 state["hidden"] = json!(w.is_hidden());
                 state["dropdown"] = json!(app.dropdown.is(w.id));
+                if !texts {
+                    without_texts(&mut state);
+                }
                 Some(state)
             };
             Ok(app.windows.iter().filter_map(state).collect::<Value>().into())
@@ -221,7 +290,7 @@ pub fn commands() -> Vec<Declared> {
                 let until = Instant::now() + Duration::from_millis(number(given, "timeout") as u64);
                 Ok(Outcome::When(Waiting { until, what: Wanted::Event { id, pane: given.get("pane").and_then(Value::as_u64) }, reply: None }))
             },
-        ).needs_for(what_is_told),
+        ).needs_for(what_is_told).guarded(only_its_own),
         act("window.picture", "Returns a screenshot of a window as base64 PNG data", "Scripting", Effect::Reads, none(), |app, _, at, _| {
             app.picture(at, |shot| Ok(json!({ "width": shot.width, "height": shot.height, "png": BASE64_STANDARD.encode(shot.png()?) })))
         }).needs(&[Right::Screens]),
@@ -308,7 +377,8 @@ pub fn commands() -> Vec<Declared> {
             "input.wheel",
             "Scrolls as if using a mouse or trackpad",
             "Scripting",
-            Effect::Arranges,
+            // Over a program on the other screen it types arrow keys, and commands can be bound to it.
+            Effect::Risks,
             mods(none().with_default("notches", Kind::Number { min: -1000.0, max: 1000.0 }, 0, "Number of wheel clicks to scroll. Positive numbers scroll up, and negative numbers scroll down."))
                 .with_default("pixels", Kind::Number { min: -100_000.0, max: 100_000.0 }, 0, "Scroll distance in pixels, as from a touchpad, used instead of wheel clicks.")
                 .with_default("sideways", Kind::Bool, false, "Scroll horizontally. Positive numbers then scroll left."),
@@ -325,7 +395,8 @@ pub fn commands() -> Vec<Declared> {
                 Ok(Outcome::DONE)
             },
         ).needs(&[Right::Input]),
-        act("input.focus", "Makes the app treat a window as focused or unfocused", "Scripting", Effect::Arranges, none().with_default("focused", Kind::Bool, true, "Set to `true` to act as the active window, or `false` to act as an inactive one."), |app, _, at, given| {
+        // While no window has the keyboard, other programs may listen to a password being typed.
+        act("input.focus", "Makes the app treat a window as focused or unfocused", "Scripting", Effect::Risks, none().with_default("focused", Kind::Bool, true, "Set to `true` to act as the active window, or `false` to act as an inactive one."), |app, _, at, given| {
             app.focus(at, given["focused"] == json!(true));
             Ok(Outcome::DONE)
         }).needs(&[Right::Input]),
@@ -370,7 +441,7 @@ pub fn nearest() -> Result<PathBuf> {
     let found: Vec<_> = entries.filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ori-term-")) && !ori_api::clear(p)).collect();
     match found.as_slice() {
         [one] => Ok(one.clone()),
-        [] => bail!("No running copy of the app can be controlled. Allow it in the settings window under permissions, or start the app with `ori-term --control`."),
+        [] => bail!("No running copy of the app can be controlled. Allow this on the settings screen under permissions, or start the app with `ori-term --control`."),
         many => bail!("More than one running copy of the app can be controlled. Choose one with `--to` and an address: \n{}", many.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n")),
     }
 }
@@ -393,7 +464,7 @@ pub fn client(arguments: &[String]) -> Result<()> {
             }
         }
     }
-    let call = Call { command: command.context("No action was given after `do`. Run `ori-term do app.commands` to list all action IDs.")?, arguments: given, window };
+    let call = Call { command: command.context("No action was given after `do`. Run `ori-term do app.commands` to list all action IDs.")?, arguments: given, window, most: None };
     let path = path.map_or_else(nearest, Ok)?;
     let text = match Client::new(&path).with_context(|| format!("Could not reach the running app at {}", path.display()))?.call(&call)? {
         Answer::Error(why) => bail!(why),

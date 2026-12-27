@@ -36,6 +36,20 @@ impl Folder {
         Ok(rustix::fs::openat(&self.0, name, flags, Mode::from_raw_mode(0o600))?.into())
     }
 
+    /// Has the system treat a file of this folder as one from elsewhere, which it asks about
+    /// before it runs it. Linux has no such mark. A disk that cannot hold it is no reason to
+    /// refuse the file.
+    pub fn mark(&self, _: &str, file: &File) {
+        #[cfg(target_os = "macos")]
+        {
+            // Flags of a download that nobody has opened yet, when it came, and through what.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let _ = rustix::fs::fsetxattr(file, "com.apple.quarantine", format!("0081;{now:08x};ori-term;").as_bytes(), rustix::fs::XattrFlags::empty());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = file;
+    }
+
     /// Whether something has that name, be it a link that leads nowhere.
     pub fn has(&self, name: &str) -> bool {
         rustix::fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()

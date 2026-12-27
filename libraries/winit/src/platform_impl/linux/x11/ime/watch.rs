@@ -147,6 +147,11 @@ impl Watch {
         self.shared.answers.swap(false, Ordering::SeqCst)
     }
 
+    /// The same, and it may be asked again.
+    pub fn has_answer(&self) -> bool {
+        self.shared.answers.load(Ordering::SeqCst)
+    }
+
     /// Whether what is open now is gone, so that letting go of it takes no time.
     pub fn leaves(&self, leaving: bool) {
         self.leaving.set(leaving);

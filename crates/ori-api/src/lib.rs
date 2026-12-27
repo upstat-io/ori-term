@@ -66,7 +66,14 @@ pub struct Call {
     /// The window it is for. Without one, the window used last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<u64>,
+    /// The most that is to be done for it, as the setting with the leave has the words, for a
+    /// caller that was started for less than the app allows. It can only take away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<Box<str>>,
 }
+
+/// What an app from before `most` says to a call that has it.
+const UNHEARD: &str = "unknown field `most`, expected one of `command`, `arguments`, `window`";
 
 /// What a command gave, or why it did not run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,6 +81,14 @@ pub struct Call {
 pub enum Answer {
     Result(Value),
     Error(String),
+}
+
+impl Answer {
+    /// Whether this is of an app that knows no `most`. It has done nothing then. One that runs may
+    /// well be older than the program that asks, until it is started again.
+    pub fn knows_no_limit(&self) -> bool {
+        matches!(self, Self::Error(why) if why.contains(UNHEARD))
+    }
 }
 
 /// Where an answer goes. It may be given later and from any thread. One that is
@@ -305,7 +320,30 @@ mod tests {
     }
 
     fn call(command: &str) -> Call {
-        Call { command: command.into(), arguments: Map::new(), window: None }
+        Call { command: command.into(), arguments: Map::new(), window: None, most: None }
+    }
+
+    #[test]
+    fn an_app_that_knows_no_limit_can_be_told_by_its_answer() {
+        // The call as it was before.
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Old {
+            command: String,
+            #[serde(default)]
+            arguments: Map<String, Value>,
+            #[serde(default)]
+            window: Option<u64>,
+        }
+        let limited = Call { most: Some("reading".into()), ..call("one") };
+        let text = serde_json::to_string(&limited).unwrap();
+        assert_eq!(serde_json::from_str::<Call>(&text).unwrap(), limited);
+        let why = serde_json::from_str::<Old>(&text).unwrap_err();
+        assert!(Answer::Error(format!("The message could not be read as a call: {why}.")).knows_no_limit());
+        assert!(!Answer::Error("unknown field `most`".into()).knows_no_limit() && !Answer::Result(Value::Null).knows_no_limit());
+        // Without a limit it is what it always was.
+        assert_eq!(serde_json::to_string(&call("one")).unwrap(), r#"{"command":"one","arguments":{}}"#);
     }
 
     #[test]

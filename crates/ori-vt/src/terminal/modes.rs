@@ -6,43 +6,75 @@ use crate::grid::Size;
 use crate::mode::{Mode, Modes, Space};
 use crate::parser::Params;
 
+/// What is set and told like a mode, but is something that the terminal does and nowhere kept as
+/// one.
+#[derive(Clone, Copy)]
+enum Switch {
+    /// To the other screen and back. Some clear it, and one brings back the cursor.
+    Screen { clears: bool, with_cursor: bool },
+    Cursor,
+    /// Whether the page that is written to is the one on show.
+    View,
+}
+
+impl Switch {
+    fn find(space: Space, number: u16) -> Option<Self> {
+        Some(match (space, number) {
+            (Space::Dec, 47) => Self::Screen { clears: false, with_cursor: false },
+            (Space::Dec, 1047) => Self::Screen { clears: true, with_cursor: false },
+            (Space::Dec, 1049) => Self::Screen { clears: true, with_cursor: true },
+            (Space::Dec, 1048) => Self::Cursor,
+            (Space::Dec, 64) => Self::View,
+            _ => return None,
+        })
+    }
+}
+
 impl Machine {
-    pub(super) fn set_mode(&mut self, space: Space, number: u16, on: bool) {
-        const OF_SCREEN: [u16; 7] = [3, 47, 64, 1046, 1047, 1049, 2048];
-        if space == Space::Dec && self.writes_status() && OF_SCREEN.contains(&number) {
-            return self.on_page(|machine| machine.set_mode(space, number, on));
-        }
-        // Screen switches are actions, not stored modes.
-        if space == Space::Dec {
-            match number {
-                47 | 1047 | 1049 if !self.modes.get(Mode::AllowAlternate) => return,
-                47 | 1047 => return self.use_alternate(on, number == 1047),
-                1048 if on => return self.save_cursor(),
-                1048 => return self.restore_cursor(),
-                1049 if on => {
-                    if !self.on_alternate {
-                        self.save_cursor();
-                        self.use_alternate(true, true);
-                    }
-                    return;
+    fn switch(&mut self, switch: Switch, on: bool) {
+        match switch {
+            Switch::Screen { .. } if on == self.on_alternate || !self.modes.get(Mode::AllowAlternate) => {}
+            Switch::Screen { clears, with_cursor } => {
+                if with_cursor && on {
+                    self.save_cursor();
                 }
-                1049 => {
-                    if self.on_alternate {
-                        self.use_alternate(false, true);
-                        self.restore_cursor();
-                    }
-                    return;
+                self.use_alternate(on, clears);
+                if with_cursor && !on {
+                    self.restore_cursor();
                 }
-                64 => return self.set_view_follows(on),
-                _ => {}
             }
+            Switch::Cursor if on => self.save_cursor(),
+            Switch::Cursor => self.restore_cursor(),
+            Switch::View => self.set_view_follows(on),
         }
+    }
+
+    fn is_on(&self, switch: Switch) -> bool {
+        match switch {
+            Switch::Screen { .. } => self.on_alternate,
+            Switch::Cursor => self.screen().saved.is_some(),
+            Switch::View => self.view_follows(),
+        }
+    }
+
+    pub(super) fn set_mode(&mut self, space: Space, number: u16, on: bool) {
+        // The modes first, as they come far more often.
         let Some(mode) = Mode::find(space, number) else {
-            if (space, number) == (Space::Ansi, multiplexers::CALM) {
+            if let Some(switch) = Switch::find(space, number) {
+                // The status line has a cursor of its own, and all else is of the page beside it.
+                if self.writes_status() && !matches!(switch, Switch::Cursor) {
+                    self.on_page(|machine| machine.switch(switch, on));
+                } else {
+                    self.switch(switch, on);
+                }
+            } else if (space, number) == (Space::Ansi, multiplexers::CALM) {
                 self.calm_cursor(on);
             }
             return;
         };
+        if self.writes_status() && matches!(mode, Mode::Columns132 | Mode::AllowAlternate | Mode::ResizeReports) {
+            return self.on_page(|machine| machine.set_mode(space, number, on));
+        }
         if mode == Mode::Columns132 && !self.modes.get(Mode::AllowColumns132) {
             return;
         }
@@ -101,10 +133,10 @@ impl Machine {
             self.saved_modes.set_alternate(self.on_alternate);
         }
         for number in p.groups().filter_map(|g| g[0]) {
-            match Mode::find(Space::Dec, number) {
-                Some(mode) => self.saved_modes.set(mode, self.modes.get(mode)),
-                None if matches!(number, 47 | 1047 | 1049) => self.saved_modes.set_alternate(self.on_alternate),
-                None => {}
+            if let Some(mode) = Mode::find(Space::Dec, number) {
+                self.saved_modes.set(mode, self.modes.get(mode));
+            } else if let Some(Switch::Screen { .. }) = Switch::find(Space::Dec, number) {
+                self.saved_modes.set_alternate(self.on_alternate);
             }
         }
     }
@@ -115,7 +147,9 @@ impl Machine {
             self.restore_all_modes();
         }
         for number in p.groups().filter_map(|g| g[0]) {
-            if matches!(number, 47 | 1047 | 1049) && self.saved_modes.alternate() != self.on_alternate {
+            if let Some(Switch::Screen { .. }) = Switch::find(Space::Dec, number)
+                && self.saved_modes.alternate() != self.on_alternate
+            {
                 self.set_mode(Space::Dec, number, self.saved_modes.alternate());
             }
             // Setting a mode can act on its own or on others, as the
@@ -142,11 +176,9 @@ impl Machine {
 
     /// DECRQM
     pub(super) fn report_mode(&mut self, space: Space, number: u16) {
-        let on = match (space, number) {
-            (Space::Dec, 47 | 1047 | 1049) => Some(self.on_alternate),
-            (Space::Dec, 64) => Some(self.view_follows()),
-            (Space::Dec, 1048) => Some(self.screen().saved.is_some()),
-            _ => Mode::find(space, number).map(|m| self.modes.get(m)),
+        let on = match Switch::find(space, number) {
+            Some(switch) => Some(self.is_on(switch)),
+            None => Mode::find(space, number).map(|m| self.modes.get(m)),
         };
         let state = match (on, Mode::fixed(space, number)) {
             (Some(true), _) => 1,

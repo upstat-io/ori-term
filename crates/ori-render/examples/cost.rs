@@ -360,5 +360,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     bench.feed("the same moved on", soft(rows, columns, 1));
     bench.feed("a key among those", "\x1b( @!\x1b(B");
     println!("-- {} bytes remember them", std::fs::metadata(&memory).map_or(0, |m| m.len()));
+
+    // The least contrast is held for each cell, so a colour for each asks the most of it.
+    for (name, fill) in [("text", page(700)), ("colours", colours(rows, columns, 3))] {
+        bench.terminal.advance(b"\x1b[2J\x1b[H");
+        bench.feed(&format!("a page of {name}"), fill);
+        bench.frame("the same with contrast", View { contrast: 4.5, ..view(&bench.terminal) });
+        let mut pixels = vec![0; (size.0 * size.1) as usize];
+        let before = bench.counter.read();
+        software::draw(&mut pixels, size, &bench.text, &bench.quads);
+        let after = bench.counter.read();
+        println!("-- drawn by the processor: {:.1}k instructions, {} allocations", after.0 - before.0, after.1 - before.1);
+    }
     Ok(())
 }

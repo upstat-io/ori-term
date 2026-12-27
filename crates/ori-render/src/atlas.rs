@@ -49,8 +49,13 @@ impl Atlas {
 
     /// The bytes of one pixel.
     pub fn at(&self, x: usize, y: usize) -> &[u8] {
+        self.row(x, y, 1)
+    }
+
+    /// The bytes of so many pixels beside each other.
+    pub fn row(&self, x: usize, y: usize, wide: usize) -> &[u8] {
         let start = (y * self.side as usize + x) * self.depth;
-        &self.pixels[start..start + self.depth]
+        &self.pixels[start..start + wide * self.depth]
     }
 
     /// Stores an image and says where. `None` means there is no room left. With `need` it grows

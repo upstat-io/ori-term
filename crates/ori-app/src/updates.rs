@@ -19,7 +19,7 @@ use crate::system;
 use folder::{ASKED, BESIDE, LOCK, NEWS, News, SEEN};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
 pub const SETTING: &str = "app.updates";
@@ -81,8 +81,7 @@ impl Own {
     }
 
     fn run(&self, words: &[&str]) -> Result<String, String> {
-        let mut command = Command::new(&self.setup);
-        ori_pty::as_before(&mut command);
+        let mut command = ori_pty::program(&self.setup);
         system::silence(&mut command);
         let done = command.args(words).stdin(Stdio::null()).output().map_err(|e| format!("{}: {e}", self.setup.display()))?;
         let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();

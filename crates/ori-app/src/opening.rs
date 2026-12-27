@@ -3,7 +3,8 @@
 //! kind is allowed, folders to the file manager, text to the person's editor, and any
 //! other file is only shown in its folder. No shell sees any of it.
 
-use crate::{drivers, system};
+pub use crate::system::{Token, set_off as start, set_off_and as start_and};
+use crate::system;
 use crate::choice::words;
 use crate::app::{App, Signal};
 use crate::commands::{act, Declared, Outcome};
@@ -25,7 +26,6 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial};
 
 /// Held to go where something leads, whoever takes the pointer.
@@ -124,7 +124,7 @@ impl Over {
 #[derive(Debug)]
 pub enum News {
     /// Of the ways to read what is at a place, the first that is a file.
-    Over(ContentId, Place, Option<(Link, PathBuf)>),
+    Over(ContentId, Place, Option<Box<(Link, PathBuf)>>),
     /// What there is to do with a file that was clicked.
     Open(WindowId, Result<(PathBuf, Reading, What), String>),
 }
@@ -232,44 +232,6 @@ fn what(path: &Path) -> std::io::Result<What> {
     Ok(if start.contains(&0) { What::Other } else { What::Text })
 }
 
-/// What the desktop gave for a click, with which another program may come before us.
-pub type Token = Option<String>;
-
-/// Where a program finds its token, on Wayland and on X11.
-const TOKENS: [&str; 2] = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
-
-/// Starts a program that lives on without us. What it was given is told if it fails.
-pub fn start(words: Vec<String>, token: Token, failed: impl FnOnce(String) + Send + 'static) -> Result<()> {
-    start_and(words, token, |problem| {
-        if let Some(problem) = problem {
-            failed(problem);
-        }
-    })
-}
-
-/// The same, and tells when it has ended, with what was wrong if anything.
-pub fn start_and(words: Vec<String>, token: Token, ended: impl FnOnce(Option<String>) + Send + 'static) -> Result<()> {
-    let (name, rest) = words.split_first().context("Cannot open this link: no program is set to open it")?;
-    let mut command = Command::new(name);
-    command.args(rest).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    ori_pty::as_before(&mut command);
-    // Ours is used up, and it is for us alone which drivers we load.
-    for name in TOKENS.into_iter().chain(drivers::chosen()) {
-        command.env_remove(name);
-    }
-    if let Some(token) = token {
-        command.envs(TOKENS.map(|name| (name, token.as_str())));
-    }
-    let mut child = command.spawn().with_context(|| format!("Could not start program \"{name}\""))?;
-    let name = name.clone();
-    // Waited for, or it would stay in the list of processes for as long as we run.
-    std::thread::Builder::new().name("opened".into()).spawn(move || {
-        let failed = child.wait().ok().filter(|code| !code.success());
-        ended(failed.map(|code| format!("Could not open the link: {name} failed (error code {code})")));
-    })?;
-    Ok(())
-}
-
 /// What is known of links while the pointer moves.
 #[derive(Default)]
 pub struct Links {
@@ -345,7 +307,7 @@ impl App {
         if !readings.is_empty() {
             let (base, proxy) = (console.whereabouts(), self.proxy.clone());
             // A disk may sleep, or be on a network that hangs.
-            let look = move || drop(proxy.send_event(Signal::Link(News::Over(content, here, found(readings, base.as_deref())))));
+            let look = move || drop(proxy.send_event(Signal::Link(News::Over(content, here, found(readings, base.as_deref()).map(Box::new)))));
             let _ = std::thread::Builder::new().name("look".into()).spawn(look);
         }
     }
@@ -485,7 +447,8 @@ impl App {
             News::Over(content, here, found) => {
                 // The pointer may be elsewhere by now.
                 let Some((_, _, ready)) = self.links.pointed.filter(|p| (p.0, p.1) == (content, here)) else { return };
-                let (Some((link, file)), Some(console)) = (found, self.consoles.get_mut(&content)) else { return };
+                let (Some(found), Some(console)) = (found, self.consoles.get_mut(&content)) else { return };
+                let (link, file) = *found;
                 let rules = &self.settings.now.links;
                 let over = console.pane.with(|t| Over::new(link, Some(file), ready, rules, console.pane.first_line(t), t.grid()));
                 console.pane.over = Some(over);

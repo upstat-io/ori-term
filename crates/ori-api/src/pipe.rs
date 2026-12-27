@@ -5,6 +5,8 @@ use std::io::{Read, Result, Write};
 use std::path::Path;
 
 #[cfg(unix)]
+use ori_pty::peer::Spare;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(windows)]
 use ori_pty::windows::pipe::{Line as Stream, Listener};
@@ -12,6 +14,8 @@ use ori_pty::windows::pipe::{Line as Stream, Listener};
 /// Where others come to.
 pub struct Door {
     listener: Listener,
+    #[cfg(unix)]
+    spare: Spare,
     /// Never set: whoever closes the door comes in once more.
     #[cfg(windows)]
     woken: ori_pty::windows::Event,
@@ -29,7 +33,7 @@ impl Door {
         }
         // One whose process had this number before and was killed.
         super::clear(path);
-        Ok(Self { listener: Listener::bind(path)? })
+        Ok(Self { listener: Listener::bind(path)?, spare: Spare::new() })
     }
 
     /// Fails if somebody listens there already.
@@ -38,10 +42,11 @@ impl Door {
         Ok(Self { listener: Listener::bind(&path.to_string_lossy())?, woken: ori_pty::windows::Event::new()? })
     }
 
-    /// Waits for the next. None if they are gone again.
+    /// Waits for the next. None if they are gone again, or were turned away as no more files can
+    /// be open.
     pub fn next(&self) -> Option<Line> {
         #[cfg(unix)]
-        let came = self.listener.accept().ok().map(|(stream, _)| stream);
+        let came = self.spare.accept(&self.listener).ok();
         #[cfg(windows)]
         let came = self.listener.next(&self.woken).ok().flatten();
         came.map(Line)

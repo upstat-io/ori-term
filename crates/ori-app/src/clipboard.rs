@@ -16,8 +16,6 @@ use std::time::{Duration, Instant};
 /// after it, so they wait.
 const PATIENCE: Duration = Duration::from_secs(1);
 const TEXT: &str = "text/plain";
-/// The most that is read from the clipboard at once, on every system.
-pub const MOST: usize = 64 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Which {

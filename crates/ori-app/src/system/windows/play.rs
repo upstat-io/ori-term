@@ -1,6 +1,6 @@
 //! Sounds on Windows, which plays waves by itself. Nothing of ours holds a device open.
 
-use crate::sounding::{Sound, wave};
+use crate::system::{Sound, wave};
 use anyhow::{Result, ensure};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;

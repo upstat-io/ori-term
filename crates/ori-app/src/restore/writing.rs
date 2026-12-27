@@ -3,7 +3,7 @@
 //! after a disk was full for a while.
 
 use super::{forget, texts};
-use ori_config::file::{How, replace};
+use ori_config::file::{How, folder, replace};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -34,8 +34,11 @@ impl Page {
         self
     }
 
+    /// If all that the app keeps was taken away while it ran, nothing is written and all is well.
     fn write(&self, path: &Path) -> std::io::Result<()> {
-        path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+        if !path.parent().map_or(Ok(true), folder)? {
+            return Ok(());
+        }
         texts::write(path, &self.fresh, &self.named)?;
         // Once the files of others are gone, a power cut must not find this one empty.
         replace(path, self.text.as_bytes(), How { private: true, synced: !self.old.is_empty() })?;
@@ -145,6 +148,10 @@ impl Writing {
     /// Waits until a try has failed. The next follows soon.
     pub fn failed(&self) {
         drop(self.desk.1.wait_while(lock(&self.desk.0), |d| !d.failing).unwrap());
+    }
+
+    pub fn fails(&self) -> bool {
+        lock(&self.desk.0).failing
     }
 
     pub fn hurry(&mut self) {

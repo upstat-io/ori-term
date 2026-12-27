@@ -14,7 +14,7 @@ ori.state = {}
 ---@param spec { id: string, title?: string, category?: string, arguments?: { name: string, kind: string|table, default?: any, help?: string }[], run: fun(arguments: table): any }
 function ori.command(spec) end
 
----Adds a plugin setting to the settings window.
+---Defines a plugin setting and adds it to the settings screen.
 ---`page` sets where the setting appears, using a page and heading ID such as `colors/scheme`. A
 ---name that does not match an existing ID creates a new page or heading.
 ---`unit` sets the unit shown after a number. `options` sets the name and help text for each

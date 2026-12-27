@@ -61,6 +61,7 @@ pub fn rights() -> Kind {
 /// Rights as the person reads them before granting any.
 pub fn told<'a>(rights: impl IntoIterator<Item = &'a Right>) -> String {
     let one = |right: &Right| match right {
+        Right::Files => "files (read, create, and change your files)".into(),
         Right::Input => "input (can type for you, even at a password prompt)".into(),
         other => json!(other).as_str().unwrap_or_default().to_string(),
     };

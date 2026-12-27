@@ -499,7 +499,7 @@ impl App {
             return;
         }
         let proxy = &self.proxy;
-        if let Some(carrier) = self.carrying.carrier.get_or_insert_with(|| Carrier::new(&event_loop.owned_display_handle(), proxy.clone())) {
+        if let Some(carrier) = self.carrying.carrier.get_or_insert_with(|| Carrier::new(&event_loop.owned_display_handle(), crate::app::system_tells(proxy))) {
             carrier.listen();
         }
     }
@@ -513,7 +513,7 @@ impl App {
             return;
         }
         let proxy = &self.proxy;
-        if let Some(carrier) = self.carrying.carrier.get_or_insert_with(|| Carrier::new(&event_loop.owned_display_handle(), proxy.clone())) {
+        if let Some(carrier) = self.carrying.carrier.get_or_insert_with(|| Carrier::new(&event_loop.owned_display_handle(), crate::app::system_tells(proxy))) {
             carrier.heed(wanted);
         }
     }
@@ -524,7 +524,7 @@ impl App {
         if !wanted && self.carrying.carrier.is_none() {
             return;
         }
-        if let Some(carrier) = self.carrying.carrier.get_or_insert_with(|| Carrier::new(&*window.handle, proxy.clone())) {
+        if let Some(carrier) = self.carrying.carrier.get_or_insert_with(|| Carrier::new(&*window.handle, crate::app::system_tells(proxy))) {
             carrier.heed_keys(wanted);
         }
     }

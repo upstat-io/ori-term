@@ -203,13 +203,13 @@ impl<H> Reader<'_, H> {
         let place = || parent.key(key).and_then(|k| k.span()).or_else(|| item.span());
         if let Some((_, setting)) = self.registry.settings().find(|(_, s)| s.id == id) {
             if setting.scope == SettingScope::Hand {
-                return self.problem(place(), format!("Setting `{id}` is ignored in the settings file for safety. Change it in the settings window instead."));
+                return self.problem(place(), format!("The setting {id} is ignored in the settings file for safety. Change it on the settings screen."));
             }
             if profile.is_some() && setting.scope == SettingScope::Global {
                 return self.problem(place(), format!("Setting `{id}` cannot be set per profile. Move it out of the profile."));
             }
             let mut value = json(item);
-            match setting.kind.check(&mut value) {
+            match setting.check(&mut value) {
                 Ok(()) => match (layer.get_mut(id), value) {
                     // Keys of the person's own stand beside those of a file that was taken in.
                     (Some(Value::Object(there)), Value::Object(more)) if matches!(setting.kind, Kind::Map { .. }) => there.extend(more),

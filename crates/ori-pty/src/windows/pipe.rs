@@ -6,7 +6,9 @@ use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::Shutdown;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     ERROR_IO_PENDING, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, LocalFree, WAIT_OBJECT_0,
@@ -163,9 +165,9 @@ fn instance(name: &[u16], rights: &Rights, access: u32, most: u32) -> Result<Own
     owned(unsafe { CreateNamedPipeW(name.as_ptr(), access | FILE_FLAG_OVERLAPPED, PIPE_REJECT_REMOTE_CLIENTS, most, ROOM, ROOM, 0, &attributes) })
 }
 
-/// Begins something that takes time, and waits for its end or for `over`. How many bytes it
-/// moved, or nothing if it was given up before it moved any.
-pub(super) fn moved(file: &OwnedHandle, done: &Event, over: &Event, begin: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32) -> Result<Option<usize>> {
+/// Begins something that takes time, and waits for its end or for `over`, or so many milliseconds.
+/// How many bytes it moved, or nothing if it was given up before it moved any.
+pub(super) fn moved(file: &OwnedHandle, done: &Event, over: &Event, most: u32, begin: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32) -> Result<Option<usize>> {
     let file = file.as_raw_handle();
     // SAFETY: numbers and a pointer, for which zeros are valid.
     let mut state: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -181,7 +183,7 @@ pub(super) fn moved(file: &OwnedHandle, done: &Event, over: &Event, begin: impl 
     }
     let both = [done.raw(), over.raw()];
     // SAFETY: both are open.
-    if unsafe { WaitForMultipleObjects(2, both.as_ptr(), 0, INFINITE) } != WAIT_OBJECT_0 {
+    if unsafe { WaitForMultipleObjects(2, both.as_ptr(), 0, most) } != WAIT_OBJECT_0 {
         // SAFETY: it was begun above. If it has ended by now, that changes nothing.
         unsafe { CancelIoEx(file, &state) };
     }
@@ -202,7 +204,7 @@ fn is_end(why: &Error) -> bool {
 pub(super) fn read(file: &OwnedHandle, done: &Event, over: &Event, into: &mut [u8]) -> Result<Option<usize>> {
     let (at, length) = (into.as_mut_ptr(), u32::try_from(into.len()).unwrap_or(u32::MAX));
     // SAFETY: there is room for so many, and `moved` returns only once the system is done with it.
-    match moved(file, done, over, |file, state| unsafe { ReadFile(file, at, length, null_mut(), state) }) {
+    match moved(file, done, over, INFINITE, |file, state| unsafe { ReadFile(file, at, length, null_mut(), state) }) {
         Err(why) if is_end(&why) => Ok(Some(0)),
         other => other,
     }
@@ -219,13 +221,15 @@ struct Shared {
     /// Until it is shut.
     pipe: RwLock<Option<OwnedHandle>>,
     over: Event,
+    /// So many milliseconds a write waits for the other side to take something.
+    most: AtomicU32,
     /// The process that listened, for the one that came.
     server: Option<OwnedHandle>,
 }
 
 impl Line {
     fn new(pipe: OwnedHandle, server: Option<OwnedHandle>) -> Result<Self> {
-        let shared = Shared { pipe: RwLock::new(Some(pipe)), over: Event::new()?, server };
+        let shared = Shared { pipe: RwLock::new(Some(pipe)), over: Event::new()?, most: AtomicU32::new(INFINITE), server };
         Ok(Self { shared: Arc::new(shared), reading: Event::new()?, writing: Event::new()? })
     }
 
@@ -273,6 +277,14 @@ impl Line {
 
     pub fn try_clone(&self) -> Result<Self> {
         Ok(Self { shared: self.shared.clone(), reading: Event::new()?, writing: Event::new()? })
+    }
+
+    /// Has a write fail once the other side has taken nothing for so long, as with the sockets of
+    /// other systems. Without one it waits.
+    pub fn set_write_timeout(&self, most: Option<Duration>) -> Result<()> {
+        let most = most.map_or(INFINITE, |m| u32::try_from(m.as_millis()).unwrap_or(INFINITE));
+        self.shared.most.store(most, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Ends it for both sides, and for whoever reads or writes here.
@@ -328,10 +340,13 @@ impl Write for &Line {
     fn write(&mut self, bytes: &[u8]) -> Result<usize> {
         let pipe = self.shared.pipe.read().unwrap_or_else(PoisonError::into_inner);
         let pipe = pipe.as_ref().filter(|_| !self.shared.over.is_set()).ok_or(ErrorKind::BrokenPipe)?;
-        let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        let most = self.shared.most.load(Ordering::Relaxed);
+        // The system says nothing of a part that was taken, so with a limit it is given no more at
+        // once than it keeps. That way only one who takes nothing at all is given up.
+        let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX).min(if most == INFINITE { u32::MAX } else { ROOM });
         // SAFETY: there are so many, and `moved` returns only once the system is done with them.
-        let written = moved(pipe, &self.writing, &self.shared.over, |file, state| unsafe { WriteFile(file, bytes.as_ptr(), length, null_mut(), state) })?;
-        written.ok_or_else(|| ErrorKind::BrokenPipe.into())
+        let written = moved(pipe, &self.writing, &self.shared.over, most, |file, state| unsafe { WriteFile(file, bytes.as_ptr(), length, null_mut(), state) })?;
+        written.ok_or_else(|| if self.shared.over.is_set() { ErrorKind::BrokenPipe } else { ErrorKind::TimedOut }.into())
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -364,7 +379,7 @@ impl Listener {
     pub fn next(&self, woken: &Event) -> Result<Option<Line>> {
         let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the pipe is open, and `moved` returns only once the system is done with the state.
-        match moved(&free, &self.came, woken, |pipe, state| unsafe { ConnectNamedPipe(pipe, state) }) {
+        match moved(&free, &self.came, woken, INFINITE, |pipe, state| unsafe { ConnectNamedPipe(pipe, state) }) {
             Ok(Some(_)) => {
                 if let Ok(next) = instance(&self.name, &self.rights, PIPE_ACCESS_DUPLEX, PIPE_UNLIMITED_INSTANCES) {
                     return Line::new(std::mem::replace(&mut free, next), None).map(Some);
@@ -394,7 +409,7 @@ pub fn is_there(name: &str) -> bool {
 /// A pipe of this process alone. Its first end can be read by several processes, one after the
 /// other, and a read that waits in one does not hold up the rest.
 pub(super) fn pair() -> Result<[OwnedHandle; 2]> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static LAST: AtomicU64 = AtomicU64::new(0);
     let name = wide(format!(r"\\.\pipe\ori-output-{}-{}", std::process::id(), LAST.fetch_add(1, Ordering::Relaxed)));
     let ours = instance(&name, &Rights::new()?, PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE, 1)?;
@@ -495,6 +510,21 @@ mod tests {
         assert!(Who { level: 0x2000, ..own.clone() }.is_ordinary(&own));
         assert!(!Who { level: LOW, ..own.clone() }.is_ordinary(&own));
         assert!(!Who { user: "S-1-5-21-2".into(), ..own.clone() }.is_ordinary(&own));
+    }
+
+    #[test]
+    fn one_who_reads_nothing_is_given_up_and_the_line_stays() {
+        let name = name("full");
+        let listener = Listener::bind(&name).unwrap();
+        let mut here = &Line::connect(&name).unwrap();
+        let there = listener.next(&Event::new().unwrap()).unwrap().unwrap();
+        here.set_write_timeout(Some(Duration::from_millis(1))).unwrap();
+        let much = vec![7; 4 * ROOM as usize];
+        assert_eq!(here.write_all(&much).unwrap_err().kind(), ErrorKind::TimedOut);
+        // What was taken is there, and the other side can still speak.
+        (&there).read_exact(&mut [0; ROOM as usize]).unwrap();
+        (&there).write_all(b"x").unwrap();
+        here.read_exact(&mut [0]).unwrap();
     }
 
     #[test]

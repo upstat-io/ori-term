@@ -10,6 +10,8 @@ use std::sync::Mutex;
 
 const SETUP: &str = env!("CARGO_BIN_EXE_ori-setup");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// A part of the question that is asked once.
+const ASKED: &str = "default terminal?";
 const ENTRY: &str = "[Desktop Entry]\nName=Ori Term\nTryExec=ori-term\nExec=ori-term\n";
 
 /// Held while a program is written and while one is started: a process that another test begins
@@ -157,6 +159,102 @@ fn what_it_installs_it_takes_away_again() {
     // The one that stays takes it away, without the file that was downloaded.
     good(&home.run(&home.at(".local/lib/ori-term/current/ori-setup"), &["--remove", "--quiet"]));
     assert_eq!(home.all(), before, "nothing of ours is left, and nothing else is gone");
+}
+
+const SETUP_THERE: &str = ".local/lib/ori-term/current/ori-setup";
+const CHOSEN: &str = ".config/xfce4/helpers.rc";
+
+/// On a desktop that keeps its choice in a plain file, so that no program of a desktop is needed.
+fn on_xfce(home: &Home, program: &Path, words: &[&str]) -> Output {
+    start(home.command(program, words).env("XDG_CURRENT_DESKTOP", "XFCE").stdout(Stdio::piped()).stderr(Stdio::piped())).wait_with_output().unwrap()
+}
+
+/// With a terminal, where these answers are typed.
+fn typed(home: &Home, program: &Path, desktop: &str, answers: &str) -> String {
+    let mut command = home.command(Path::new("script"), &["-qec", &format!("'{}'", program.display()), "/dev/null"]);
+    let mut runs = start(command.env("XDG_CURRENT_DESKTOP", desktop).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
+    runs.stdin.take().unwrap().write_all(answers.as_bytes()).unwrap();
+    good(&runs.wait_with_output().unwrap())
+}
+
+#[test]
+fn a_desktop_has_its_terminal_back_when_the_app_goes() {
+    for chosen in [None, Some("# mine\nWebBrowser=firefox\nTerminalEmulator=xterm\n")] {
+        let home = Home::new(if chosen.is_some() { "default back" } else { "default none" });
+        if let Some(text) = chosen {
+            fs::create_dir_all(home.at(".config/xfce4")).unwrap();
+            fs::write(home.at(CHOSEN), text).unwrap();
+        }
+        let before = home.all();
+        good(&on_xfce(&home, &home.pack("a", &app("a")), &["--quiet"]));
+        assert_eq!(fs::read_to_string(home.at(CHOSEN)).ok().as_deref(), chosen, "nobody was asked");
+        assert!(home.at(".local/share/xfce4/helpers/ori-term.desktop").is_file(), "it can be chosen there");
+
+        good(&on_xfce(&home, &home.at(SETUP_THERE), &["--default"]));
+        good(&home.run(&home.pack("b", &app("b")), &["--quiet"]));
+        assert!(fs::read_to_string(home.at(CHOSEN)).unwrap().contains("TerminalEmulator=ori-term\n"), "an update leaves it");
+        good(&home.run(&home.at(SETUP_THERE), &["--quiet", "--remove"]));
+        assert_eq!((home.all(), fs::read_to_string(home.at(CHOSEN)).ok().as_deref()), (before, chosen));
+    }
+}
+
+#[test]
+fn a_terminal_that_was_chosen_since_stays() {
+    let home = Home::new("default since");
+    good(&on_xfce(&home, &home.pack("a", &app("a")), &["--quiet"]));
+    good(&on_xfce(&home, &home.at(SETUP_THERE), &["--default"]));
+    fs::write(home.at(CHOSEN), "TerminalEmulator=kitty\n").unwrap();
+    good(&on_xfce(&home, &home.at(SETUP_THERE), &["--no-default"]));
+    good(&home.run(&home.at(SETUP_THERE), &["--quiet", "--remove"]));
+    assert_eq!(fs::read_to_string(home.at(CHOSEN)).unwrap(), "TerminalEmulator=kitty\n");
+}
+
+#[test]
+fn a_first_installation_asks_and_no_other_does() {
+    let home = Home::new("default asked");
+    let pack = home.pack("a", &app("a"));
+    let chosen = || fs::read_to_string(home.at(CHOSEN)).ok();
+    let asks = |said: &str| said.contains(ASKED);
+    assert!(!asks(&typed(&home, &pack, "", "y\nn\n")), "there is no desktop to ask about");
+    good(&home.run(&pack, &["--quiet", "--remove"]));
+
+    assert!(asks(&typed(&home, &pack, "XFCE", "y\nn\nn\n")));
+    assert_eq!(chosen(), None);
+    good(&home.run(&pack, &["--quiet", "--remove"]));
+
+    assert!(asks(&typed(&home, &pack, "XFCE", "y\n\nn\n")));
+    assert_eq!(chosen().as_deref(), Some("TerminalEmulator=ori-term\n"), "Enter means yes");
+    good(&on_xfce(&home, &home.at(SETUP_THERE), &["--no-default"]));
+    assert!(!asks(&typed(&home, &pack, "XFCE", "y\n")), "an update asks nothing");
+    assert_eq!(chosen(), None);
+}
+
+/// A version that knows nothing of the choice cannot put it back when it is removed.
+#[test]
+fn an_older_version_leaves_no_desktop_without_a_terminal() {
+    let home = Home::new("default older");
+    let there = home.at(".local/lib/ori-term");
+    fs::create_dir_all(home.at(".config/xfce4")).unwrap();
+    fs::write(home.at(CHOSEN), "TerminalEmulator=xterm\n").unwrap();
+    good(&home.run(&home.pack("a", &app("a")), &["--quiet"]));
+    good(&home.run(&home.pack("b", &app("b")), &["--quiet"]));
+    good(&on_xfce(&home, &home.at(SETUP_THERE), &["--default"]));
+
+    // One that is put over ours takes away what it does not bring, and lists only the rest.
+    let list = fs::read_to_string(there.join("installed")).unwrap();
+    let known: String = list.lines().filter(|l| !l.contains("xfce4")).map(|l| format!("{l}\n")).collect();
+    assert_ne!(known, list);
+    fs::write(there.join("installed"), known).unwrap();
+    fs::remove_file(home.at(".local/share/xfce4/helpers/ori-term.desktop")).unwrap();
+    good(&home.run(&home.pack("c", &app("c")), &["--quiet"]));
+    good(&on_xfce(&home, &home.at(SETUP_THERE), &["--no-default"]));
+    assert_eq!(fs::read_to_string(home.at(CHOSEN)).unwrap(), "TerminalEmulator=xterm\n", "it is still known");
+
+    good(&on_xfce(&home, &home.at(SETUP_THERE), &["--default"]));
+    let before = fs::canonicalize(there.join("before")).unwrap();
+    fs::remove_dir_all(before.join("share/xfce4")).unwrap();
+    good(&home.run(&home.at(SETUP_THERE), &["--back"]));
+    assert_eq!(fs::read_to_string(home.at(CHOSEN)).unwrap(), "TerminalEmulator=xterm\n", "who goes back to it gets the earlier one first");
 }
 
 #[test]

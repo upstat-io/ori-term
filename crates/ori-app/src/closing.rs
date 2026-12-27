@@ -27,7 +27,7 @@ const MOST: usize = 20;
 
 /// Said instead of a restart. The first is for a pane whose program has ended.
 pub const STUCK: &str = "Could not start the program again: {why}. Press Enter to try again or Ctrl+D to close the pane.";
-const OF_TMUX: &str = "Cannot restart this pane because it belongs to a tmux session. Restart it in tmux instead.";
+const OF_TMUX: &str = "Could not restart this pane because it belongs to a tmux session. Restart it from inside tmux.";
 const GOES_ON: &str = "Could not restart this pane: {why}. The current program is still running.";
 
 /// One closing that can be taken back.

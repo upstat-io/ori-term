@@ -44,10 +44,17 @@ fn rows(named: &[String], find: impl Fn(&str) -> Option<Vec<(String, Values)>>, 
     (items, wrong)
 }
 
-/// The ways of a command, those too that are left out of the palette.
+/// The ways of a command, those too that are left out of the palette. Of one with names for
+/// some values it is what it does untold: whoever wrote its id alone wants one row, not all.
 fn all_ways(command: &Command<Handler>) -> Vec<(String, Values)> {
-    let ways = ways(command);
-    if ways.is_empty() && command.arguments.0.is_empty() { vec![(command.title.clone(), Values::new())] } else { ways }
+    let mut ways = ways(command);
+    if ways.is_empty() && command.arguments.0.is_empty() {
+        return vec![(command.title.clone(), Values::new())];
+    }
+    if let Some(field) = command.arguments.0.iter().find(|f| !f.values.is_empty()) {
+        ways.retain(|(_, given)| given.get(&field.name).is_none_or(|v| field.default.as_ref() == Some(v)));
+    }
+    ways
 }
 
 impl App {
@@ -148,6 +155,19 @@ mod tests {
             let (items, said) = rows(&["edit.paste", wrong]);
             assert!(items.len() == 1 && said.unwrap().contains(wrong), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_command_with_a_number_is_one_row_that_does_what_it_does_untold() {
+        let registry = crate::commands::registry();
+        let rows = |name: &str| all_ways(registry.command(name).unwrap());
+        for (_, command) in registry.commands().filter(|(_, c)| c.arguments.0.iter().any(|f| !f.values.is_empty())) {
+            let [(_, given)] = &rows(&command.id)[..] else { panic!("{} is not one row", command.id) };
+            let meant = |given: &Values| crate::overlay::meant(&registry, &command.id, given);
+            assert_eq!(meant(given), meant(&Values::new()), "{}", command.id);
+        }
+        assert_eq!(rows("tab.go")[0].0, "Switch to next tab");
+        assert_eq!(rows("pane.split").len(), 4);
     }
 
     #[test]

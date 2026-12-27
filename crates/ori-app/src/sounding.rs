@@ -1,5 +1,6 @@
 //! What is heard, and when: one sound at a time. Who plays it is the system's.
 
+pub use crate::system::{RATE, Sound};
 use crate::app::App;
 use crate::settings::Bell;
 use crate::system;
@@ -10,8 +11,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Enough for tones up to C8, and little to hand over.
-pub const RATE: u32 = 22_050;
 /// Of one tune, however long it is: programs that never end one must not fill the memory.
 const LONGEST: usize = 60 * RATE as usize;
 /// A tone that starts or stops at once clicks.
@@ -22,13 +21,6 @@ const WAITING: usize = 4096;
 
 /// Nothing says how long the desktop's own bell is, and each is a call to another program.
 const RINGS: Duration = Duration::from_millis(200);
-
-#[derive(Debug, PartialEq)]
-pub enum Sound {
-    File(PathBuf),
-    /// One channel, of [`RATE`].
-    Samples(Vec<i16>),
-}
 
 /// Nothing runs and no device is open while it is silent.
 #[derive(Clone, Default)]
@@ -110,18 +102,6 @@ fn more(line: &Mutex<Option<Vec<Note>>>) -> Option<Sound> {
     let notes = waiting.take().filter(|n| !n.is_empty())?;
     *waiting = Some(Vec::new());
     Some(Sound::Samples(samples(&notes)))
-}
-
-/// As a file, for systems that play nothing else.
-#[cfg(any(test, not(target_os = "linux")))]
-pub fn wave(samples: &[i16]) -> Vec<u8> {
-    let long = 2 * samples.len() as u32;
-    let mut out = [b"RIFF", &(36 + long).to_le_bytes()[..], b"WAVEfmt ", &16u32.to_le_bytes(), &1u16.to_le_bytes(), &1u16.to_le_bytes()].concat();
-    out.extend([RATE.to_le_bytes(), (2 * RATE).to_le_bytes()].concat());
-    out.extend([2u16.to_le_bytes(), 16u16.to_le_bytes()].concat());
-    out.extend([&b"data"[..], &long.to_le_bytes()].concat());
-    out.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
-    out
 }
 
 /// One channel of 16 bits.
@@ -230,14 +210,6 @@ mod tests {
         assert!((878..=880).contains(&rises), "{rises} in two seconds");
         let jump = all.windows(2).map(|w| (w[1] as i32 - w[0] as i32).abs()).max().unwrap();
         assert!(jump < 1000 && all[0] == 0 && all[all.len() - 1] == 0, "{jump}");
-    }
-
-    #[test]
-    fn a_wave_is_as_long_as_it_says() {
-        let wave = wave(&[1, -2]);
-        let number = |at: usize| u32::from_le_bytes(wave[at..at + 4].try_into().unwrap()) as usize;
-        assert_eq!((wave.len(), number(4), number(24), number(40)), (48, 40, RATE as usize, 4));
-        assert_eq!((&wave[36..40], &wave[44..]), (&b"data"[..], &[1, 0, 254, 255][..]));
     }
 
     #[test]

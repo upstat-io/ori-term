@@ -213,10 +213,8 @@ impl Known {
                 let _ = writeln!(text, "{kind}\t{}\t{name}", style.index());
             }
         }
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        // Whoever reads it sees all of it or none.
+        // The folder is for whoever named it to make: if it is gone, it was taken away on purpose.
+        // Whoever reads the file sees all of it or none.
         let half = path.with_extension(std::process::id().to_string());
         std::fs::write(&half, text)?;
         std::fs::rename(&half, path)

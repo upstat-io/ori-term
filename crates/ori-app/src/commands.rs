@@ -9,7 +9,7 @@ use crate::timers::Timer;
 use ori_core::{Command, Effect, Event, Kind, Owner, Registry, Right, Schema, Setting, Values};
 use ori_mux::WindowId;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Fullscreen;
 
@@ -49,11 +49,13 @@ pub struct Traits {
     pub unlisted: bool,
     /// It needs no window.
     pub anywhere: bool,
+    /// Its answer has passwords in it that are left out for those who may not start programs.
+    pub leaves_out: bool,
 }
 
 impl Default for Traits {
     fn default() -> Self {
-        Self { rights: &[], further: |_| None, guard: |_, _| Ok(()), ends: None, keeps_overlay: false, unlisted: false, anywhere: false }
+        Self { rights: &[], further: |_| None, guard: |_, _| Ok(()), ends: None, keeps_overlay: false, unlisted: false, anywhere: false, leaves_out: false }
     }
 }
 
@@ -102,6 +104,10 @@ impl Declared {
 
     pub fn anywhere(self) -> Self {
         self.with(|t| t.anywhere = true)
+    }
+
+    pub fn leaves_out(self) -> Self {
+        self.with(|t| t.leaves_out = true)
     }
 }
 
@@ -153,9 +159,9 @@ fn scroll(app: &mut App, at: usize, lines: i64) -> anyhow::Result<Outcome> {
 /// What belongs to no other part: the text, the view and the window itself.
 pub fn commands() -> Vec<Declared> {
     let none = Schema::default;
-    let lines = || Schema::default().with_default("lines", Kind::Integer { min: -100_000, max: 100_000 }, 1, "Number of lines to scroll down. Negative values scroll up.");
-    let pages = || Schema::default().with_default("pages", Kind::Integer { min: -10_000, max: 10_000 }, 1, "Number of screenfuls to scroll down. Negative values scroll up.");
-    let points = || Schema::default().with_default("by", Kind::Number { min: -100.0, max: 100.0 }, 1.0, "Amount to add to the font size. Decimal numbers are allowed, and a negative number makes it smaller.");
+    let lines = || Schema::default().with_default("lines", Kind::Integer { min: -100_000, max: 100_000 }, 1, "Number of lines to scroll down. Negative values scroll up.").named_for([("Scroll up one line", json!(-1)), ("Scroll down one line", json!(1))]);
+    let pages = || Schema::default().with_default("pages", Kind::Integer { min: -10_000, max: 10_000 }, 1, "Number of screenfuls to scroll down. Negative values scroll up.").named_for([("Scroll up one page", json!(-1)), ("Scroll down one page", json!(1))]);
+    let points = || Schema::default().with_default("by", Kind::Number { min: -100.0, max: 100.0 }, 1.0, "Amount to add to the font size. Decimal numbers are allowed, and a negative number makes it smaller.").named_for([("Increase font size", json!(1.0)), ("Decrease font size", json!(-1.0))]);
     vec![
         act("edit.copy", "Copy", "Edit", Effect::Arranges, none(), |app, _, at, _| {
             if app.copy_over(at) || app.copy_find(at) {
@@ -195,16 +201,16 @@ pub fn commands() -> Vec<Declared> {
             }
             Ok(Outcome::DONE)
         }).needs(&[Right::Input]).needs_for(|given| given.get("text").is_none_or(Value::is_null).then_some(Right::Clipboard)).keeps_overlay(),
-        act("view.scroll_lines", "Scroll down one line", "View", Effect::Arranges, lines(), |app, _, at, given| {
+        act("view.scroll_lines", "Scroll by lines", "View", Effect::Arranges, lines(), |app, _, at, given| {
             scroll(app, at, given["lines"].as_i64().unwrap_or(0))
         }),
-        act("view.scroll_pages", "Scroll down one page", "View", Effect::Arranges, pages(), |app, _, at, given| {
+        act("view.scroll_pages", "Scroll by pages", "View", Effect::Arranges, pages(), |app, _, at, given| {
             let rows = app.console(at, &Values::new())?.size().1 as i64;
             scroll(app, at, given["pages"].as_i64().unwrap_or(0) * rows)
         }),
         act("view.scroll_top", "Scroll to top", "View", Effect::Arranges, none(), |app, _, at, _| scroll(app, at, i64::MIN)),
         act("view.scroll_bottom", "Scroll to bottom", "View", Effect::Arranges, none(), |app, _, at, _| scroll(app, at, i64::MAX)),
-        act("view.font_size", "Increase font size", "View", Effect::Arranges, points(), |app, _, at, given| {
+        act("view.font_size", "Adjust font size", "View", Effect::Arranges, points(), |app, _, at, given| {
             let size = app.windows[at].font_size + given["by"].as_f64().unwrap_or(0.0) as f32;
             app.set_font_size(at, size)?;
             Ok(Outcome::DONE)
@@ -213,12 +219,12 @@ pub fn commands() -> Vec<Declared> {
             app.set_font_size(at, app.settings.now.text_size)?;
             Ok(Outcome::DONE)
         }),
-        act("window.fullscreen", "Toggle fullscreen", "Windows", Effect::Arranges, none(), |app, _, at, _| {
+        act("window.fullscreen", "Enter or exit full screen", "Windows", Effect::Arranges, none(), |app, _, at, _| {
             let handle = &app.windows[at].handle;
             handle.set_fullscreen(if handle.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) });
             Ok(Outcome::DONE)
         }),
-        act("window.solid", "Turn solid window background on or off", "Windows", Effect::Arranges, none(), |app, _, at, _| {
+        act("window.solid", "Make this window opaque or restore opacity", "Windows", Effect::Arranges, none(), |app, _, at, _| {
             app.windows[at].solid ^= true;
             app.windows[at].follow_ground();
             Ok(Outcome::DONE)

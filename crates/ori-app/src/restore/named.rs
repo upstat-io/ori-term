@@ -229,7 +229,7 @@ pub fn commands() -> Vec<Declared> {
             };
             Ok(names(&folder).into_iter().map(one).collect::<Value>().into())
         }).unlisted(),
-        act("workspace.last", "Reopen previous windows and tabs", "Windows", Effect::Risks, Schema::default(), |app, event_loop, _, _| {
+        act("workspace.last", "Reopen previous windows, keeping current ones", "Windows", Effect::Risks, Schema::default(), |app, event_loop, _, _| {
             app.open_last(event_loop)?;
             Ok(Outcome::DONE)
         }).needs(&[Right::Processes]).anywhere(),

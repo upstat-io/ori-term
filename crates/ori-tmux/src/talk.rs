@@ -434,7 +434,7 @@ impl Talk {
                     }
                     return;
                 }
-                self.answered(&block, well, hear);
+                self.answered(block, well, hear);
             }
             return;
         }
@@ -521,7 +521,7 @@ impl Talk {
         self.asked.extend(asked);
     }
 
-    fn answered(&mut self, block: &Block, well: bool, hear: &mut impl Hear) {
+    fn answered(&mut self, block: Block, well: bool, hear: &mut impl Hear) {
         if !self.begun {
             // The first is for what started it. Whoever only prints a file does not get here.
             self.begun = true;
@@ -534,7 +534,7 @@ impl Talk {
             while self.asked.pop_front().is_some_and(|a| !a.1) {}
         }
         match ask {
-            Ask::Fill => self.filled(block, well, hear),
+            Ask::Fill => self.filled(block.text, well, hear),
             Ask::Version => {
                 let version = clean(&String::from_utf8_lossy(&block.text));
                 if well && !is_recent(&version) {
@@ -573,10 +573,10 @@ impl Talk {
         }
     }
 
-    fn filled(&mut self, block: &Block, well: bool, hear: &mut impl Hear) {
+    fn filled(&mut self, part: Vec<u8>, well: bool, hear: &mut impl Hear) {
         let Some(filling) = &mut self.filling else { return };
         if well {
-            filling.parts.push(block.text.clone());
+            filling.parts.push(part);
             if filling.parts.len() < pane::PARTS {
                 return;
             }

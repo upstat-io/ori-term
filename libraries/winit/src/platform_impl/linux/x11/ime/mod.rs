@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use self::callbacks::*;
 use self::context::ImeContext;
 pub use self::context::ImeContextCreationError;
-use self::inner::{close_im, ImeInner};
+use self::inner::ImeInner;
 use self::input_method::PotentialInputMethods;
 use self::watch::{Limit, Watch};
 use super::{ffi, util, XConnection, XError};
@@ -49,26 +49,20 @@ pub enum ImeRequest {
     Allow(ffi::Window, bool),
 }
 
-#[derive(Debug)]
-pub(crate) enum ImeCreationError {
-    // Boxed to prevent large error type
-    OpenFailure(Box<PotentialInputMethods>),
-    SetDestroyCallbackFailed(#[allow(dead_code)] XError),
-}
-
 pub(crate) struct Ime {
     xconn: Arc<XConnection>,
     // The actual meat of this struct is boxed away, since it needs to have a fixed location in
     // memory so we can pass a pointer to it around.
     inner: Box<ImeInner>,
+    /// Whether libX11 may take what `XMODIFIERS` names, as that is no other program.
+    asks: bool,
+    /// One that can't be opened is not tried again with every key.
+    was_opened: bool,
 }
 
 impl Ime {
-    pub fn new(
-        xconn: Arc<XConnection>,
-        event_sender: ImeEventSender,
-        waker: Ping,
-    ) -> Result<Self, ImeCreationError> {
+    /// Opens none yet: see `open`.
+    pub fn new(xconn: Arc<XConnection>, event_sender: ImeEventSender, waker: Ping) -> Self {
         let potential_input_methods = PotentialInputMethods::new(&xconn);
         let named = watch::named(std::env::var("XMODIFIERS").ok().as_deref());
         let asks = named.is_none();
@@ -79,7 +73,7 @@ impl Ime {
                 .ok()
         });
 
-        let mut inner = {
+        let inner = {
             let mut inner =
                 Box::new(ImeInner::new(xconn, potential_input_methods, event_sender, watch));
             let inner_ptr = Box::into_raw(inner);
@@ -91,33 +85,41 @@ impl Ime {
             inner
         };
 
-        let xconn = Arc::clone(&inner.xconn);
+        Ime { xconn: Arc::clone(&inner.xconn), inner, asks, was_opened: false }
+    }
 
-        // Another program joins once it has shown that it answers: see `join`.
-        let input_method = inner.potential_input_methods.open_im(&xconn, asks);
-
-        let is_fallback = input_method.is_fallback();
-        if let Some(input_method) = input_method.ok() {
-            inner.is_fallback = is_fallback;
-            unsafe {
-                let result = set_destroy_callback(&xconn, input_method.im, &inner)
-                    .map_err(ImeCreationError::SetDestroyCallbackFailed);
-                if result.is_err() {
-                    let _ = close_im(&xconn, input_method.im);
-                }
-                result?;
-            }
-            inner.im = Some(input_method);
-            Ok(Ime { xconn, inner })
-        } else {
-            Err(ImeCreationError::OpenFailure(Box::new(inner.potential_input_methods)))
+    /// Opens the first: another program if one has answered, or else what is built into libX11.
+    /// That reads the whole Compose file, so this waits until there is a picture or a key. False
+    /// if nothing was to be done.
+    pub fn open(&mut self) -> bool {
+        if self.was_opened {
+            return false;
         }
+        self.join();
+        if self.inner.is_destroyed && self.inner.watch.as_ref().is_some_and(Watch::has_answer) {
+            // It joins with the keyboard, and what is built in would have been read for nothing.
+            return false;
+        }
+        self.was_opened = true;
+        if self.inner.is_destroyed {
+            let inner: *mut ImeInner = &mut *self.inner;
+            // SAFETY: as in `join`.
+            if let Err(error) = unsafe { replace_im(inner, self.asks) } {
+                tracing::warn!("no input method was opened: {error:?}");
+            }
+        }
+        true
+    }
+
+    /// Whether another program is open as the input method.
+    fn has_program(&self) -> bool {
+        !self.inner.is_fallback && !self.inner.is_destroyed
     }
 
     /// While this is there, a call to the input method ends in time. None if no other program is
     /// asked.
     pub fn limit(&self) -> Option<Limit> {
-        self.inner.watch.as_ref().filter(|_| !self.inner.is_fallback).map(Watch::limit)
+        self.inner.watch.as_ref().filter(|_| self.has_program()).map(Watch::limit)
     }
 
     /// Opens the input method that has shown that it answers, if there is one.
@@ -128,7 +130,7 @@ impl Ime {
             return;
         }
         let Some(watch) = self.inner.watch.as_ref().filter(|watch| watch.answers()) else { return };
-        if !self.inner.is_fallback && !self.inner.is_destroyed {
+        if self.has_program() {
             return;
         }
         // Several may have answered, and each of them may stop answering.
@@ -140,29 +142,27 @@ impl Ime {
         // SAFETY: it is there, and nothing else uses it until this is done.
         let joined = unsafe { replace_im(inner, true) };
         drop(limit);
-        match joined {
+        if let Err(error) = &joined {
+            tracing::warn!("the input method was not opened: {error:?}");
+        }
+        // If none was open yet, what is built in was opened in its place.
+        if joined.is_ok() && self.has_program() {
+            if let Some(watch) = &self.inner.watch {
+                watch.has_one();
+            }
             // One that stopped answering in the middle is of no use.
-            Ok(()) => {
-                if let Some(watch) = &self.inner.watch {
-                    watch.has_one();
-                }
-                self.settle();
-            },
+            self.settle();
+        } else if let Some(watch) = &self.inner.watch {
             // It may only have been slow, and answers once it goes on.
-            Err(error) => {
-                tracing::warn!("the input method was not opened: {error:?}");
-                if let Some(watch) = &self.inner.watch {
-                    watch.refused();
-                    watch.look();
-                }
-            },
+            watch.refused();
+            watch.look();
         }
     }
 
     /// Goes back to what is built in if a call was ended by its limit. Keys would wait each time.
     pub fn settle(&mut self) {
         let refused = self.inner.watch.as_ref().is_some_and(Watch::refused);
-        if refused && !self.inner.is_fallback && !self.inner.is_destroyed {
+        if refused && self.has_program() {
             self.leave();
         }
     }
@@ -201,6 +201,7 @@ impl Ime {
     ) -> Result<bool, ImeContextCreationError> {
         let context = if self.is_destroyed() {
             // Create empty entry in map, so that when IME is rebuilt, this window has a context.
+            self.wish(window, with_ime);
             None
         } else {
             let im = self.inner.im.as_ref().unwrap();
@@ -242,6 +243,13 @@ impl Ime {
         Ok(!self.is_destroyed())
     }
 
+    /// Keeps for later what a window wants. It hears of it now, as it would of a context.
+    fn wish(&mut self, window: ffi::Window, allowed: bool) {
+        self.inner.wishes.entry(window).or_default().allowed = allowed;
+        let event = if allowed { ImeEvent::Enabled } else { ImeEvent::Disabled };
+        self.inner.event_sender.send((window, event)).expect("Failed to send enabled event");
+    }
+
     pub fn get_context(&self, window: ffi::Window) -> Option<ffi::XIC> {
         if self.is_destroyed() {
             return None;
@@ -254,6 +262,7 @@ impl Ime {
     }
 
     pub fn remove_context(&mut self, window: ffi::Window) -> Result<bool, XError> {
+        self.inner.wishes.remove(&window);
         if let Some(Some(context)) = self.inner.contexts.remove(&window) {
             let limit = self.limit();
             // One that has just left may answer with an error. The context is gone all the same.
@@ -305,11 +314,17 @@ impl Ime {
     }
 
     pub fn send_xim_spot(&mut self, window: ffi::Window, x: i16, y: i16) {
+        if let Some(wish) = self.inner.wishes.get_mut(&window) {
+            wish.spot = Some(ffi::XPoint { x, y });
+        }
         let _ = self.with_context(window, |context, xconn| context.set_spot(xconn, x as _, y as _));
     }
 
     pub fn set_ime_allowed(&mut self, window: ffi::Window, allowed: bool) {
         if self.is_destroyed() {
+            if self.inner.wishes.get(&window).is_some_and(|wish| wish.allowed != allowed) {
+                self.wish(window, allowed);
+            }
             return;
         }
 

@@ -37,6 +37,7 @@ use ori_render::text::Text;
 use ori_vt::input::Button;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
@@ -66,7 +67,7 @@ pub enum Signal {
     /// The fonts there are, to choose from in this window or else on the settings screen.
     Fonts(Option<ori_mux::WindowId>, [Vec<String>; 2]),
     /// A font of the system was found.
-    Own(crate::fonts::own::Answer),
+    Own(Box<crate::fonts::own::Answer>),
     /// What came of a look for shells, for this window.
     Shells(ori_mux::WindowId, crate::installed::News),
     /// What came of a look at the files that a link may mean.
@@ -96,12 +97,24 @@ pub enum Signal {
     Dropdown(Option<String>),
     /// The app that had that window has gone, and with it the key.
     KeyFree,
+    /// The app was started once more, and that start asks for a tab here.
+    Start(Box<crate::handover::Asked>),
     /// Which plugin, in which of its runs, says what.
     Plugin(String, u64, Word),
     Access(ori_mux::WindowId, access::Word),
     /// Windows says nothing that the window library does not.
     #[cfg_attr(windows, allow(dead_code))]
     System(system::News),
+}
+
+/// Each takes the room of the largest kind, so one that is large and rare goes in a box. Here
+/// and not in a test, as the same kind may be larger on another system.
+const _: () = assert!(size_of::<Signal>() <= 136);
+
+/// Has what the system says come as a signal.
+pub fn system_tells(proxy: &EventLoopProxy<Signal>) -> system::Tell {
+    let proxy = proxy.clone();
+    std::sync::Arc::new(move |news| proxy.send_event(Signal::System(news)).is_ok())
 }
 
 /// How the app was asked to start.
@@ -114,6 +127,8 @@ pub struct Options {
     pub workspace: Option<String>,
     /// The drop-down window instead.
     pub dropdown: Option<crate::dropdown::Start>,
+    /// A command that another app may have run already, to be typed and not run.
+    pub typed: Option<Vec<String>>,
 }
 
 pub struct App {
@@ -181,6 +196,8 @@ pub struct App {
     pub graphics: Option<Graphics>,
     /// The window the driver was started for.
     pub starting: Option<ori_mux::WindowId>,
+    /// The only driver there is draws on the processor, so it waits until something needs it.
+    pub none_faster: bool,
     pub making: crate::effects::Making,
     pub pictures: Vec<crate::control::Picture>,
     pub proxy: EventLoopProxy<Signal>,
@@ -194,6 +211,9 @@ pub struct App {
     pub outside: Outside,
     /// Why the app stopped, if it had to.
     pub failure: Option<anyhow::Error>,
+    /// The program that the start was given, and with which code it has ended.
+    pub given: Option<(ContentId, Option<u32>)>,
+    pub starts: crate::handover::Starts,
 }
 
 /// Hands a result to whoever waits for a reply.
@@ -202,9 +222,8 @@ fn answered(reply: Reply) -> Done {
 }
 
 impl App {
-    pub fn new(options: Options, proxy: EventLoopProxy<Signal>, parts: &'static [commands::Part]) -> Self {
-        let registry = commands::declared(parts);
-        let mut settings = Store::open(options.settings.clone(), &registry);
+    /// With what is declared and the settings, which the start needs before there is an app.
+    pub fn new(options: Options, registry: Registry<Handler>, mut settings: Store, proxy: EventLoopProxy<Signal>, parts: &'static [commands::Part]) -> Self {
         settings.begin_fonts();
         if let Some(problem) = settings.problem() {
             eprintln!("ori-term: {problem}");
@@ -251,7 +270,7 @@ impl App {
             keyboard: None,
             notices: crate::notices::Notices::new(&proxy),
             updates: Default::default(),
-            desktop: system::Desktop::watch(&proxy),
+            desktop: system::Desktop::watch(&system_tells(&proxy)),
             controls: Controls::default(),
             carrying: Carrying::default(),
             dropping: Dropping::default(),
@@ -267,12 +286,15 @@ impl App {
             reader: system::READERS_ASK,
             graphics: None,
             starting: None,
+            none_faster: false,
             making: Default::default(),
             pictures: Vec::new(),
             proxy,
             opened: 0,
             newer_console: false,
             failure: None,
+            given: None,
+            starts: Default::default(),
             failed: None,
             outside: Outside::default(),
         }
@@ -357,7 +379,7 @@ impl App {
         self.order_paper(at);
         let problem = self.problem();
         let signs = self.signs(self.windows[at].id);
-        let mut scene = Scene { session: &self.session, consoles: &mut self.consoles, theme: &self.theme, tab_colors: &self.settings.now.tab_colors, text: &mut self.text, registry: &self.registry, views: &self.views, together: &self.together, asleep: &self.asleep, mode: self.keying.mode().map(|m| m.title.as_str()), problem, signs, moves: self.settings.now.effects.moves, controls: &self.controls };
+        let mut scene = Scene { session: &self.session, consoles: &mut self.consoles, theme: &self.theme, tab_colors: &self.settings.now.tab_colors, numbers: self.settings.now.numbers == settings::Numbers::Always, text: &mut self.text, registry: &self.registry, views: &self.views, together: &self.together, asleep: &self.asleep, mode: self.keying.mode().map(|m| m.title.as_str()), problem, signs, moves: self.settings.now.effects.moves, controls: &self.controls };
         how(&mut self.windows[at], &mut scene, self.graphics.as_mut())
     }
 
@@ -391,6 +413,8 @@ impl App {
             Some(id) => self.windows.iter().position(|w| w.id.0 == id),
             None => self.windows.iter().position(|w| w.focused).or(self.windows.len().checked_sub(1)),
         };
+        // It may ask where things are, or click on them.
+        (0..self.windows.len()).for_each(|at| self.draw(at, |window, scene, _| window.lay_out(scene)));
         let before = std::mem::replace(&mut self.outside.acting, true);
         // There may be no window at all while the one that drops down is hidden.
         let anywhere = self.registry.command(&call.command).is_ok_and(|c| c.handler.traits().anywhere);
@@ -455,6 +479,9 @@ impl App {
         if let Some(access) = &mut self.windows[at].access {
             access.focus(focused);
         }
+        // Also when it is left: a window that had the keyboard already when the app that took starts
+        // went away gets no other sign of it, and whoever starts something elsewhere leaves it first.
+        self.let_starts_in();
         if focused {
             // Every window on show is in the session.
             let _ = self.session.focus_window(self.windows[at].id);
@@ -490,11 +517,22 @@ impl ApplicationHandler<Signal> for App {
             Err(error) => self.fail(format!("{error:#}")),
         }
         let spec = self.first();
-        if self.windows.is_empty()
-            && let Err(error) = self.open(event_loop, Place::NewWindow, &spec, self.settings.now.profile.clone())
-        {
-            self.failure = Some(error);
-            event_loop.exit();
+        if !self.windows.is_empty() {
+            return;
+        }
+        match self.open(event_loop, Place::NewWindow, &spec, self.settings.now.profile.clone()) {
+            Ok(pane) => {
+                if !self.options.spec.command.is_empty() || self.options.typed.is_some() {
+                    self.given = self.session.content(pane).map(|content| (content, None));
+                }
+                self.type_unsure(pane);
+                #[cfg(target_os = "macos")]
+                self.begin_handed(pane);
+            }
+            Err(error) => {
+                self.failure = Some(error);
+                event_loop.exit();
+            }
         }
     }
 
@@ -524,6 +562,7 @@ impl ApplicationHandler<Signal> for App {
         }
         self.files_fell();
         self.quieten();
+        self.follow_starts();
         self.take_left_over(event_loop);
         self.settle_option();
         self.keep_private();
@@ -587,10 +626,16 @@ impl App {
                 self.watch_settings();
                 self.look_for_own_fonts();
                 self.begin_updates();
+                #[cfg(target_os = "macos")]
+                self.begin_default();
                 crate::transfer::sweep(&self.settings.state());
             }
             Signal::Files => self.files_said(),
-            Signal::Settings => self.reload_settings(),
+            Signal::Settings => {
+                self.reload_settings();
+                #[cfg(target_os = "macos")]
+                self.follow_default();
+            }
             Signal::Glyphs => {
                 if self.text.arrived() {
                     self.windows.iter_mut().for_each(Window::refresh);
@@ -623,7 +668,7 @@ impl App {
                     self.show_settings();
                 }
             }
-            Signal::Own(answer) => self.own_font_found(answer),
+            Signal::Own(answer) => self.own_font_found(*answer),
             Signal::Shells(window, news) => self.shells_said(event_loop, window, news),
             Signal::Folders(heard) => self.folders_answered(event_loop, heard),
             Signal::Failed(problem) => self.fail(problem),
@@ -650,6 +695,7 @@ impl App {
                 self.fail_if(result.map(drop));
             }
             Signal::KeyFree => self.key_is_free(),
+            Signal::Start(asked) => self.start_came(event_loop, *asked),
             Signal::Plugin(name, run, word) => self.said(event_loop, &name, run, word),
             Signal::System(news) => self.system_says(event_loop, news),
             Signal::Access(window, word) => self.accessed(event_loop, window, word),
@@ -688,6 +734,10 @@ impl App {
                 let given = Values::from_iter([("directory".to_string(), folder.into()), ("host".to_string(), "".into())]);
                 self.command(event_loop, at, "window.new", given);
             }
+            #[cfg(target_os = "macos")]
+            system::News::Handed => self.open_handed(event_loop),
+            #[cfg(not(target_os = "macos"))]
+            system::News::Handed => {}
             system::News::Reframed(id) => self.windows.iter_mut().filter(|w| w.id == id).for_each(Window::refresh),
         }
     }
@@ -718,6 +768,9 @@ impl App {
         match event {
             WindowEvent::RedrawRequested if hidden => {}
             WindowEvent::RedrawRequested => {
+                if window.holds_picture() {
+                    return;
+                }
                 self.draw(at, |window, scene, graphics| window.draw(scene, graphics));
                 if let Some(window) = self.windows.get(at) {
                     system::was_drawn(&window.handle, &window.native);
@@ -747,8 +800,10 @@ impl App {
             }
             WindowEvent::Occluded(true) => window.covered = true,
             WindowEvent::Occluded(false) => {
-                window.covered = false;
                 window.refresh();
+                // A click or a file may come before the picture.
+                self.draw(at, |window, scene, _| window.lay_out(scene));
+                self.windows[at].covered = false;
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.keying.hears(id, true, modifiers);
@@ -756,9 +811,15 @@ impl App {
                 self.point_again(at, self.keying.mods());
             }
             // While text is being composed, keys belong to the input method.
-            WindowEvent::KeyboardInput { event, is_synthetic, .. } if window.preedit.is_empty() => self.key(event_loop, at, &event, is_synthetic),
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } if window.preedit.is_empty() => {
+                if event.state == ElementState::Pressed {
+                    window.pictures.typed(Instant::now());
+                }
+                self.key(event_loop, at, &event, is_synthetic);
+            }
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
                 if composes(&mut window.preedit, text) {
+                    window.pictures.typed(Instant::now());
                     if window.overlay.is_some() || self.is_finding(at) {
                         self.windows[at].refresh();
                     }
@@ -775,7 +836,10 @@ impl App {
                 window.refresh();
             }
             WindowEvent::Ime(Ime::Commit(text)) if is_shortcut(&text, self.keying.mods()) => {}
-            WindowEvent::Ime(Ime::Commit(text)) => self.committed(event_loop, at, &text),
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                window.pictures.typed(Instant::now());
+                self.committed(event_loop, at, &text);
+            }
             WindowEvent::CursorMoved { position, .. } => self.moved(event_loop, at, (position.x, position.y), mods),
             WindowEvent::CursorLeft { .. } => {
                 window.hide_pointer(false);

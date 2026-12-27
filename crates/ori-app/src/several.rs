@@ -142,7 +142,7 @@ impl App {
         let (number, site, steps) = (console.pane.number(), console.site, console.steps);
         let (profile, title) = (console.profile.clone(), console.title().to_string());
         let (directory, variables) = (console.directory.clone(), console.variables.clone());
-        let spec = Spec { command: console.command.clone(), directory: console.whereabouts(), ..self.options.spec.clone() };
+        let spec = Spec { command: console.command.clone(), directory: console.whereabouts(), inherited: console.inherited.clone(), ..self.options.spec.clone() };
         let spec = self.profiled(spec, profile.as_deref());
         let begin = Begin { left: number, ..Begin::from(&spec) };
         let mut console = self.console_with(new, &begin, crate::console::Site { given: None, ..site }, profile)?;
@@ -169,11 +169,12 @@ pub fn commands() -> Vec<Declared> {
     let tab = Schema::default().with_default("tab", Kind::Integer { min: 0, max: i64::MAX }.optional(), Value::Null, "ID of the tab to act on. Defaults to the current tab.");
     let on = naming_pane(Schema::default()).with_default("on", Kind::Bool.optional(), Value::Null, "Make the pane read-only so typed keys do nothing. Omit this argument to toggle the current state.");
     vec![
-        act(AGAIN, "Mirror tab", "Tabs", Effect::Risks, tab, |app, event_loop, at, given: &Values| {
+        act(AGAIN, "Open a new window sharing this tab", "Tabs", Effect::Risks, tab, |app, event_loop, at, given: &Values| {
             let window = app.show_again(event_loop, app.tab_meant(at, given)?)?;
             Ok(json!(window.0).into())
         }),
-        act(WATCH, "Toggle read-only pane", "Panes", Effect::Arranges, on, |app, _, at, given| {
+        // It may take away what the person put there to keep keys from a program.
+        act(WATCH, "Toggle read-only pane", "Panes", Effect::Risks, on, |app, _, at, given| {
             let console = app.console(at, given)?;
             let on = given["on"].as_bool().unwrap_or(!console.pane.watches());
             console.pane.watch(on);

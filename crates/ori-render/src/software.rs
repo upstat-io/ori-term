@@ -172,32 +172,36 @@ fn draw_rows(pixels: &mut [u32], (width, _): (u32, u32), rows: Range<usize>, tex
                 continue;
             }
             let (from, line) = (quad.u as usize, quad.v as usize + y);
-            for (x, pixel) in row.iter_mut().enumerate() {
-                let texel = from + x;
-                let ([r, g, b], shares) = if quad.fill == Fill::Mask as u32 {
-                    ([r, g, b], [masks.at(texel, line)[0]; 3])
-                } else if quad.fill == Fill::Subpixel as u32 {
-                    let [r2, g2, b2] = *colors.at(texel, line).first_chunk().expect("a pixel has four bytes");
-                    ([r, g, b], [r2, g2, b2])
-                } else if quad.fill == Fill::Image as u32 {
-                    let [r, g, b, a] = *colors.at(texel, line).first_chunk().expect("a pixel has four bytes");
-                    ([r, g, b], [a; 3])
-                } else if quad.fill == Fill::Picture as u32 {
-                    let Some(picture) = picture else { break };
-                    let start = picture.at(texel as u32, line as u32);
-                    let [r, g, b, a] = *picture.pixels[start..].first_chunk().expect("a pixel has four bytes");
-                    ([r, g, b], [a; 3])
-                } else {
-                    ([r, g, b], [255; 3])
-                };
-                if shares == [0; 3] {
-                    continue;
-                }
-                let [_, r0, g0, b0] = pixel.to_be_bytes().map(u32::from);
-                let share = |s: u8| (s as u32 * alpha as u32 + 127) / 255;
-                *pixel = mix(r, r0, share(shares[0])) << 16 | mix(g, g0, share(shares[1])) << 8 | mix(b, b0, share(shares[2]));
+            let wide = row.len();
+            let image = |&[r, g, b, a]: &[u8; 4]| ([r, g, b], [a; 3]);
+            if quad.fill == Fill::Mask as u32 {
+                blend(row, masks.row(from, line, wide).iter().map(|&m| ([r, g, b], [m; 3])), alpha);
+            } else if quad.fill == Fill::Subpixel as u32 {
+                blend(row, colors.row(from, line, wide).as_chunks().0.iter().map(|&[r2, g2, b2, _]| ([r, g, b], [r2, g2, b2])), alpha);
+            } else if quad.fill == Fill::Image as u32 {
+                blend(row, colors.row(from, line, wide).as_chunks().0.iter().map(image), alpha);
+            } else if quad.fill == Fill::Picture as u32 {
+                let Some(picture) = picture else { break };
+                let start = picture.at(from as u32, line as u32);
+                blend(row, picture.pixels[start..start + wide * 4].as_chunks().0.iter().map(image), alpha);
+            } else {
+                blend(row, std::iter::repeat_n(([r, g, b], [255; 3]), wide), alpha);
             }
         }
+    }
+}
+
+/// Puts a row of colours over what is there, each with the share it has of red, green and blue.
+/// Every kind of fill has a loop of its own so, and none asks at each pixel which one it is.
+#[inline(always)]
+fn blend(row: &mut [u32], texels: impl Iterator<Item = ([u8; 3], [u8; 3])>, alpha: u8) {
+    for (pixel, ([r, g, b], shares)) in row.iter_mut().zip(texels) {
+        if shares == [0; 3] {
+            continue;
+        }
+        let [_, r0, g0, b0] = pixel.to_be_bytes().map(u32::from);
+        let share = |s: u8| (s as u32 * alpha as u32 + 127) / 255;
+        *pixel = mix(r, r0, share(shares[0])) << 16 | mix(g, g0, share(shares[1])) << 8 | mix(b, b0, share(shares[2]));
     }
 }
 

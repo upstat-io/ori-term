@@ -2,7 +2,7 @@
 //! once the person has allowed it, for which it asks at the first one. If they refuse, that is
 //! that: an icon that jumps instead is what people turn off first.
 
-use crate::notices::News;
+use crate::system::Notified as News;
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};

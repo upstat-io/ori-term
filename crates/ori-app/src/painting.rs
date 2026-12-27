@@ -4,10 +4,10 @@ use crate::chrome::{self, Area, Buttons, Look, News, Status, TabLook};
 use crate::console::Console;
 use crate::flags;
 use crate::opening::Over;
+use crate::picture::{Hold, Scene, Under};
 use crate::room::{Room, grown, quad_rect};
 use crate::theme::Chrome;
 use crate::views::{Place, Shown};
-use crate::window::{Hold, Scene, Under};
 use ori_render::quad::Rgba;
 use ori_mux::{ContentId, Floating, Layout, Part, Rect, Side, Tab, Window};
 use ori_render::quad::{self, Quad};
@@ -96,9 +96,9 @@ pub fn draw(pieces: &[Piece], scale: f64, text: &mut Text, scrolled: &mut HashMa
         match piece {
             Piece::Fill(area, color) => out.quads.push(Quad::solid(*area, *color)),
             Piece::View { view, area, under, panel } => {
-                out.offset = None;
+                out.offsets.clear();
                 paint(view, *area, *under, scale, text, out);
-                match (panel, out.offset) {
+                match (panel, out.offsets.last().copied()) {
                     (Some(panel), Some(offset)) if offset > 0.0 => drop(scrolled.insert(*panel, offset)),
                     (Some(panel), _) => drop(scrolled.remove(panel)),
                     (None, _) => {}
@@ -160,7 +160,8 @@ impl Front<'_> {
             let profile = || focused(tab).and_then(|c| scene.consoles.get(&c).map(|c| &c.profile).or_else(|| scene.asleep.get(&c).map(|w| &w.profile)));
             tab.color().and_then(named).or_else(|| console()?.tab).or_else(|| named(scene.tab_colors.get(profile()?)?))
         };
-        let look = |tab: &Tab| {
+        let count = self.window.tabs().len();
+        let look = |(index, tab): (usize, &Tab)| {
             let panes = tab.panes();
             let news = News::of(tab, scene.consoles);
             TabLook {
@@ -174,9 +175,10 @@ impl Front<'_> {
                 zoomed: tab.is_zoomed(),
                 flags: flags::shown(panes.iter().filter_map(|p| scene.consoles.get(&p.content))).into_iter().map(|f| f.view(&scene.theme.chrome)).collect(),
                 receives: panes.iter().any(|p| scene.together.contains(&p.content)),
+                number: scene.numbers.then(|| chrome::digit(count, index)).flatten(),
             }
         };
-        self.window.tabs().iter().map(look).collect()
+        self.window.tabs().iter().enumerate().map(look).collect()
     }
 
     /// The bar at the bottom: that of a search if there is one, else the status.
@@ -316,7 +318,8 @@ impl Front<'_> {
         let mut more: Vec<_> = scene.views.at(Place::Bar, self.window.id().0).map(|s| s.view(colors, self.hover())).collect();
         more.extend(scene.signs.iter().filter(|_| self.signs_above()).map(|s| chrome::sign(colors, s)));
         let wide: f64 = more.iter().map(|v| ori_ui::width(v, room.scale, scene.text) + chrome::GAP).sum();
-        let look = Look { colors, hover: self.hover(), width: inside.width as f64 / room.scale, buttons: self.buttons, controls: scene.controls, more: (more, wide) };
+        let numbered = if scene.numbers { chrome::numbered(room.scale, scene.text) } else { Default::default() };
+        let look = Look { colors, hover: self.hover(), width: inside.width as f64 / room.scale, buttons: self.buttons, controls: scene.controls, more: (more, wide), numbered };
         let piece = |view, area| Piece::View { view: Box::new(view), area, under: colors.base, panel: None };
         if bar.y > inside.y {
             pieces.push(Piece::Fill(quad::Rect { y: inside.y, height: bar.y - inside.y, ..bar }, colors.surface));
@@ -411,7 +414,7 @@ mod tests {
         let (mut consoles, asleep, together, scrolled) = (HashMap::new(), HashMap::new(), BTreeSet::new(), HashMap::new());
         let controls = crate::buttons::Controls::default();
         let (mut text, registry, views) = (Text::new(TextOptions::default(), 256), Registry::default(), Views::default());
-        let mut scene = Scene { session: &session, consoles: &mut consoles, asleep: &asleep, theme, tab_colors: &Default::default(), text: &mut text, registry: &registry, views: &views, together: &together, mode: None, problem: None, moves: crate::effects::Move::Changes, signs: Vec::new(), controls: &controls };
+        let mut scene = Scene { session: &session, consoles: &mut consoles, asleep: &asleep, theme, tab_colors: &Default::default(), numbers: false, text: &mut text, registry: &registry, views: &views, together: &together, mode: None, problem: None, moves: crate::effects::Move::Changes, signs: Vec::new(), controls: &controls };
         let buttons = Buttons::Ours { maximized: false };
         let mut front = Front { window, room: room(), buttons, layout: &layout, under: Under::Nothing, hold: None, mark: None, pointer: 0, preedit: "", covered: false, scrolled: &scrolled };
         change(&mut front, &mut scene);

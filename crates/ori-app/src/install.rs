@@ -9,7 +9,7 @@ use crate::manifest::{self, Manifest};
 use ori_core::{Kind, Schema};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 
 /// Beside a plugin's code: where that came from. Its name keeps it out of the code.
@@ -38,7 +38,7 @@ pub fn origin(directory: &Path) -> Option<Origin> {
 const MISSING: &str = "Could not find git, which is needed to download plugins. Install git and try again.";
 
 fn git(arguments: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
+    let mut command = ori_pty::program("git");
     // Files stay as they were written, a link is a file that names its goal, and what
     // stands still is given up.
     let settings = ["core.symlinks=false", "core.autocrlf=false", "advice.detachedHead=false", "http.lowSpeedLimit=100", "http.lowSpeedTime=30"];
@@ -47,8 +47,6 @@ fn git(arguments: &[&str]) -> Result<String, String> {
         command.env_remove(name);
     }
     command.envs([("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_ALLOW_PROTOCOL", "https:ssh:file"), ("GIT_TEMPLATE_DIR", "")]);
-    // It may start ssh, or what the person has for passwords.
-    ori_pty::as_before(&mut command);
     system::silence(&mut command);
     let done = command.output().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => MISSING.to_string(),

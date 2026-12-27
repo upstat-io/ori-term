@@ -52,6 +52,10 @@ pub trait Host: Send + Sync + 'static {
     fn declare(&self, plugin: &str, what: Declaration) -> Result<(), String>;
     /// Words for the person who writes or runs the plugin, errors included.
     fn log(&self, plugin: &str, text: &str);
+    /// One that a plugin runs, for a host that has something to say about how it begins.
+    fn program(&self, name: &str) -> Command {
+        Command::new(name)
+    }
 }
 
 /// The text of a module by its name. The one called `init` is run at the start.
@@ -95,8 +99,18 @@ enum Message {
     Seen(bool),
 }
 
+/// The way back to a plugin, for what runs on its threads. It leads nowhere once the plugin is
+/// dropped.
+type Own = Weak<Sender<Message>>;
+
+/// Whether the plugin is still there. Its code may be in the middle of a handler when it is
+/// dropped, perhaps since a right was taken away from it, and does nothing outside from then on.
+fn there(own: &Own) -> Result<(), String> {
+    if own.strong_count() == 0 { Err("The plugin was stopped, so it can no longer run programs or store data.".into()) } else { Ok(()) }
+}
+
 /// A running plugin. It ends once this is dropped and it has done what it was
-/// told before.
+/// told before, though it starts no program and stores nothing any more.
 pub struct Plugin {
     /// Programs that run for it hold no more than a weak one, or it would not end.
     messages: Arc<Sender<Message>>,
@@ -250,7 +264,7 @@ fn named(value: &Value) -> Result<Values, String> {
 }
 
 impl Running {
-    fn load(spec: Spec, limits: Limits, host: Arc<dyn Host>, own: Weak<Sender<Message>>) -> Result<Self, String> {
+    fn load(spec: Spec, limits: Limits, host: Arc<dyn Host>, own: Own) -> Result<Self, String> {
         let words = |e: omnilua::Error| e.to_string();
         let config = SandboxConfig { instruction_limit: Some(limits.instructions), memory_limit_bytes: Some(limits.memory), ..SandboxConfig::strict() };
         let (lua, sandbox) = Lua::sandboxed(config).map_err(words)?;
@@ -325,7 +339,7 @@ impl Running {
 }
 
 /// The few functions that `prelude.lua` builds everything from.
-fn raw(lua: &Lua, spec: Spec, host: &Arc<dyn Host>, timers: &Rc<RefCell<Timers>>, own: Weak<Sender<Message>>, programs: &Rc<Cell<usize>>) -> omnilua::Result<Table> {
+fn raw(lua: &Lua, spec: Spec, host: &Arc<dyn Host>, timers: &Rc<RefCell<Timers>>, own: Own, programs: &Rc<Cell<usize>>) -> omnilua::Result<Table> {
     let raw = lua.create_table()?;
     let Spec { name, modules, rights, storage, state } = spec;
     let state = if state.is_null() { Json::Object(Values::new()) } else { state };
@@ -354,7 +368,7 @@ fn raw(lua: &Lua, spec: Spec, host: &Arc<dyn Host>, timers: &Rc<RefCell<Timers>>
         }
     })?)?;
     raw.set("offset", lua.create_function(|_, at: i64| -> omnilua::Result<i64> { Ok(clock::offset(at)) })?)?;
-    let kept = Rc::new(storage::Storage(storage));
+    let kept = Rc::new(storage::Storage { file: storage, own: own.clone() });
     let from = kept.clone();
     raw.set("kept", lua.create_function(move |lua, ()| -> Told { told(lua, from.all().map(Json::Object)) })?)?;
     raw.set("keep", lua.create_function(move |lua, (key, value): (String, Value)| -> Told {
@@ -383,16 +397,18 @@ fn raw(lua: &Lua, spec: Spec, host: &Arc<dyn Host>, timers: &Rc<RefCell<Timers>>
         Ok(Json::Object(spec)) => Ok(spec),
         other => other.map(|_| Values::new()),
     };
-    raw.set("run", lua.create_function(move |lua, spec: Value| -> Told { told(lua, read(&spec).and_then(run)) })?)?;
-    let (programs, last) = (programs.clone(), Cell::new(0_i64));
+    let (own_host, back) = (host.clone(), own.clone());
+    raw.set("run", lua.create_function(move |lua, spec: Value| -> Told { told(lua, read(&spec).and_then(|spec| run(spec, &*own_host, &back))) })?)?;
+    let (programs, last, host) = (programs.clone(), Cell::new(0_i64), host.clone());
     raw.set("start", lua.create_function(move |lua, spec: Value| -> Told {
         let start = |spec: Values| {
+            there(&own)?;
             if programs.get() >= MOST_PROGRAMS {
                 return Err(format!("The plugin cannot run more than {MOST_PROGRAMS} programs at once. Wait for one to finish or stop one."));
             }
-            let (id, own) = (last.get() + 1, own.clone());
+            let (id, own, host) = (last.get() + 1, own.clone(), host.clone());
             std::thread::Builder::new().name("program".into()).spawn(move || {
-                let result = run(spec);
+                let result = run(spec, &*host, &own);
                 // Nobody is left to hear of it once the plugin is gone.
                 drop(own.upgrade().map(|own| own.send(Message::Ran(id, result))));
             }).map_err(|e| e.to_string())?;
@@ -424,7 +440,7 @@ const MOST_PROGRAMS: usize = 16;
 /// Where to look for programs. A Mac gives an app from the Dock only the system's own
 /// places, so there the login shell is asked once, by the first plugin that runs one.
 #[cfg(target_os = "macos")]
-fn places() -> Option<&'static str> {
+fn places(host: &dyn Host) -> Option<&'static str> {
     static PLACES: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let ask = || {
         let shell = std::env::var("SHELL").ok()?;
@@ -432,23 +448,27 @@ fn places() -> Option<&'static str> {
         let words = [shell.as_str(), "-l", "-c", "printf '\\001%s' \"$PATH\""];
         let mut spec: Values = (1..).map(|i: usize| i.to_string()).zip(words.map(Json::from)).collect();
         spec.insert("seconds".into(), 5.into());
-        let answer = run_in(spec, None).ok()?;
+        let answer = run_in(spec, None, host).ok()?;
         answer["output"].as_str()?.rsplit_once('\u{1}').map(|(_, path)| path.to_string()).filter(|p| !p.is_empty())
     };
     PLACES.get_or_init(ask).as_deref()
 }
 
 #[cfg(not(target_os = "macos"))]
-fn places() -> Option<&'static str> {
+fn places(_: &dyn Host) -> Option<&'static str> {
     None
 }
 
-fn run(spec: Values) -> Result<Json, String> {
-    run_in(spec, places())
+fn run(spec: Values, host: &dyn Host, own: &Own) -> Result<Json, String> {
+    there(own)?;
+    let places = places(host);
+    // Finding them may have taken seconds.
+    there(own)?;
+    run_in(spec, places, host)
 }
 
 /// Runs a program to its end: its words are numbered, all else has names.
-fn run_in(mut spec: Values, places: Option<&str>) -> Result<Json, String> {
+fn run_in(mut spec: Values, places: Option<&str>, host: &dyn Host) -> Result<Json, String> {
     let words: Vec<String> = (1..).map_while(|i: usize| spec.remove(&i.to_string())).map(|w| w.as_str().map_or(w.to_string(), String::from)).collect();
     let mut take = |name: &str| spec.remove(name);
     let (directory, input, seconds) = (take("directory"), take("input"), take("seconds"));
@@ -456,7 +476,7 @@ fn run_in(mut spec: Values, places: Option<&str>) -> Result<Json, String> {
         return Err(format!("The plugin passed an unknown argument \"{unknown}\" when starting a program. Use only `directory`, `input`, or `seconds`."));
     }
     let (program, arguments) = words.split_first().ok_or("The plugin did not specify a program to run. Pass a list such as `{ \"git\", \"status\" }`.")?;
-    let mut command = Command::new(program);
+    let mut command = host.program(program);
     command.args(arguments).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(places) = places {
         command.env("PATH", places);

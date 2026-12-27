@@ -2,6 +2,9 @@
 //! with the daemon. A window gets copies of the ends that are read from and typed into, which it
 //! fetches itself: so a program can never get what belongs to one with more rights.
 
+mod picture;
+
+pub use picture::{Looks, Passing, read_if_asked};
 /// The last consoles still have to end, which only this process sees to.
 pub use ori_pty::windows::until_closed;
 pub use ori_pty::windows::{pipe::Line, shared::Note, variables};
@@ -22,9 +25,9 @@ use std::sync::Arc;
 /// tell a console of its size.
 pub const FETCHES: bool = true;
 
-/// The console draws its whole screen whenever it is told of its size, for whoever reads next. It
-/// must not be told of another one in between: it would move its lines for a screen that nobody
-/// shows, and what it draws then would cover lines that are in no history yet.
+/// The console of the system draws its whole screen whenever it is told of its size, for whoever
+/// reads next. It must not be told of another one in between: it would move its lines for a screen
+/// that nobody shows, and what it draws then would cover lines that are in no history yet.
 pub fn set_aside(_: &Terminal, size: Size) -> Result<Size> {
     Ok(size)
 }
@@ -35,7 +38,8 @@ pub fn after_a_death(screen: &mut ori_vt::Terminal, most: usize) -> Vec<u8> {
     if grid.numbers().any(|n| grid.line(n).is_some_and(|l| l.used() > 0)) {
         return screen.again(most);
     }
-    // The console draws again what was shown last. If the next window still knows those lines, that
+    // The screen of the newer one would be here, so this is the system's or shows nothing. That
+    // one draws again what was shown last. If the next window still knows those lines, that
     // goes over them, as long as an empty screen has not moved them up.
     screen.manner()
 }

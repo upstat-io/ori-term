@@ -6,6 +6,8 @@
 //! to see whether it is theirs, which takes seconds if one has to wake. Mesa's
 //! OpenGL opens only the one the desktop is drawn with.
 
+use std::path::Path;
+
 /// The loader's own variable: which driver files to read, by name.
 pub const SELECT: &str = "VK_LOADER_DRIVERS_SELECT";
 
@@ -43,18 +45,37 @@ fn gpus() -> Vec<String> {
 }
 
 /// Names the interface to try first, `vulkan` or `opengl`, for drivers that get
-/// one of them wrong.
+/// one of them wrong. With `software`, alone or after a comma, a driver that draws on the
+/// processor is used like any other.
 const GRAPHICS: &str = "ORI_TERM_GRAPHICS";
 
+fn is_named(word: &str) -> bool {
+    std::env::var(GRAPHICS).is_ok_and(|names| names.split(',').any(|name| name.trim() == word))
+}
+
 pub fn opengl_first() -> bool {
-    match std::env::var(GRAPHICS) {
-        Ok(name) => name == "opengl",
-        Err(_) => wakes_another(&gpus()),
-    }
+    is_named("opengl") || !is_named("vulkan") && wakes_another(&gpus())
+}
+
+pub fn software_too() -> bool {
+    is_named("software")
 }
 
 fn wakes_another(gpus: &[String]) -> bool {
     gpus.len() > 1 && MESA.contains(&gpus[0].as_str())
+}
+
+/// Whether there may be hardware for the other interface where the first found none. To ask its
+/// driver costs some 30 MB for good: what Mesa's OpenGL loads never goes again.
+pub fn has_hardware() -> bool {
+    // The last two are of drivers that a kernel's usual list of devices does not name: Windows
+    // below a Linux of its own, and NVIDIA's without its part for screens.
+    !cfg!(target_os = "linux") || draws(Path::new("/sys/class/drm")) || ["/dev/dxg", "/dev/nvidiactl"].iter().any(|d| Path::new(d).exists())
+}
+
+/// A device that can draw has a node for that, and one that only shows pictures has none.
+fn draws(devices: &Path) -> bool {
+    std::fs::read_dir(devices).into_iter().flatten().flatten().any(|d| d.file_name().to_string_lossy().starts_with("renderD"))
 }
 
 /// What to set [`SELECT`] to, if anything.
@@ -79,6 +100,17 @@ mod tests {
     fn unknown_hardware_keeps_every_driver() {
         assert_eq!(files("virtio-pci"), None);
         assert_eq!(files("i915"), files("xe"));
+    }
+
+    #[test]
+    fn a_device_that_only_shows_pictures_is_no_hardware_to_draw_with() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/test").join(format!("devices-{}", std::process::id()));
+        assert!(!draws(&folder), "there is nothing");
+        for (name, wanted) in [("card0", false), ("card0-Virtual-1", false), ("renderD128", true)] {
+            std::fs::create_dir_all(folder.join(name)).unwrap();
+            assert_eq!(draws(&folder), wanted, "{name}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

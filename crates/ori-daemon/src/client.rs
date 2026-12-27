@@ -2,7 +2,7 @@
 
 use crate::system::{self, FETCHES, Line, Note, private};
 use crate::wire::{Ask, Listed, PROTOCOL, ShellId, Tell, With, pack, receive, send};
-use crate::gate;
+use crate::{LONG_PATIENCE, PACE, PATIENCE, gate};
 #[cfg(unix)]
 use crate::view::{Bodies, Body};
 #[cfg(unix)]
@@ -13,25 +13,51 @@ use ori_pty::Clears;
 use ori_pty::{Hear, HearOn, Host, Late, Session, Sink, Size, Source, Spec, State, Terminal, Writer};
 use serde::Serialize;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{File, TryLockError};
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Whoever is asked lives, and neither answers nor reads what it is told.
+#[derive(Debug)]
+pub struct Silent;
+
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the background session service is not responding")
+    }
+}
+
+impl std::error::Error for Silent {}
+
+/// Whether nothing was taken for as long as one waits for that.
+pub fn is_late(why: &anyhow::Error) -> bool {
+    #[cfg(unix)]
+    if why.downcast_ref() == Some(&rustix::io::Errno::AGAIN) {
+        return true;
+    }
+    why.downcast_ref::<std::io::Error>().is_some_and(|w| matches!(w.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+}
 
 /// The daemon, for as long as a window is connected to it.
 pub struct Daemon(Arc<Link>);
 
 struct Link {
-    /// One message at a time.
-    sending: Mutex<Line>,
+    way: Arc<Speaks>,
     /// Answers come in the order of the questions, so one is asked at a time.
     answers: Mutex<Receiver<Answer>>,
+    owed: Owed,
+    /// It did not answer in time, on this line or that of a shell. Its next answer ends that.
+    quiet: Arc<AtomicBool>,
+    /// How many bytes it was told since it answered last. It reads them before it answers again.
+    unread: AtomicU64,
     wanted: Wanted,
     /// The daemon has died, or was left.
     gone: Arc<AtomicBool>,
@@ -74,22 +100,67 @@ fn name(protocol: u32) -> String {
 pub struct Older {
     socket: PathBuf,
     held: Mutex<BTreeMap<u32, Daemon>>,
+    /// Those that did not answer and have no shell here. They are not asked again, as each time
+    /// would hold everybody up.
+    passed: Mutex<BTreeSet<u32>>,
 }
+
+/// What is asked of a daemon at first: its shells, and what windows kept.
+type Kept = (Vec<Listed>, Vec<String>);
 
 impl Older {
     /// Those beside the daemon with this socket.
     pub fn new(socket: &Path) -> Self {
-        Self { socket: socket.into(), held: Mutex::default() }
+        Self { socket: socket.into(), held: Mutex::default(), passed: Mutex::default() }
     }
 
-    /// All that run now.
+    /// All that run now and answer.
     pub fn all(&self) -> Vec<Daemon> {
-        (OLDEST..PROTOCOL).filter_map(|n| self.reach(n)).collect()
+        let (mut all, new): (Vec<_>, Vec<_>) = (OLDEST..PROTOCOL).filter_map(|n| self.reach(n)).partition(|(_, is_held)| *is_held);
+        let new: Vec<_> = new.into_iter().map(|n| n.0).collect();
+        let greetings = self.ask_all(&new, |d| hello(d.0.protocol, None));
+        all.extend(new.into_iter().zip(greetings).filter_map(|(daemon, answer)| Some((daemon.greeted(answer?).ok()?, false))));
+        all.sort_by_key(|(daemon, _)| daemon.0.protocol);
+        all.into_iter().map(|(daemon, _)| daemon).collect()
+    }
+
+    /// The shells of all, and what windows kept that are gone.
+    pub fn lists(&self) -> Vec<Kept> {
+        self.listed().into_iter().map(|(_, kept)| kept).collect()
+    }
+
+    fn listed(&self) -> Vec<(Daemon, Kept)> {
+        let all = self.all();
+        let lists = self.ask_all(&all, |_| Ask::List);
+        all.into_iter().zip(lists).filter_map(|(daemon, answer)| Some((daemon, listed(answer?).ok()?))).collect()
+    }
+
+    /// Asks each something, and only then waits for the answers, so that several that hang cost the
+    /// time of one.
+    fn ask_all(&self, all: &[Daemon], what: impl Fn(&Daemon) -> Ask) -> Vec<Option<Answer>> {
+        let questions: Vec<_> = all.iter().map(|d| d.0.question(&what(d), &[])).collect();
+        let until = Instant::now() + all.iter().map(|d| d.0.patience()).max().unwrap_or_default();
+        let heard = |(daemon, question): (&Daemon, Result<Question>)| match question.and_then(|q| q.answer(until)) {
+            Err(why) if why.is::<Silent>() => {
+                let number = daemon.0.protocol;
+                if !self.held().contains_key(&number) {
+                    lock(&self.passed).insert(number);
+                }
+                None
+            }
+            answer => answer.ok(),
+        };
+        all.iter().zip(questions).map(heard).collect()
+    }
+
+    /// Whether one that may have shells did not answer.
+    pub fn is_silent(&self) -> bool {
+        !lock(&self.passed).is_empty() || self.held().values().any(Daemon::is_silent)
     }
 
     /// The one that has a shell, which is about to be taken up.
     pub fn with(&self, shell: u64) -> Option<Daemon> {
-        let daemon = self.all().into_iter().find(|d| d.list().is_ok_and(|l| l.0.iter().any(|s| s.shell.0 == shell)))?;
+        let (daemon, _) = self.listed().into_iter().find(|(_, l)| l.0.iter().any(|s| s.shell.0 == shell))?;
         self.held().insert(daemon.0.protocol, Daemon(daemon.0.clone()));
         Some(daemon)
     }
@@ -113,16 +184,32 @@ impl Older {
     }
 
     fn held(&self) -> MutexGuard<'_, BTreeMap<u32, Daemon>> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.held)
     }
 
-    fn reach(&self, protocol: u32) -> Option<Daemon> {
+    /// One that is held here, or a line to one that is still to be greeted. Says which it is.
+    fn reach(&self, protocol: u32) -> Option<(Daemon, bool)> {
         if let Some(daemon) = self.held().get(&protocol).filter(|d| !d.0.gone.load(Ordering::Acquire)) {
-            return Some(Daemon(daemon.0.clone()));
+            return Some((Daemon(daemon.0.clone()), true));
+        }
+        if lock(&self.passed).contains(&protocol) {
+            return None;
         }
         private(&self.socket).ok()?;
-        let line = system::connect(&self.socket.with_file_name(name(protocol))).ok()?;
-        Daemon::greet(&self.socket.with_file_name(name(protocol)), line, None, protocol).ok()
+        let socket = self.socket.with_file_name(name(protocol));
+        let line = system::connect(&socket).ok()?;
+        Some((Daemon::over(&socket, line, None, protocol).ok()?, false))
+    }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn listed(answer: Answer) -> Result<Kept> {
+    match answer.tell {
+        Tell::Listed { shells, kept } => Ok((shells, kept)),
+        other => bail!("the daemon said {other:?}"),
     }
 }
 
@@ -136,6 +223,63 @@ struct Answer {
     handed: Option<(Terminal, Note)>,
     /// What the shell it speaks of ends with, once it does.
     code: Option<Receiver<u32>>,
+}
+
+/// Whether an answer is still to come that nobody waits for any more. Until then nothing is
+/// asked, so that it is not taken for the answer to something else.
+type Owed = Arc<Mutex<bool>>;
+
+/// Something that was asked and is not answered yet. Nobody else asks meanwhile.
+struct Question<'a> {
+    link: &'a Link,
+    answers: MutexGuard<'a, Receiver<Answer>>,
+}
+
+impl Question<'_> {
+    fn answer(self, until: Instant) -> Result<Answer> {
+        const DIED: &str = "background session service has stopped";
+        let answer = match self.answers.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(answer) => answer,
+            Err(RecvTimeoutError::Disconnected) => bail!(DIED),
+            Err(RecvTimeoutError::Timeout) => {
+                let mut owed = lock(&self.link.owed);
+                // It may have come just now.
+                match self.answers.try_recv() {
+                    Ok(answer) => answer,
+                    Err(TryRecvError::Disconnected) => bail!(DIED),
+                    Err(TryRecvError::Empty) => {
+                        *owed = true;
+                        self.link.quiet.store(true, Ordering::Release);
+                        return Err(Silent.into());
+                    }
+                }
+            }
+        };
+        self.link.quiet.store(false, Ordering::Release);
+        self.link.unread.store(0, Ordering::Relaxed);
+        match answer.tell {
+            Tell::Refused { why } => bail!(why),
+            _ => Ok(answer),
+        }
+    }
+}
+
+/// The gate once it is ours. Whoever has it may hang.
+fn shut_gate(socket: &Path) -> Result<File> {
+    let gate = gate(socket)?;
+    match gate.try_lock() {
+        Ok(()) => return Ok(gate),
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(why)) => return Err(why.into()),
+    }
+    // No system waits for a lock with a limit, so a thread does. If nobody hears it any more, it
+    // lets go of the gate at once.
+    let (tell, told) = channel();
+    thread::Builder::new().name("gate".into()).stack_size(128 << 10).spawn(move || {
+        let locked = gate.lock().map(|()| gate);
+        let _ = tell.send(locked);
+    })?;
+    Ok(told.recv_timeout(PATIENCE).map_err(|_| Silent)??)
 }
 
 impl Daemon {
@@ -152,49 +296,66 @@ impl Daemon {
         others.find(|n| system::connect(&socket.with_file_name(name(*n))).is_ok())
     }
 
-    /// Finds it, or has `start` begin it, which must run [`crate::run`] on that socket.
+    /// Finds it, or has `start` begin it, which must run [`crate::run`] on that socket. If one is
+    /// there that hangs, the error is [`Silent`]: another would take its place, and its shells would
+    /// be found by nobody.
     pub fn connect(socket: &Path, start: impl FnOnce() -> Command) -> Result<Self> {
         private(socket)?;
-        let gate = gate(socket)?;
-        gate.lock()?;
         // The gate stays shut until the daemon has counted this one in.
-        if let Ok(stream) = system::connect(socket)
-            && let Ok(daemon) = Self::greet(socket, stream, None, PROTOCOL)
-        {
-            return Ok(daemon);
+        let _gate = shut_gate(socket)?;
+        match system::connect(socket).and_then(|stream| Self::greet(socket, stream, None, PROTOCOL)) {
+            Ok(daemon) => return Ok(daemon),
+            // On Windows one that hangs has no place for a second line.
+            Err(why) if why.is::<Silent>() || is_late(&why) => return Err(Silent.into()),
+            // There is none, or it was just about to die.
+            Err(_) => {}
         }
-        // There is none, or it was just about to die.
         let child = launch(start())?;
         Self::greet(socket, system::connect(socket)?, Some(child), PROTOCOL)
     }
 
     /// `protocol` is its number, which may be an older one.
-    #[cfg_attr(windows, allow(unused_variables))]
     fn greet(socket: &Path, stream: Line, child: Option<Child>, protocol: u32) -> Result<Self> {
+        let daemon = Self::over(socket, stream, child, protocol)?;
+        let answer = daemon.0.ask(&hello(protocol, None), &[])?;
+        daemon.greeted(answer)
+    }
+
+    /// One that is still to be greeted.
+    #[cfg_attr(windows, allow(unused_variables))]
+    fn over(socket: &Path, stream: Line, child: Option<Child>, protocol: u32) -> Result<Self> {
+        stream.set_write_timeout(Some(PATIENCE))?;
         let (told, answers) = channel();
         let (reading, wanted) = (stream.try_clone()?, Wanted::default());
         let began = child.as_ref().map(Child::id);
         let (hears, gone) = (wanted.clone(), Arc::new(AtomicBool::new(false)));
         let ends = gone.clone();
+        let way = Arc::new(Speaks { line: Mutex::new(stream), torn: AtomicBool::new(false) });
+        let (owed, quiet) = (Owed::default(), Arc::new(AtomicBool::new(false)));
+        let late = Returns { way: way.clone(), owed: owed.clone(), quiet: quiet.clone() };
         #[cfg(unix)]
-        let bodies = Arc::new(Bodies::new(socket));
+        let bodies = Arc::new(Bodies::new(socket, quiet.clone()));
         #[cfg(unix)]
         let shares = bodies.clone();
         thread::Builder::new().name("daemon".into()).stack_size(256 << 10).spawn(move || {
-            listen(&reading, &told, &hears, #[cfg(unix)] &shares);
+            listen(&reading, &told, &late, &hears, #[cfg(unix)] &shares);
             ends.store(true, Ordering::Release);
             drop(told);
             // One that this process started leaves its number behind until it is asked for.
             child.map(|mut c| c.wait())
         })?;
-        let daemon = Self(Arc::new(Link { sending: Mutex::new(stream), answers: Mutex::new(answers), wanted, gone, protocol, began, holds: AtomicBool::new(false), shares: AtomicBool::new(false), #[cfg(unix)] bodies }));
-        match daemon.0.ask(&hello(protocol, None), &[])?.tell {
-            Tell::Hello { protocol: theirs, line: _line, clears: _clears, holds, shares, .. } if theirs == protocol => {
-                daemon.0.holds.store(holds, Ordering::Relaxed);
-                daemon.0.shares.store(shares, Ordering::Relaxed);
+        Ok(Self(Arc::new(Link { way, answers: Mutex::new(answers), owed, quiet, unread: AtomicU64::new(0), wanted, gone, protocol, began, holds: AtomicBool::new(false), shares: AtomicBool::new(false), #[cfg(unix)] bodies })))
+    }
+
+    /// The same once it has answered the greeting.
+    fn greeted(self, answer: Answer) -> Result<Self> {
+        match answer.tell {
+            Tell::Hello { protocol: theirs, line: _line, clears: _clears, holds, shares, .. } if theirs == self.0.protocol => {
+                self.0.holds.store(holds, Ordering::Relaxed);
+                self.0.shares.store(shares, Ordering::Relaxed);
                 #[cfg(unix)]
-                daemon.0.bodies.window(_line, _clears);
-                Ok(daemon)
+                self.0.bodies.window(_line, _clears);
+                Ok(self)
             }
             other => bail!("background session service is a different app version and replied {other:?}"),
         }
@@ -234,15 +395,17 @@ impl Daemon {
     /// Whether nothing can be asked of it any more. It is asked for that, as its end may not
     /// have been heard of yet.
     pub fn is_gone(&self) -> bool {
-        self.list().is_err()
+        self.list().is_err() && !self.is_silent()
+    }
+
+    /// Whether it lives and did not answer in time. If it does later, all is as before.
+    pub fn is_silent(&self) -> bool {
+        self.0.is_silent()
     }
 
     /// All shells there are, and what windows kept that are gone and left some.
     pub fn list(&self) -> Result<(Vec<Listed>, Vec<String>)> {
-        match self.0.ask(&Ask::List, &[])?.tell {
-            Tell::Listed { shells, kept } => Ok((shells, kept)),
-            other => bail!("the daemon said {other:?}"),
-        }
+        listed(self.0.ask(&Ask::List, &[])?)
     }
 
     #[cfg_attr(windows, allow(unused_variables))]
@@ -262,7 +425,7 @@ impl Daemon {
 
 impl Host for Daemon {
     fn start(&self, spec: &Spec, size: Size, hear: Hear) -> Result<Box<dyn Source>> {
-        let answer = self.0.ask(&Ask::Start { spec: spec.clone(), size }, &pack(&system::variables()))?;
+        let answer = self.0.ask(&Ask::Start { spec: spec.clone(), size }, &spec.inherited().map_or_else(|| pack(&system::variables()), pack))?;
         let Tell::Started { shell, pid, .. } = answer.tell else { bail!("the daemon said {:?}", answer.tell) };
         self.shell(shell, pid, size, answer.handed, answer.code, hear)
     }
@@ -274,7 +437,10 @@ impl Host for Daemon {
 
     fn take(&self, number: u64, hear: HearOn) -> Result<Box<dyn Source>> {
         let shell = ShellId(number);
-        let answer = self.0.ask(&Ask::Take { shell }, &[])?;
+        // Its state may take long to write down. So that one that hangs is not waited for as long, it
+        // is asked something short first.
+        self.list()?;
+        let answer = self.0.question(&Ask::Take { shell }, &[])?.answer(Instant::now() + LONG_PATIENCE)?;
         let Tell::Taken { pid, size, blank, redraws, .. } = answer.tell else { bail!("the daemon said {:?}", answer.tell) };
         self.shell(shell, pid, size, answer.handed, answer.code, |writer| hear(State { bytes: &answer.state, size, blank, redraws }, writer))
     }
@@ -283,6 +449,10 @@ impl Host for Daemon {
     fn join(&self, number: u64, size: Size, watches: bool, hear: HearOn) -> Result<Box<dyn Source>> {
         if !may_share(self.0.shares.load(Ordering::Relaxed), cfg!(target_os = "macos")) {
             bail!(OLD);
+        }
+        if self.is_silent() {
+            // It may have woken since.
+            self.list()?;
         }
         let id = ShellId(number);
         let (body, input) = self.0.bodies.join(id, size, watches, hear)?;
@@ -324,19 +494,64 @@ impl Drop for Daemon {
     }
 }
 
+/// The way to the daemon, on which one speaks at a time.
+struct Speaks {
+    line: Mutex<Line>,
+    /// A message went only in part, and what follows would be taken for the rest of it. The line
+    /// stays, as the daemon would read the shells that are held here once it has ended.
+    torn: AtomicBool,
+}
+
+impl Speaks {
+    /// One that hangs hears it once it wakes, if there is room on the line.
+    fn send(&self, ask: &impl Serialize, rest: &[u8]) -> Result<()> {
+        let line = lock(&self.line);
+        if self.torn.load(Ordering::Acquire) {
+            return Err(Silent.into());
+        }
+        send(&line, ask, With { rest, handed: None }).map_err(|why| {
+            if !is_late(&why) {
+                return why;
+            }
+            self.torn.store(true, Ordering::Release);
+            Silent.into()
+        })
+    }
+}
+
 impl Link {
     fn send(&self, ask: &impl Serialize, rest: &[u8]) -> Result<()> {
-        send(&self.sending.lock().unwrap_or_else(PoisonError::into_inner), ask, With { rest, handed: None })
+        self.unread.fetch_add(rest.len() as u64, Ordering::Relaxed);
+        self.way.send(ask, rest)
     }
 
     fn ask(&self, ask: &Ask, rest: &[u8]) -> Result<Answer> {
-        let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
-        self.send(ask, rest)?;
-        let answer = answers.recv().context("background session service has stopped")?;
-        match answer.tell {
-            Tell::Refused { why } => bail!(why),
-            _ => Ok(answer),
+        self.question(ask, rest)?.answer(Instant::now() + self.patience())
+    }
+
+    fn patience(&self) -> Duration {
+        PATIENCE + Duration::from_secs(self.unread.load(Ordering::Relaxed) / PACE)
+    }
+
+    fn question(&self, ask: &Ask, rest: &[u8]) -> Result<Question<'_>> {
+        let answers = lock(&self.answers);
+        if *lock(&self.owed) {
+            return Err(Silent.into());
         }
+        self.send(ask, rest)?;
+        Ok(Question { link: self, answers })
+    }
+
+    fn is_silent(&self) -> bool {
+        // Somebody may have ended it because it hung, and then another can begin.
+        !self.gone.load(Ordering::Acquire) && (self.quiet.load(Ordering::Acquire) || self.way.torn.load(Ordering::Acquire) || *lock(&self.owed))
+    }
+
+    fn leave(&self, shell: ShellId, state: &[u8]) -> bool {
+        // Much of it does not fit on the line of one that hangs, and would be the last that this one
+        // is told. The shell is worth more than its text.
+        let fits = state.len() <= LITTLE || self.ask(&Ask::List, &[]).is_ok();
+        self.send(&Ask::Leave { shell }, if fits { state } else { &[] }).is_ok()
     }
 
     fn hold(&self, shell: ShellId, lines: usize) {
@@ -347,7 +562,40 @@ impl Link {
     }
 
     fn close(&self) {
-        let _ = self.sending.lock().unwrap_or_else(PoisonError::into_inner).shutdown(Shutdown::Both);
+        let _ = lock(&self.way.line).shutdown(Shutdown::Both);
+    }
+}
+
+/// So much always fits on a line where nobody reads.
+const LITTLE: usize = 16 << 10;
+
+/// For answers that nobody waits for any more.
+struct Returns {
+    way: Arc<Speaks>,
+    owed: Owed,
+    quiet: Arc<AtomicBool>,
+}
+
+impl Returns {
+    /// Gives back what came with one. The daemon takes the shell for held here: one that was
+    /// begun has been replaced by now, and one that was taken up runs on.
+    fn give_back(&self, answer: Answer) {
+        let (shell, ask) = match answer.tell {
+            Tell::Started { shell, .. } => (shell, Ask::End { shell }),
+            Tell::Taken { shell, .. } => (shell, Ask::Leave { shell }),
+            _ => return,
+        };
+        drop(answer.handed);
+        if FETCHES {
+            self.send(&Ask::Got { shell }, &[]);
+        }
+        self.send(&ask, &answer.state);
+    }
+
+    fn send(&self, ask: &Ask, rest: &[u8]) {
+        // If the daemon is gone, so is what it had. If it hangs again it has the shell until this
+        // process ends, and keeps it then.
+        let _ = self.way.send(ask, rest);
     }
 }
 
@@ -376,7 +624,7 @@ fn launch(mut command: Command) -> Result<Child> {
 
 /// Passes on what the daemon says until it is gone. Whoever waits for the end of a shell
 /// then hears that nobody will tell.
-fn listen(stream: &Line, told: &Sender<Answer>, wanted: &Wanted, #[cfg(unix)] bodies: &Arc<Bodies>) {
+fn listen(stream: &Line, told: &Sender<Answer>, late: &Returns, wanted: &Wanted, #[cfg(unix)] bodies: &Arc<Bodies>) {
     let mut shells: HashMap<ShellId, Sender<u32>> = HashMap::new();
     // One may end while it is on its way here, and that is heard of first.
     let mut ended: HashMap<ShellId, u32> = HashMap::new();
@@ -399,8 +647,10 @@ fn listen(stream: &Line, told: &Sender<Answer>, wanted: &Wanted, #[cfg(unix)] bo
             }
             #[cfg(unix)]
             Tell::Share { shell } => {
+                // It is awake, and the shell needs a line of its own.
+                late.quiet.store(false, Ordering::Release);
                 if !bodies.share(*shell) {
-                    let _ = send(stream, &Ask::Keeps { shell: *shell }, With::default());
+                    late.send(&Ask::Keeps { shell: *shell }, &[]);
                 }
                 continue;
             }
@@ -421,7 +671,17 @@ fn listen(stream: &Line, told: &Sender<Answer>, wanted: &Wanted, #[cfg(unix)] bo
             Tell::Started { redraws, clears, .. } | Tell::Taken { redraws, clears, .. } => handed.map(|(terminal, note)| (terminal.that_redraws(redraws).that_clears(clears), note)),
             _ => handed,
         };
-        if told.send(Answer { tell, state: received.rest, handed, code }).is_err() {
+        let answer = Answer { tell, state: received.rest, handed, code };
+        let mut owed = lock(&late.owed);
+        if *owed {
+            if let Tell::Started { shell, .. } | Tell::Taken { shell, .. } = &answer.tell {
+                shells.remove(shell);
+            }
+            late.give_back(answer);
+            // Only now may something be asked, so that it finds what was given back.
+            *owed = false;
+            late.quiet.store(false, Ordering::Release);
+        } else if told.send(answer).is_err() {
             return;
         }
     }
@@ -507,11 +767,10 @@ impl Source for Shell {
     }
 
     fn leave(mut self: Box<Self>, state: &mut dyn FnMut() -> Vec<u8>) -> bool {
-        self.left = match self.body.leave(state) {
-            Some(left) => left,
-            None => self.link.send(&Ask::Leave { shell: self.id }, &state()).is_ok(),
-        };
-        self.left
+        let left = self.body.leave(state).unwrap_or_else(|| self.link.leave(self.id, &state()));
+        // One that hangs has it until this process ends, and keeps it then. Nobody meant to end it.
+        self.left = left || self.link.is_silent();
+        left
     }
 }
 
@@ -597,8 +856,10 @@ impl Source for Shell {
         if let Some(session) = self.session.take() {
             session.stop();
         }
-        self.left = self.link.send(&Ask::Leave { shell: self.id }, &state()).is_ok();
-        self.left
+        let left = self.link.leave(self.id, &state());
+        // One that hangs has it until this process ends, and keeps it then. Nobody meant to end it.
+        self.left = left || self.link.is_silent();
+        left
     }
 }
 
@@ -734,6 +995,58 @@ mod tests {
         let _later = UnixListener::bind(folder.join(name(PROTOCOL + 1))).unwrap();
         assert_eq!(Daemon::stranger(&own), Some(PROTOCOL + 1));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_shell_that_comes_when_nobody_waits_any_more_is_given_back() {
+        let (here, daemon) = Line::pair().unwrap();
+        let link = Daemon::over(Path::new("nobody listens here"), here, None, PROTOCOL).unwrap();
+        let hears = || receive::<Ask>(&daemon).unwrap().unwrap();
+        let shell = ShellId(7);
+        let size = Size { rows: 24, columns: 80, width: 640, height: 384 };
+        let taken = Tell::Taken { shell, pid: None, size, blank: false, redraws: false, clears: false };
+        let started = Tell::Started { shell, pid: None, redraws: false, clears: false };
+        for (tell, back) in [(taken, Ask::Leave { shell }), (started, Ask::End { shell })] {
+            let late = link.0.question(&Ask::Take { shell }, &[]).unwrap().answer(Instant::now());
+            assert!(late.err().unwrap().is::<Silent>() && link.is_silent());
+            assert!(link.list().unwrap_err().is::<Silent>(), "it is asked before it has answered");
+            assert_eq!(hears().message.unwrap(), Ask::Take { shell });
+            send(&daemon, &tell, With { rest: b"its state", handed: None }).unwrap();
+            let given = hears();
+            assert_eq!((given.message.unwrap(), &given.rest[..]), (back, &b"its state"[..]));
+            while link.is_silent() {
+                thread::yield_now();
+            }
+        }
+        // One that is ended while it hangs is gone, and another can begin.
+        assert!(link.0.question(&Ask::List, &[]).unwrap().answer(Instant::now()).is_err() && link.is_silent() && !link.is_gone());
+        drop(daemon);
+        while link.is_silent() {
+            thread::yield_now();
+        }
+        assert!(link.is_gone());
+    }
+
+    #[test]
+    fn nothing_is_told_after_a_message_that_went_only_in_part() {
+        let (here, daemon) = Line::pair().unwrap();
+        let link = Daemon::over(Path::new("nobody listens here"), here, None, PROTOCOL).unwrap();
+        let shell = ShellId(7);
+        assert!(link.0.question(&Ask::Take { shell }, &[]).unwrap().answer(Instant::now()).is_err());
+        receive::<Ask>(&daemon).unwrap().unwrap();
+        // It comes late, and is given back to one that reads nothing more.
+        let size = Size { rows: 24, columns: 80, width: 640, height: 384 };
+        let state = vec![b'x'; 8 << 20];
+        send(&daemon, &Tell::Taken { shell, pid: None, size, blank: false, redraws: false, clears: false }, With { rest: &state, handed: None }).unwrap();
+        while *lock(&link.0.owed) {
+            thread::yield_now();
+        }
+        assert!(link.is_silent());
+        assert!(link.0.send(&Ask::List, &[]).unwrap_err().is::<Silent>());
+        link.0.close();
+        let mut got = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut &daemon, &mut got);
+        assert!(got.len() < state.len() && got.ends_with(b"xxxx"), "{} bytes, and at the end {:?}", got.len(), String::from_utf8_lossy(&got[got.len().saturating_sub(80)..]));
     }
 
     #[test]

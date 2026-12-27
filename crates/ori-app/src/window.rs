@@ -1,38 +1,30 @@
-//! One window: where its panes are, and putting them and the chrome together
-//! into a picture.
+//! One window: where its panes are, what the system says of it and is told, and getting its
+//! picture onto the screen.
 
 use crate::access::{Access, Sight};
-use crate::backdrop::Behind;
-use crate::buttons::Controls;
+use crate::backdrop::{Behind, under_panes};
 use crate::choice::words;
-use crate::chrome::{self, Area, Sign};
-use crate::commands::Handler;
-use crate::effects::{self, Motion, Move};
-use crate::floats::{self, Grip as Edges};
+use crate::chrome::Area;
+use crate::effects::{self, Motion};
+use crate::floats;
 use crate::console::{Consoles, Site};
 use crate::graphics::{Canvas, Graphics, Shown};
-use crate::overlay::{Open, Overlay};
-use crate::painting::{self, Front};
-use crate::pace::{Rarely, Title};
-use crate::pane::Look;
-use crate::room::{Room, grown, quad_rect};
-use crate::screen;
-use crate::scrollbar::{Grip, Shows, Strip};
+use crate::overlay::Overlay;
+use crate::painting;
+use crate::pace::{Pictures, Title, sooner};
+use crate::picture::{Basis, ForBars, ForPanes, Hand, Lent, Picture, Typing};
+pub use crate::picture::{Hold, Scene, Under};
+use crate::room::{Room, quad_rect};
+use crate::scrollbar::{Shows, Strip};
 use crate::settings::{Bar, Edge, Full, LEAST_LIST, MOST_LIST, Now, Style};
 use crate::system::{self, Native};
-use crate::theme::Theme;
-use crate::themes::look;
-use crate::views::Views;
 use anyhow::{Context, Result};
-use ori_core::Registry;
-use ori_mux::{Axis, Divider, FloatId, Frame, Layout, PaneId, Rect, Side, Tab, TabId, WindowId};
+use ori_mux::{FloatId, Frame, Layout, PaneId, Rect, Side, Tab, TabId, WindowId};
 use ori_render::capture::Shot;
-use ori_render::quad::{self, Quad};
+use ori_render::quad;
 use ori_render::software;
 use ori_render::text::{Cells, Text};
-use ori_ui::{Painted, Ruler, paint};
 use ori_vt::input::{Button, Mods};
-use ori_vt::palette::Slot;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,28 +33,11 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, UserAttentionType, Window as Handle};
 
-/// How far from a divider or the window's edge it can still be taken. Panes have
-/// only padding there.
-const REACH: f64 = 4.0;
-/// How long a corner of a floating pane is along both of its edges.
-const CORNER: f64 = 16.0;
-/// Blinking ends this long after the person last did something, and with it
-/// the last reason to draw.
-const REST: Duration = Duration::from_secs(15);
-
-/// How long the pointer rests on a tab before its picture comes. Once one is
-/// open, those of other tabs come at once.
-const REST_ON_TAB: Duration = Duration::from_millis(450);
-/// The width of that picture in logical pixels.
-const PICTURE: f64 = 320.0;
-
 /// A window whose picture is not wanted for this long cannot be seen.
 const UNWANTED: Duration = Duration::from_millis(900);
-/// How long a pane that rings is lit up, how much of it that covers, of 255, and how far
-/// apart two such moments are at least.
-const FLASH: Duration = Duration::from_millis(120);
-const FLASH_COVERS: u8 = 48;
-const FLASHES: Duration = Duration::from_millis(500);
+/// How long a screen reader waits for the picture that tells it what is new. A window on show
+/// has drawn it by then, and nothing is made twice.
+const UNHEARD: Duration = Duration::from_millis(100);
 
 words! {
     /// How a new window comes up.
@@ -125,79 +100,6 @@ impl Asked {
     }
 }
 
-/// What the app has that a window draws from.
-pub struct Scene<'a> {
-    pub session: &'a ori_mux::Session,
-    pub consoles: &'a mut Consoles,
-    pub asleep: &'a std::collections::HashMap<ori_mux::ContentId, crate::restore::Was>,
-    pub theme: &'a Theme,
-    pub tab_colors: &'a crate::theme::TabColors,
-    pub text: &'a mut Text,
-    pub registry: &'a Registry<Handler>,
-    /// What others show around the panes.
-    pub views: &'a Views,
-    /// The panes that are typed into together.
-    pub together: &'a std::collections::BTreeSet<ori_mux::ContentId>,
-    /// What keys mean now, if not the usual.
-    pub mode: Option<&'a str>,
-    /// What is wrong with the settings.
-    pub problem: Option<String>,
-    pub signs: Vec<Sign>,
-    /// When effects may move.
-    pub moves: Move,
-    pub controls: &'a Controls,
-}
-
-/// What lies under the pointer.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Under {
-    Edge(ResizeDirection),
-    /// Between a list of tabs and the panes.
-    ListEdge,
-    Area(Area),
-    Divider(Divider),
-    /// The edge of a floating pane.
-    Float(FloatId, Edges),
-    /// The mark that a pane is pulled by.
-    Handle(ori_mux::PaneId),
-    Pane(ori_mux::PaneId),
-    /// The room of the scrollbar beside its text, whether that shows or not.
-    Scrollbar(ori_mux::PaneId),
-    Nothing,
-}
-
-impl Under {
-    /// What to light once the bar is laid out anew and `there` lies under a pointer that did not
-    /// move. A pane hears of the pointer when it moves, so none is entered by this.
-    fn settled(self, there: Self) -> Self {
-        match (self, there) {
-            (Self::Area(_), Self::Area(_)) => there,
-            (Self::Area(_), _) => Self::Nothing,
-            _ => self,
-        }
-    }
-}
-
-/// What a pressed button has hold of until it is let go.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Hold {
-    Area(Area),
-    /// A part of the bar that the window can be moved by, and where it was pressed.
-    Bar(Area, (f64, f64)),
-    /// With the distance from the divider's start to the pointer.
-    Divider(Divider, i32),
-    /// The edge of the list of tabs, with the same distance.
-    List(i32),
-    /// The edge of a floating pane, with the same distance both ways.
-    Float(FloatId, Edges, (i32, i32)),
-    Pane(ori_mux::PaneId),
-    Scrollbar(ori_mux::PaneId, Grip),
-    /// Something in a pane that leads somewhere.
-    Link(ori_mux::PaneId),
-    /// A tab or pane to be dragged, and where it was pressed.
-    Part(ori_mux::Part, (f64, f64)),
-}
-
 pub struct Window {
     pub id: WindowId,
     pub handle: Arc<Handle>,
@@ -225,24 +127,15 @@ pub struct Window {
     pub behind: Behind,
     /// How far effects are, if there are any.
     pub motion: Option<Motion>,
-    /// An effect is not at its end yet.
-    pub moving: bool,
-    /// How many of the quads are of the panes, and what is under them.
-    paned: usize,
     /// Whether a tab shows its picture under the pointer.
     pub preview: bool,
     pub focused: bool,
     pub title: Title,
+    /// The one that the desktop was given last. Not every system says it when asked.
+    entitled: String,
     /// It was marked for the person's attention and they have not looked since.
     pub calls: bool,
-    /// The pane that is lit up, and until when.
-    flash: Option<(PaneId, Instant)>,
-    flashes: Rarely,
     pub preedit: String,
-    /// The next frame is drawn even if no grid changed.
-    stale: bool,
-    /// Blinking is counted from here, so that typing shows the cursor.
-    lit: Instant,
     /// When to look again although nothing happened.
     pub deadline: Option<Instant>,
     /// The system said that nobody can see it.
@@ -270,13 +163,18 @@ pub struct Window {
     pub pressed: Option<(Instant, Under)>,
     /// How many were shown so far.
     frames: u64,
+    pub pictures: Pictures,
+    /// One that is wanted waits for the screen.
+    held_back: bool,
+    /// What is new was laid out already, and is still to be shown.
+    unseen: bool,
+    /// The size of the last one.
+    pictured_size: PhysicalSize<u32>,
+    /// Somebody else says when the next picture is wanted.
+    is_called: bool,
     pub caret: Caret,
     /// How far down the screen the window begins, on systems that tell.
     top: Option<i32>,
-    /// The hidden tab under the pointer, and since when.
-    rests: Option<(TabId, Instant)>,
-    /// The tab whose picture is open.
-    pub pictured: Option<TabId>,
     /// Missing until screen readers can find the window.
     pub access: Option<Access>,
     /// What they were told is no longer so.
@@ -287,14 +185,8 @@ pub struct Window {
     pub sides: [f64; 2],
     /// How far down each panel is.
     pub scrolled: HashMap<u32, f64>,
-    chrome: Painted<Area>,
-    /// The lines between the panes, and then those of each floating pane. They lie under
-    /// the pane that floats over them.
-    lines: Vec<Vec<Quad>>,
-    over: Painted<Area>,
-    /// The glyphs the chrome was painted with, unless it has to be done again.
-    painted: Option<u64>,
-    quads: Vec<Quad>,
+    /// What it shows, as far as it was put together.
+    pub picture: Picture,
 }
 
 /// Whether the tabs show, with so many of them.
@@ -344,6 +236,11 @@ impl Window {
         Self {
             id,
             size: handle.inner_size(),
+            pictures: Pictures::default(),
+            held_back: false,
+            unseen: false,
+            pictured_size: PhysicalSize::default(),
+            is_called: is_called(&handle),
             sought: Asked::default(),
             opened: None,
             handle,
@@ -359,17 +256,12 @@ impl Window {
             blur: None,
             behind: Behind::new(settings.paper.clone()),
             motion: None,
-            moving: false,
-            paned: 0,
             preview: settings.preview,
             focused: false,
             title: Title::default(),
+            entitled: String::new(),
             calls: false,
-            flash: None,
-            flashes: Rarely::default(),
             preedit: String::new(),
-            stale: true,
-            lit: Instant::now(),
             deadline: None,
             covered: false,
             unwanted: false,
@@ -387,18 +279,12 @@ impl Window {
             frames: 0,
             caret: Caret::default(),
             top: None,
-            rests: None,
-            pictured: None,
             access: None,
             untold: false,
             overlay: None,
             sides: [0.0; 2],
             scrolled: HashMap::new(),
-            chrome: Painted::default(),
-            lines: Vec::new(),
-            over: Painted::default(),
-            painted: None,
-            quads: Vec::new(),
+            picture: Picture::new(Instant::now()),
         }
     }
 
@@ -435,12 +321,67 @@ impl Window {
         Some(opening(now, text, scale).to_physical(scale)).filter(|size| *size != self.size)
     }
 
-    /// Draws everything anew, the chrome too.
+    /// Draws everything anew, the bars and what is open over the panes too. Opening and closing
+    /// that needs both, as the bars look otherwise beneath it.
     pub fn refresh(&mut self) {
-        self.painted = None;
-        self.stale = true;
+        self.picture.refresh_bars();
+        self.refresh_overlay();
+    }
+
+    /// Something in the bars is new, and nothing in what is open over the panes.
+    pub fn refresh_bars(&mut self) {
+        self.picture.refresh_bars();
+        self.ask();
+    }
+
+    /// Something in what is open over the panes is new, and nothing in the bars.
+    pub fn refresh_overlay(&mut self) {
+        self.picture.refresh_overlay();
+        self.ask();
+    }
+
+    /// Something else is under the pointer now, and whatever is lit for it changes.
+    pub fn point(&mut self, under: Under) -> Under {
+        let before = std::mem::replace(&mut self.under, under);
+        let lit = |u: &Under| matches!(u, Under::Area(_) | Under::Divider(_) | Under::ListEdge | Under::Handle(_) | Under::Scrollbar(_));
+        if before != under && [before, under].iter().any(lit) {
+            // A button of the bars may still be lit from before something opened.
+            if self.overlay.is_some() && (!lit(&before) || self.picture.is_over(before)) { self.refresh_overlay() } else { self.refresh() }
+        }
+        before
+    }
+
+    fn ask(&mut self) {
         self.asked.get_or_insert_with(Instant::now);
+        self.redraw();
+    }
+
+    /// Draws what is new. The chrome stays as it is.
+    pub fn redraw(&mut self) {
+        if self.is_read() {
+            // The picture may never be wanted, and what it shows is told all the same.
+            let now = Instant::now();
+            self.asked.get_or_insert(now);
+            sooner(&mut self.deadline, now + UNHEARD);
+        }
         self.handle.request_redraw();
+    }
+
+    /// Whether a screen reader is there.
+    fn is_read(&self) -> bool {
+        self.access.as_ref().is_some_and(Access::wanted)
+    }
+
+    /// Whether a reader waits for what the system wants no picture of.
+    pub fn is_unheard(&self) -> bool {
+        self.asked.is_some() && self.is_read()
+    }
+
+    /// Tells screen readers what a picture would show now. It is still to be drawn.
+    pub fn tell_undrawn(&mut self, scene: &mut Scene) {
+        let new = self.compose(scene);
+        self.unseen |= new;
+        self.tell(scene, new);
     }
 
     pub fn is_hidden(&self) -> bool {
@@ -490,7 +431,7 @@ impl Window {
 
     /// The person did something: the cursor starts its blink again.
     pub fn light(&mut self) {
-        self.lit = Instant::now();
+        self.picture.lit = Instant::now();
         self.handle.request_redraw();
     }
 
@@ -539,7 +480,7 @@ impl Window {
 
     /// Whether it was drawn, so that it is known where everything is.
     pub fn drawn(&self) -> bool {
-        !self.chrome.areas.is_empty()
+        !self.picture.chrome.areas.is_empty()
     }
 
     pub fn move_list_edge(&mut self, to: i32) {
@@ -559,6 +500,18 @@ impl Window {
     pub fn entitle(&mut self, title: &str) {
         if let Some(title) = self.title.give(title, Instant::now()) {
             self.handle.set_title(title);
+            self.entitled = title.into();
+        }
+    }
+
+    /// Gives the desktop the title that had to wait.
+    pub fn entitle_in_time(&mut self, now: Instant) {
+        if let Some(title) = self.title.give_waiting(now) {
+            self.handle.set_title(title);
+            self.entitled = title.into();
+            if self.is_read() {
+                self.refresh();
+            }
         }
     }
 
@@ -569,11 +522,9 @@ impl Window {
         }
     }
 
-    /// Lights up a pane. More than three times a second can give people a seizure.
+    /// Lights up a pane, unless it did so just now.
     pub fn flash(&mut self, pane: PaneId) {
-        let now = Instant::now();
-        if self.flashes.may(FLASHES, now) {
-            self.flash = Some((pane, now + FLASH));
+        if self.picture.flash(pane, Instant::now()) {
             self.refresh();
         }
     }
@@ -627,369 +578,85 @@ impl Window {
     }
 
     pub fn area(&self, area: Area) -> Option<quad::Rect> {
-        self.chrome.areas.iter().find(|(a, _)| *a == area).map(|(_, r)| *r)
+        self.picture.area(area)
     }
 
     /// What is at a point of the window.
     pub fn at(&self, x: i32, y: i32) -> Under {
-        let (size, room) = (self.size, self.room());
-        let reach = room.pixels(REACH);
-        if room.edged {
-            // The bar at the edge is not to be missed for it.
-            let bar = self.overlay.is_none() && self.strip_at(&self.layout, x, y).is_some();
-            let reach = if bar { room.pixels(chrome::LINE) } else { reach };
-            let near = |at: i32, length: u32| if at < reach { -1 } else { i32::from(at >= length as i32 - reach) };
-            use ResizeDirection as D;
-            let edge = match (near(x, size.width), near(y, size.height)) {
-                (-1, -1) => Some(D::NorthWest),
-                (0, -1) => Some(D::North),
-                (1, -1) => Some(D::NorthEast),
-                (-1, 0) => Some(D::West),
-                (1, 0) => Some(D::East),
-                (-1, 1) => Some(D::SouthWest),
-                (0, 1) => Some(D::South),
-                (1, 1) => Some(D::SouthEast),
-                _ => None,
-            };
-            if let Some(edge) = edge {
-                return Under::Edge(edge);
-            }
-        }
-        if self.overlay.is_some() {
-            // It has the pointer too, wherever that is.
-            return self.over.at(x, y).map_or(Under::Nothing, |a| Under::Area(*a));
-        }
-        let tabs = room.bars().tabs;
-        if room.along() == Axis::Column && room.barred && (tabs.y..tabs.bottom()).contains(&y) {
-            // Most of its reach is over the panes, not over the crosses of the tabs.
-            let (edge, line) = (room.list_edge(), room.pixels(chrome::LINE));
-            let (before, after) = if room.side == Side::Left { (line, reach) } else { (reach, line) };
-            if (edge - before..edge + after).contains(&x) {
-                return Under::ListEdge;
-            }
-        }
-        if let Some(area) = self.chrome.at(x, y) {
-            return Under::Area(*area);
-        }
-        let (corner, mut layout) = (room.pixels(CORNER), &self.layout);
-        for float in self.layout.floats.iter().rev() {
-            if let Some(grip) = Edges::at(float.rect, reach, corner, (x, y)) {
-                return Under::Float(float.id, grip);
-            }
-            if float.rect.contains(x, y) {
-                layout = &float.layout;
-                break;
-            }
-        }
-        if layout.panes.len() > 1
-            && let Some((id, _)) = layout.panes.iter().find(|(_, r)| room.grip(*r).is_some_and(|g| g.contains(x, y)))
-        {
-            return Under::Handle(*id);
-        }
-        // The nearer of two dividers that meet is the one that is hit itself.
-        let divider = |by| layout.dividers.iter().find(|d| grown(d.rect, by).contains(x, y)).copied();
-        if divider(0).is_none()
-            && let Some(pane) = self.strip_at(layout, x, y)
-        {
-            return Under::Scrollbar(pane);
-        }
-        if let Some(divider) = divider(0).or_else(|| divider(reach)).filter(|_| room.frame().area.contains(x, y)) {
-            return Under::Divider(divider);
-        }
-        layout.panes.iter().find(|(_, r)| r.contains(x, y)).map_or(Under::Nothing, |(id, _)| Under::Pane(*id))
+        let basis = Basis { room: self.room(), scale: self.handle.scale_factor(), font_size: self.font_size, style: &self.style, layout: &self.layout };
+        self.picture.at(&basis, self.overlay.is_some(), &self.strips, (x, y))
     }
 
-    fn paint_chrome(&mut self, scene: &mut Scene) {
-        self.lay_chrome(scene);
-        // A button may have gone from under a pointer that rests, as the one for a new tab
-        // does with each tab. It would stay lit until the pointer moves.
-        if self.hold.is_none() {
-            let under = self.under.settled(self.at(self.pointer.0 as i32, self.pointer.1 as i32));
-            if under != self.under {
-                self.under = under;
-                // Once only: what is lit does not decide where things are.
-                self.lay_chrome(scene);
-            }
-        }
-    }
-
-    fn lay_chrome(&mut self, scene: &mut Scene) {
-        let Some(window) = scene.session.window(self.id) else { return };
-        let front = Front {
-            window,
-            room: self.room(),
-            buttons: self.native.buttons(&self.handle, self.style.frame == Edge::Ours),
-            layout: &self.layout,
-            under: self.under,
-            hold: self.hold.map(|h| h.1),
-            mark: self.mark,
-            pointer: self.pointer.1 as i32,
-            preedit: &self.preedit,
-            covered: self.overlay.is_some(),
-            scrolled: &self.scrolled,
-        };
-        let lines = std::iter::once(None).chain(self.layout.floats.iter().map(Some)).map(|f| painting::plain(front.lines(scene, f)).collect()).collect();
-        let (pieces, scale) = (front.pieces(scene), front.room.scale);
-        self.lines = lines;
-        self.chrome.quads.clear();
-        self.chrome.areas.clear();
-        self.chrome.cursor = None;
-        painting::draw(&pieces, scale, scene.text, &mut self.scrolled, &mut self.chrome);
-        // Only now is it known how wide the tabs are.
-        let thick = 2 * self.room().frame().divider;
-        outline_held(&mut self.chrome, self.held, thick as i32, scene.theme.chrome.accent);
-        self.native.maximizes_at(self.chrome.areas.iter().find(|a| a.0 == Area::Button("window.maximize")).map(|a| a.1));
-        self.paint_overlay(scene);
-        self.painted = Some(scene.text.generation());
-    }
-
-    fn paint_overlay(&mut self, scene: &mut Scene) {
-        self.over = Painted::default();
-        let room = self.room();
-        let (scale, inside, top) = (room.scale, room.inside(), room.frame().area.y);
-        let Some(overlay) = &mut self.overlay else { return };
-        let pixels = |length| room.pixels(length);
-        let margin = pixels(painting::OVERLAY);
-        let y = top + margin;
-        let colors = &scene.theme.chrome;
-        let centred = |width: i32, y, height| quad::Rect { x: inside.x + (inside.width as i32 - width) / 2, y, width, height };
-        if let Open::Settings(screen) = &mut overlay.open {
-            let full = pixels(screen::SIZE.0).min(inside.width as i32 - 2 * margin).max(1);
-            let room = inside.bottom() - margin - y;
-            let area = centred(full, y, pixels(screen::SIZE.1).min(room).max(1));
-            let hover = if let Under::Area(area) = self.under { Some(area) } else { None };
-            let view = screen.view(colors, hover, &self.preedit, full as f64 / scale, &mut Ruler { text: scene.text, scale });
-            paint(&view, area, colors.surface, scale, scene.text, &mut self.over);
-            screen.painted(self.over.offset);
-        }
-        let below = if overlay.screen().is_some() { y + 2 * margin } else { y };
-        if let Open::Theme(making) = &mut overlay.open {
-            // At the side, so that the panes and the tabs are seen in the colours.
-            let area = inside.width.min(pixels(look::WIDTH) as u32);
-            let area = quad::Rect { x: inside.right() - area as i32, y: top, width: area as i32, height: inside.bottom() - top };
-            let hover = if let Under::Area(area) = self.under { Some(area) } else { None };
-            let hover = if let Some(Area::Theme(spot)) = hover { Some(spot) } else { None };
-            let view = making.view(colors, hover, &self.preedit, &|spot| spot.map_or(Area::Panel, Area::Theme), &mut Ruler { text: scene.text, scale });
-            paint(&view, area, colors.surface, scale, scene.text, &mut self.over);
-            return making.painted(self.over.offset);
-        }
-        let Some(picker) = overlay.picker_mut() else { return };
-        let width = pixels(picker.width()).min(inside.width as i32 - 2 * margin).max(1);
-        let height = picker.fit(inside.bottom() - margin - below, scale);
-        let view = picker.view(colors, &self.preedit, &mut Ruler { text: scene.text, scale });
-        let place = match picker.place {
-            Some(place) => painting::beside(place, (width, height), inside),
-            None => centred(width, below, height),
-        };
-        paint(&view, place, colors.surface, scale, scene.text, &mut self.over);
-    }
-
-    /// Opens and closes the picture of a tab as the pointer rests and moves on.
-    /// Says whether that changed, and gives the time to look again.
-    fn rest(&mut self, active: TabId, now: Instant) -> (bool, Option<Instant>) {
-        let on = match self.under {
-            // What is open over the panes, as the menu of that tab, is not to be covered.
-            Under::Area(Area::Tab(id) | Area::CloseTab(id)) if self.preview && id != active && self.hold.is_none() && self.overlay.is_none() => Some(id),
-            _ => None,
-        };
-        self.rests = on.map(|id| self.rests.filter(|r| r.0 == id).unwrap_or((id, now)));
-        let ripe = |since: Instant| self.pictured.is_some() || now >= since + REST_ON_TAB;
-        let pictured = self.rests.filter(|(_, since)| ripe(*since)).map(|(id, _)| id);
-        let waits = self.rests.filter(|_| pictured.is_none()).map(|(_, since)| since + REST_ON_TAB);
-        (std::mem::replace(&mut self.pictured, pictured) != pictured, waits)
-    }
-
-    /// Adds the picture of a tab, under its place in the bar: the same text, set
-    /// as small as it has to be.
-    fn picture(&mut self, tab: &Tab, scene: &mut Scene) {
-        let (Some(at), scale) = (self.area(Area::Tab(tab.id())), self.scale()) else { return };
-        let room = self.room();
-        let (frame, inside) = (room.frame(), room.inside());
-        let shrunk = (PICTURE * scale / frame.area.width as f64).min(0.5);
-        let cells = scene.text.cells((self.font_size as f64 * scale * shrunk) as f32, self.style.line_height);
-        // Cells are whole pixels, so the two directions shrink a little apart.
-        let (across, down) = (cells.width as f64 / self.cells.width as f64, cells.height as f64 / self.cells.height as f64);
-        let border = room.pixels(chrome::LINE);
-        let (width, height) = ((frame.area.width as f64 * across) as i32, (frame.area.height as f64 * down) as i32);
-        let (width_all, height_all) = (width + 2 * border, height + room.pixels(chrome::CARD));
-        let (x, y) = match self.style.side {
-            Side::Top => (at.x, at.y + at.height + border),
-            Side::Bottom => (at.x, at.y - height_all - border),
-            Side::Left => (at.x + at.width + 2 * border, at.y),
-            Side::Right => (at.x - width_all - 2 * border, at.y),
-        };
-        let area = quad::Rect { x: x.min(inside.right() - width_all).max(inside.x), y: y.min(inside.bottom() - height_all).max(inside.y), width: width_all, height: height_all };
-        let panes = tab.panes();
-        let (mut title, mut detail) = (String::new(), String::new());
-        if let Some(console) = panes.iter().find(|p| p.id == tab.focused()).and_then(|p| scene.consoles.get(&p.content)) {
-            title = console.title().into();
-            detail = console.whereabouts().map_or(console.program.clone(), |d| format!("{}  {}", console.program, d.display()));
-        }
-        let mut card = Painted::default();
-        let colors = &scene.theme.chrome;
-        paint(&chrome::card(colors, height as f64 / scale, &title, &detail), area, colors.surface, scale, scene.text, &mut card);
-        self.quads.append(&mut card.quads);
-        let whole = quad::Rect { x: area.x + border, y: area.y + border, width, height };
-        self.quads.push(Quad::solid(whole, colors.border));
-        let (x, y) = (|x: i32| whole.x + ((x - frame.area.x) as f64 * across) as i32, |y: i32| whole.y + ((y - frame.area.y) as f64 * down) as i32);
-        let (shown, mut top) = (tab.layout(&frame), 0);
-        for (id, rect) in shown.shown() {
-            // The edge of each float comes before its first pane, over what is under it.
-            if let Some(float) = shown.floats.get(top).filter(|f| f.layout.panes.first().is_some_and(|p| p.0 == id)) {
-                let r = float.rect;
-                self.quads.push(Quad::solid(quad::Rect { x: x(r.x) - border, y: y(r.y) - border, width: x(r.right()) - x(r.x) + 2 * border, height: y(r.bottom()) - y(r.y) + 2 * border }, colors.border_strong));
-                top += 1;
-            }
-            let Some(console) = panes.iter().find(|p| p.id == id).and_then(|p| scene.consoles.get_mut(&p.content)) else { continue };
-            let clip = quad::Rect { x: x(rect.x), y: y(rect.y), width: x(rect.right()) - x(rect.x), height: y(rect.bottom()) - y(rect.y) };
-            let (area, corner) = (console.site.area, console.site.corner());
-            let from = |corner: i32, area: i32| ((corner - area) as f64 * across) as i32;
-            let own = if console.steps == 0.0 { cells } else { scene.text.cells((crate::panecare::size(self.font_size, console.steps) as f64 * scale * shrunk) as f32, self.style.line_height) };
-            console.pane.screen().build(scene.text, &own);
-            console.pane.screen().draw((clip.x + from(corner.0, area.x), clip.y + from(corner.1, area.y)), clip, 255, &mut self.quads);
-        }
-    }
-
-    /// The quads of the whole window. Says whether anything is new.
+    /// Puts together what the window shows. Says whether anything is new.
     fn compose(&mut self, scene: &mut Scene) -> bool {
-        let Some(tab) = scene.session.window(self.id).map(|w| w.active()) else { return false };
-        let now = Instant::now();
-        let phase = now.duration_since(self.lit).as_millis() / self.style.blink.as_millis();
-        let lively = self.focused && now.duration_since(self.lit) < REST;
-        let all = tab.panes();
-        let shown: Vec<_> = self.layout.shown().filter_map(|(id, rect)| Some((all.iter().find(|p| p.id == id)?, rect))).collect();
-        let (mut changed, mut blinks) = (std::mem::take(&mut self.stale) | std::mem::take(&mut self.moving), false);
-        self.deadline = None;
-        let through = self.style.through.then(|| self.ground()).filter(|g| *g < u8::MAX);
-        for (pane, _) in &shown {
-            let Some(console) = scene.consoles.get_mut(&pane.content) else { continue };
-            let typed = console.pane.finding.as_ref().is_some_and(|f| f.typing);
-            let focused = self.focused && self.overlay.is_none() && pane.id == tab.focused() && !typed;
-            let blinking = lively && console.pane.blinks(focused);
-            blinks |= blinking;
-            console.pane.thicken((self.style.cursor_thickness * self.handle.scale_factor()).round() as i32);
-            console.pane.let_through(through);
-            let look = Look { focused, preedit: if focused { &self.preedit } else { "" }, blink: !blinking || phase.is_multiple_of(2), contrast: self.style.contrast };
-            let glides = console.glide(now);
-            self.deadline = self.deadline.into_iter().chain(glides).min();
-            let (new, held) = console.pane.copy(look, now);
-            changed |= new;
-            // What a program holds back is not on show yet, nor where its cursor is.
-            changed |= held.is_none() && console.go_along();
-            if std::mem::take(&mut console.pane.lost) {
-                self.painted = None;
-                changed = true;
-            }
-            if let Some(finding) = &mut console.pane.finding {
-                if finding.news() {
-                    self.painted = None;
-                    changed = true;
-                }
-                let more = finding.wants().then_some(now);
-                self.deadline = self.deadline.into_iter().chain(more).min();
-            }
-            self.deadline = self.deadline.into_iter().chain(held).min();
+        let session = scene.session;
+        let Some(window) = session.window(self.id) else { return false };
+        let (room, ground) = (self.room(), self.ground());
+        let (native, handle, ours) = (&self.native, &self.handle, self.style.frame == Edge::Ours);
+        let lent = Lent {
+            window,
+            basis: Basis { room, scale: handle.scale_factor(), font_size: self.font_size, style: &self.style, layout: &self.layout },
+            hand: Hand { at: self.pointer, under: self.under, hold: self.hold.map(|h| h.1), mark: self.mark, held: self.held },
+            typing: Typing { focused: self.focused, covered: self.overlay.is_some(), preedit: &self.preedit },
+            bars: ForBars { buttons: &|| native.buttons(handle, ours), scrolled: &mut self.scrolled, previews: self.preview },
+            panes: ForPanes { ground, strips: &mut self.strips, behind: &mut self.behind },
+            open: self.overlay.as_mut().map(|o| &mut o.open),
+        };
+        let made = self.picture.compose(lent, scene, Instant::now());
+        (self.deadline, self.under) = (made.again, made.under);
+        if made.bars {
+            self.native.maximizes_at(self.picture.area(Area::Button("window.maximize")));
         }
-        changed |= !self.strips.is_empty() && self.follow_bars(&shown, scene.consoles, scene.theme, now);
-        let (turned, waits) = self.rest(tab.id(), now);
-        changed |= turned;
-        self.deadline = self.deadline.into_iter().chain(waits).min();
-        changed |= self.flash.take_if(|f| f.1 <= now).is_some();
-        self.deadline = self.deadline.into_iter().chain(self.flash.map(|f| f.1)).min();
-        let pictured = self.pictured.and_then(|id| scene.session.tab(id));
-        for pane in pictured.iter().flat_map(|t| t.panes()) {
-            let Some(console) = scene.consoles.get_mut(&pane.content) else { continue };
-            console.pane.let_through(through);
-            let (new, held) = console.pane.copy(Look { focused: false, preedit: "", blink: true, contrast: self.style.contrast }, now);
-            changed |= new;
-            self.deadline = self.deadline.into_iter().chain(held).min();
-        }
-        if blinks {
-            self.deadline = self.deadline.into_iter().chain([self.lit + self.style.blink * (phase as u32 + 1)]).min();
-        }
-        if !changed {
-            return false;
-        }
-        // Whether what is typed goes to other panes too, which are as much in use as the one with the focus.
-        let joined = all.iter().any(|p| p.id == tab.focused() && scene.together.contains(&p.content));
-        // An overflowing atlas is emptied, and the frame made once more.
-        for _ in 0..2 {
-            for (pane, _) in &shown {
-                if let Some(console) = scene.consoles.get_mut(&pane.content) {
-                    console.pane.screen().build(scene.text, &console.site.cells);
-                }
-            }
-            if self.painted != Some(scene.text.generation()) {
-                self.paint_chrome(scene);
-            }
-            self.quads.clear();
-            let size = self.size;
-            let whole = quad::Rect { x: 0, y: 0, width: size.width as i32, height: size.height as i32 };
-            // Nothing solid may lie under what shows through, and what nobody sees is not painted.
-            // A new pane whose program holds its output back does not paint its place yet.
-            let through = self.ground();
-            let bottom = &self.layout.panes;
-            let mut paints = |id| shown.iter().find(|(p, _)| p.id == id).and_then(|(p, _)| scene.consoles.get_mut(&p.content)).is_some_and(|c| c.pane.screen().is_made());
-            let mut panes = bottom.clone();
-            panes.retain(|p| through < u8::MAX || paints(p.0));
-            let around = whole.without(panes.iter().map(|p| quad_rect(p.1)));
-            self.quads.extend(around.into_iter().map(|r| Quad::solid(r, scene.theme.chrome.base)));
-            let (picture, ground) = self.picture_under(through, scene);
-            self.quads.extend(picture);
-            // What floats lies over the panes and their lines, and under the bars.
-            let layers = std::iter::once((None, &self.layout)).chain(self.layout.floats.iter().map(|f| (Some(f.rect), &f.layout)));
-            for ((float, layout), lines) in layers.zip(&self.lines) {
-                self.quads.extend(float.map(|rect| Quad::solid(quad_rect(rect), scene.theme.chrome.base)));
-                for (pane, rect) in shown.iter().filter(|(p, _)| layout.panes.iter().any(|l| l.0 == p.id)) {
-                    if let Some(console) = scene.consoles.get_mut(&pane.content) {
-                        let origin = console.site.origin();
-                        // Text would show through what floats over it.
-                        let ground = if float.is_some() { u8::MAX } else { ground };
-                        let from = self.quads.len();
-                        let whole = quad_rect(*rect);
-                        let part = console.part_of(whole);
-                        console.pane.screen().draw_part(origin, (part, whole), ground, &mut self.quads);
-                        if self.style.fade > 0 && pane.id != tab.focused() && !(joined && scene.together.contains(&pane.content)) {
-                            console.pane.screen().fade(self.style.fade, &mut self.quads[from..]);
-                        }
-                        if self.flash.is_some_and(|f| f.0 == pane.id) {
-                            let [r, g, b] = console.pane.with(|t| t.palette().get(Slot::VisualBell).or(t.palette().get(Slot::Foreground))).unwrap_or_default();
-                            self.quads.push(Quad::solid(quad_rect(*rect), [r, g, b, FLASH_COVERS]));
-                        }
-                    }
-                    let bar = self.strips.iter().find(|s| s.pane == pane.id).and_then(|s| s.bar.as_ref());
-                    self.quads.extend(bar.into_iter().flat_map(|b| &b.quads));
-                }
-                self.quads.extend_from_slice(lines);
-            }
-            self.paned = self.quads.len();
-            self.quads.extend_from_slice(&self.chrome.quads);
-            if let Some(tab) = pictured {
-                self.picture(tab, scene);
-            }
-            self.quads.extend_from_slice(&self.over.quads);
-            if !scene.text.make_room() {
-                break;
-            }
-        }
-        true
+        made.new
     }
 
     /// What the window shows now, drawn as if for the screen.
     pub fn capture(&mut self, scene: &mut Scene, graphics: Option<&mut Graphics>) -> Result<Shot> {
-        self.stale = true;
+        self.picture.stale = true;
         self.compose(scene);
         // The person has not seen it yet.
-        self.stale = true;
+        self.picture.stale = true;
         self.handle.request_redraw();
         let size = self.size;
-        let Some(graphics) = graphics else { return Ok(software::capture(size.into(), scene.text, &self.quads)) };
+        let Some(graphics) = graphics else { return Ok(software::capture(size.into(), scene.text, &self.picture.quads)) };
         self.tell_effects(graphics.effects.as_ref(), scene.moves, scene.session, scene.consoles);
-        let area = self.under_panes();
-        graphics.capture(size.into(), scene.text, &self.quads, effects::layer(&mut self.motion, area, self.paned)).context("drawing the window")
+        let area = under_panes(&self.layout);
+        graphics.capture(size.into(), scene.text, &self.picture.quads, effects::layer(&mut self.motion, area, self.picture.paned)).context("drawing the window")
+    }
+
+    /// Whether a picture that is wanted now has to wait, for the window to be seen again or for the
+    /// screen to be done with the last one. It comes by itself then. A window of another size waits
+    /// for nothing: what is there no longer fits.
+    pub fn holds_picture(&mut self) -> bool {
+        // The driver starts after the first one, a screen reader hears what each shows, and the list
+        // of an input method stands where the last one had the cursor, over whatever covers it.
+        if self.covered && self.frames > 0 && self.preedit.is_empty() && !self.is_read() {
+            return true;
+        }
+        if self.is_called || self.size != self.pictured_size {
+            return false;
+        }
+        let until = self.pictures.waits(Instant::now());
+        sooner(&mut self.deadline, until);
+        self.held_back = until.is_some();
+        self.held_back
+    }
+
+    /// Finds out where everything is now, if a picture that would is held back. Whoever asks for
+    /// places or clicks on one goes by them, seen or not.
+    pub fn lay_out(&mut self, scene: &mut Scene) {
+        if !self.covered && !self.held_back {
+            return;
+        }
+        let until = self.deadline;
+        self.unseen |= self.compose(scene);
+        sooner(&mut self.deadline, until);
     }
 
     pub fn draw(&mut self, scene: &mut Scene, graphics: Option<&mut Graphics>) {
+        let begun = Instant::now();
+        self.held_back = false;
+        self.picture.stale |= std::mem::take(&mut self.unseen);
         (self.asked, self.unwanted) = (None, system::is_minimized(&self.handle));
         if self.canvas.is_none() {
             return;
@@ -1001,24 +668,33 @@ impl Window {
             return;
         }
         self.tell_effects(graphics.as_ref().and_then(|g| g.effects.as_ref()), scene.moves, scene.session, scene.consoles);
-        let area = self.under_panes();
+        let area = under_panes(&self.layout);
         // Only the processor goes by them.
         let lines = if matches!(self.canvas, Some(Canvas::Cpu(_))) { self.lines(scene) } else { (0, 0) };
         let Some(canvas) = &mut self.canvas else { return };
-        let layer = effects::layer(&mut self.motion, area, self.paned);
-        match canvas.show(graphics, &self.handle, scene.text, &self.quads, lines, layer) {
+        let layer = effects::layer(&mut self.motion, area, self.picture.paned);
+        match canvas.show(graphics, &self.handle, scene.text, &self.picture.quads, lines, layer) {
             Shown::Yes => {
                 self.sought.shown(self.frames, self.size);
                 self.frames += 1;
+                self.pictured_size = self.size;
+                if !self.is_called {
+                    let handle = &self.handle;
+                    self.pictures.shown(begun, || handle.current_monitor()?.refresh_rate_millihertz());
+                }
                 if std::mem::take(&mut self.fills) {
                     self.handle.set_fullscreen(Some(Fullscreen::Borderless(None)));
                 }
             }
             // Drawn when the window comes back into view.
-            Shown::Later => self.stale = true,
+            Shown::Later => self.picture.stale = true,
+            Shown::After(wait) => {
+                self.picture.stale = true;
+                sooner(&mut self.deadline, Instant::now() + wait);
+            }
             Shown::Again => self.refresh(),
         }
-        if let Some(cursor) = self.over.cursor.or(self.chrome.cursor) {
+        if let Some(cursor) = self.picture.over.cursor.or(self.picture.chrome.cursor) {
             self.tell_caret(cursor);
         } else if self.focused
             && let Some(tab) = scene.session.window(self.id).map(|w| w.active())
@@ -1054,26 +730,26 @@ impl Window {
 
     /// Everything that can be pointed at.
     pub fn areas(&self) -> Vec<(Area, quad::Rect)> {
-        self.chrome.areas.iter().chain(&self.over.areas).copied().collect()
+        self.picture.areas().collect()
     }
 
     /// Tells screen readers what changed, if there are any, now or soon.
     fn tell(&mut self, scene: &Scene, new: bool) {
         self.untold |= new;
-        if !self.untold || !self.access.as_ref().is_some_and(Access::wanted) {
+        if !self.untold || !self.is_read() {
             return;
         }
         let now = Instant::now();
         let waits = self.access.as_ref().and_then(|a| a.waits(now));
         if waits.is_some() {
-            self.deadline = self.deadline.into_iter().chain(waits).min();
+            sooner(&mut self.deadline, waits);
             return;
         }
         let Some(window) = scene.session.window(self.id) else { return };
         let title = |tab: &Tab| tab.name().map(String::from).or_else(|| painting::title(scene, painting::focused(tab)?)).unwrap_or_default();
         let active = window.active();
         let sight = Sight {
-            title: self.handle.title(),
+            title: self.entitled.clone(),
             tabs: window.tabs().iter().map(|t| (t.id(), title(t), t.id() == active.id())).collect(),
             panes: active.panes().iter().filter(|p| self.layout.pane(p.id).is_some()).map(|p| (p.id, p.content)).collect(),
             focused: active.focused(),
@@ -1092,7 +768,8 @@ impl Window {
         }
     }
 
-    pub fn state(&self, window: &ori_mux::Window, consoles: &Consoles, asleep: &std::collections::HashMap<ori_mux::ContentId, crate::restore::Was>, together: &std::collections::BTreeSet<ori_mux::ContentId>) -> Value {
+    /// `all` as it is for what is open over it.
+    pub fn state(&self, window: &ori_mux::Window, consoles: &Consoles, asleep: &std::collections::HashMap<ori_mux::ContentId, crate::restore::Was>, together: &std::collections::BTreeSet<ori_mux::ContentId>, all: bool) -> Value {
         let size = self.size;
         let rect = |x: i32, y: i32, width: i32, height: i32| json!({ "x": x, "y": y, "width": width, "height": height });
         let pane = |tab: &Tab, pane: &ori_mux::Pane| {
@@ -1111,14 +788,14 @@ impl Window {
             })
         };
         json!({
-            "id": self.id.0, "title": self.handle.title(), "focused": self.focused, "marked": self.mark.map(quad_rect).or_else(|| self.area(Area::Tab(self.held?))).map(|m| [m.x, m.y, m.width, m.height]), "frames": self.frames, "on_gpu": matches!(self.canvas, Some(Canvas::Gpu(_))), "scale": self.handle.scale_factor(), "font_size": self.font_size,
+            "id": self.id.0, "title": self.entitled, "focused": self.focused, "marked": self.mark.map(quad_rect).or_else(|| self.area(Area::Tab(self.held?))).map(|m| [m.x, m.y, m.width, m.height]), "frames": self.frames, "on_gpu": matches!(self.canvas, Some(Canvas::Gpu(_))), "scale": self.handle.scale_factor(), "font_size": self.font_size,
             "position": self.handle.outer_position().ok().map(|p| [p.x, p.y]), "width": size.width, "height": size.height, "cell": { "width": self.cells.width, "height": self.cells.height },
             "pointer_hidden": self.vanished,
-            "overlay": self.overlay.as_ref().map(Overlay::state),
-            "pictured": self.pictured.map(|t| t.0),
+            "overlay": self.overlay.as_ref().map(|o| o.state(all)),
+            "pictured": self.picture.pictured.map(|t| t.0),
             "tabs": window.tabs().iter().map(tab).collect::<Vec<_>>(),
             "dividers": self.layout.dividers.iter().map(|d| rect(d.rect.x, d.rect.y, d.rect.width as i32, d.rect.height as i32)).collect::<Vec<_>>(),
-            "areas": self.chrome.areas.iter().chain(&self.over.areas).map(|(a, r)| (a.name(), rect(r.x, r.y, r.width, r.height))).collect::<serde_json::Map<_, _>>(),
+            "areas": self.picture.areas().map(|(a, r)| (a.name(), rect(r.x, r.y, r.width, r.height))).collect::<serde_json::Map<_, _>>(),
         })
     }
 }
@@ -1137,6 +814,12 @@ impl Caret {
     pub fn forget(&mut self) {
         self.0 = None;
     }
+}
+
+/// Whether pictures are no faster than the screen by themselves. Wayland asks for each, and on a Mac
+/// the system hands out no more room for them. X11 and Windows take any number.
+fn is_called(window: &Handle) -> bool {
+    window.window_handle().is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_) | RawWindowHandle::AppKit(_)))
 }
 
 fn on_x11(window: &Handle) -> bool {
@@ -1189,34 +872,9 @@ pub fn is_shortcut(text: &str, mods: Mods) -> bool {
     control && mods.has(Mods::CTRL) && [Mods::SHIFT, Mods::ALT, Mods::SUPER].iter().any(|&more| mods.has(more))
 }
 
-/// Draws around the tab that is dragged along a bar, if that bar has it in sight.
-fn outline_held(bar: &mut Painted<Area>, held: Option<TabId>, thick: i32, color: quad::Rgba) {
-    let place = held.and_then(|tab| bar.areas.iter().find(|a| a.0 == Area::Tab(tab)).map(|a| a.1));
-    if let Some(place) = place {
-        bar.quads.extend(painting::plain(painting::outline(place, thick, color).collect()));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_tab_that_is_dragged_is_outlined_where_it_is_and_no_other() {
-        let place = |x| quad::Rect { x, y: 0, width: 100, height: 36 };
-        let color = Theme::built_in().chrome.accent;
-        let sides = |held| {
-            let areas = vec![(Area::Tab(TabId(1)), place(0)), (Area::Tab(TabId(2)), place(100))];
-            let mut bar = Painted { areas, ..Painted::default() };
-            outline_held(&mut bar, held, 2, color);
-            bar.quads
-        };
-        assert!(sides(None).is_empty(), "nothing is dragged");
-        assert!(sides(Some(TabId(3))).is_empty(), "it is in another window or out of sight");
-        let around = sides(Some(TabId(2)));
-        assert_eq!(around.len(), 4);
-        assert!(around.iter().all(|q| q.x as i32 >= 100 && q.color == color));
-    }
 
     const SIZES: [PhysicalSize<u32>; 3] = [PhysicalSize::new(920, 758), PhysicalSize::new(900, 500), PhysicalSize::new(700, 400)];
 
@@ -1226,15 +884,6 @@ mod tests {
         asked.shown(0, SIZES[0]);
         asked.wanted = Some(SIZES[1]);
         asked
-    }
-
-    #[test]
-    fn a_button_that_went_from_under_a_resting_pointer_is_not_lit() {
-        let (plus, menu) = (Under::Area(Area::Button("tab.new")), Under::Area(Area::Button("tab.menu")));
-        assert_eq!(plus.settled(plus), plus);
-        assert_eq!(plus.settled(menu), menu, "what came there is lit");
-        assert_eq!(plus.settled(Under::ListEdge), Under::Nothing);
-        assert_eq!(Under::Nothing.settled(plus), Under::Nothing, "a pointer that left the window lights nothing");
     }
 
     #[test]

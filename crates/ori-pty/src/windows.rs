@@ -3,6 +3,7 @@
 mod console;
 mod host;
 pub mod pipe;
+pub mod screen;
 pub mod shared;
 
 use crate::{Master, Session, Sink, Size, Variables, Writer};

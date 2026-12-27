@@ -8,7 +8,7 @@ mod store;
 
 pub use declared::{PAGES, Page, SIZES, declared};
 pub use draft::asks;
-pub use now::{Ask, Bar, Bell, Edge, Full, Keypad, LEAST_LIST, MOST_LIST, Motion, Now, OnClose, Restore, Stays, Style, Whose};
+pub use now::{Ask, Bar, Bell, Edge, Full, Keypad, LEAST_LIST, MOST_LIST, Motion, NewStart, Now, Numbers, OnClose, Restore, Stays, Style, Whose};
 pub use store::{Store, beside, expanded, home, usual_path};
 
 use crate::system;
@@ -19,7 +19,7 @@ use crate::graphics::{self, Canvas, Shows};
 use crate::keys::Chord;
 use crate::links::Reading;
 use crate::opening;
-use crate::overlay::{Open, Overlay, ways};
+use crate::overlay::{Open, Overlay, meant, ways};
 use crate::picker::{Choice, Item};
 use crate::screen::{self, Act, Bound, Entry, Facts, Row, Sample, Screen, Spot, plain, written};
 use anyhow::{Context, Result, bail};
@@ -118,7 +118,7 @@ impl App {
         let mut value = value;
         let scope = self.setting(id)?.scope;
         if scope == SettingScope::Hand {
-            bail!("Setting `{id}` can only be changed manually in the settings window");
+            bail!("The setting {id} can only be changed by a person. Change it on the settings screen.");
         }
         if profile.is_some() && scope == SettingScope::Global {
             bail!("Setting `{id}` cannot be set per profile. Change it for all profiles instead.");
@@ -231,10 +231,7 @@ impl App {
     /// Every way to run a command that a list offers and every other that a key runs, by
     /// category, with all the keys of each.
     fn keys(&self, store: &Store) -> Vec<Row> {
-        let full = |id: &str, given: &Values| {
-            let mut all = given.clone();
-            self.registry.prepare(id, &mut all).ok().map(|_| all)
-        };
+        let full = |id: &str, given: &Values| meant(&self.registry, id, given);
         // Beside each row, what tells it from others: the arguments in full, and when it counts.
         let mut rows: Vec<(Row, Option<Values>, When)> = Vec::new();
         for (_, command) in self.registry.commands() {
@@ -293,13 +290,13 @@ impl App {
             if let Some(Overlay { open: Open::Settings(screen), .. }) = &mut self.windows[at].overlay {
                 screen.update(facts);
             }
-            self.windows[at].refresh();
+            self.windows[at].refresh_overlay();
         }
     }
 
     /// Does what a click or a key on the settings screen meant.
     pub fn act(&mut self, event_loop: &ActiveEventLoop, at: usize, act: Act) {
-        self.windows[at].refresh();
+        self.windows[at].refresh_overlay();
         match act {
             Act::Nothing | Act::Shown => {}
             Act::Close => self.leave_overlay(at),
@@ -358,7 +355,7 @@ impl App {
             return false;
         }
         screen.seek(chords);
-        self.windows[at].refresh();
+        self.windows[at].refresh_overlay();
         true
     }
 
@@ -375,7 +372,7 @@ impl App {
         if let Some(Overlay { open: Open::Settings(screen), .. }) = &mut self.windows[at].overlay
             && screen.stop()
         {
-            self.windows[at].refresh();
+            self.windows[at].refresh_overlay();
         }
     }
 
@@ -413,10 +410,10 @@ impl App {
         }
         match &window.canvas {
             // The processor draws first, until the GPU has started.
-            Some(Canvas::Cpu(_)) if self.starting.is_some() && !graphics::is_starting() => "No GPU is available, so windows stay solid.",
+            Some(Canvas::Cpu(_)) if self.starting.is_some() && !graphics::is_starting() => "No effect: no GPU available",
             Some(Canvas::Gpu(surface)) => match surface.through() {
-                Some(Shows::Anew) => "This window stays solid on X11. Open a new window.",
-                Some(Shows::No) => "The desktop or GPU driver keeps windows solid.",
+                Some(Shows::Anew) => "No effect in this window on X11: open a new window",
+                Some(Shows::No) => "No effect: not supported by the desktop or the GPU driver",
                 Some(Shows::Yes) | None => "",
             },
             _ => "",
@@ -426,9 +423,9 @@ impl App {
     /// Why blur would show nothing as things are.
     fn blur(&self, store: &Store) -> &'static str {
         if store.now.style.opacity == u8::MAX {
-            "Window opacity is 100% — lower it to see blur"
+            "Opacity is 100% — lower it to see blur"
         } else if self.windows.iter().any(|w| w.is_refused_blur()) {
-            "Desktop blur is off — turn it on in KDE System Settings > Desktop Effects > Blur"
+            "Desktop blur is off — in KDE, turn it on in System Settings > Desktop Effects > Blur"
         } else {
             ""
         }
@@ -473,9 +470,14 @@ fn named(given: &Values) -> (&str, Option<&str>) {
     (text("id").unwrap_or_default(), text("profile"))
 }
 
-/// The variables of the person's programs, where secrets are kept.
+/// Whether secrets are kept in a setting: in the variables of the person's programs, and in the
+/// texts that their keys type, of which some are for where a password is asked for.
+pub fn is_kept(id: &str) -> bool {
+    ["shell.environment", "input.keys", "input.modes"].contains(&id)
+}
+
 fn what_is_read(given: &Values) -> Option<Right> {
-    (given.get("id").and_then(Value::as_str) == Some("shell.environment")).then_some(Right::Processes)
+    given.get("id").and_then(Value::as_str).is_some_and(is_kept).then_some(Right::Processes)
 }
 
 /// Settings choose what the shell is, and more that would give rights.
@@ -508,12 +510,12 @@ pub fn commands() -> Vec<Declared> {
             app.save_settings()?;
             Ok(Outcome::DONE)
         }).guarded(unsaved),
-        act(screen::CANCEL, "Discard unsaved changes to settings", "Settings", Effect::Arranges, none(), |app, _, _, _| {
+        act(screen::CANCEL, "Discard unsaved changes to settings", "Settings", Effect::Risks, none(), |app, _, _, _| {
             app.settings.draft.clear();
             app.show_settings();
             Ok(Outcome::DONE)
         }).guarded(unsaved),
-        act(screen::REVERT, "Undo or redo last settings save", "Settings", Effect::Risks, none(), |app, _, _, _| {
+        act(screen::REVERT, "Undo or redo the last settings save", "Settings", Effect::Risks, none(), |app, _, _, _| {
             app.revert()?;
             Ok(Outcome::DONE)
         }).guarded(unsaved),
@@ -544,7 +546,7 @@ pub fn commands() -> Vec<Declared> {
             app.reload_settings();
             Ok(Outcome::DONE)
         }),
-        act("settings.list", "Returns all settings with their current value, default, and allowed values", "Settings", Effect::Reads, read(none()), |app, _, _, given| {
+        act("settings.list", "Returns all settings with their current value, default, and allowed values", "Settings", Effect::Risks, read(none()), |app, _, _, given| {
             let (_, profile) = named(given);
             let all = app.registry.settings().map(|(_, s)| {
                 let mut told = json!(s);
@@ -553,7 +555,7 @@ pub fn commands() -> Vec<Declared> {
                 told
             });
             Ok(all.collect::<Value>().into())
-        }).needs(&[Right::Processes]),
+        }).needs(&[Right::Processes]).unlisted(),
         act("settings.get", "Returns the current value of one setting", "Settings", Effect::Reads, read(id()), |app, _, _, given| {
             let (id, profile) = named(given);
             Ok(app.settings.file.get(app.setting(id)?, profile).clone().into())
@@ -561,11 +563,17 @@ pub fn commands() -> Vec<Declared> {
         act("settings.set", "Changes one setting and saves it to the settings file", "Settings", Effect::Risks, one().required("value", Kind::Any, "Value to set."), |app, _, _, given| app.set(given, Some(given["value"].clone()))).guarded(own_setting),
         act("settings.reset", "Removes one setting from the settings file and restores its default", "Settings", Effect::Risks, one(), |app, _, _, given| app.set(given, None)).guarded(own_setting),
         act("settings.file", "Returns the path of the settings file, its profiles, and any errors", "Settings", Effect::Reads, none(), |app, _, _, _| {
-            let store = &app.settings;
-            let problems: Vec<_> = store.problems.iter().map(|p| json!({ "file": p.file.as_ref().unwrap_or(&store.path).to_string_lossy(), "line": p.line, "column": p.column, "what": p.what })).collect();
+            let (store, all) = (&app.settings, app.tells_all());
+            let one = |p: &ori_config::Problem| {
+                let mut told = json!({ "file": p.file.as_ref().unwrap_or(&store.path).to_string_lossy(), "line": p.line, "column": p.column });
+                // It may repeat what the person wrote there.
+                if all { told["what"] = json!(p.what) } else { told["left_out"] = json!(true) }
+                told
+            };
+            let problems: Vec<_> = store.problems.iter().map(one).collect();
             Ok(json!({ "path": store.path.to_string_lossy(), "exists": store.path.exists(), "profiles": store.profiles().collect::<Vec<_>>(), "problems": problems }).into())
-        }),
-        act("settings.defaults", "Returns a full example settings file with all defaults and explanations", "Settings", Effect::Reads, none(), |app, _, _, _| Ok(json!(ori_config::print(&app.registry)).into())),
+        }).unlisted(),
+        act("settings.defaults", "Returns a full example settings file with all defaults and explanations", "Settings", Effect::Reads, none(), |app, _, _, _| Ok(json!(ori_config::print(&app.registry)).into())).unlisted(),
     ]
 }
 

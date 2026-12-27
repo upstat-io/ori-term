@@ -7,6 +7,7 @@
 
 #[cfg(target_os = "macos")]
 mod fork;
+mod limit;
 
 use crate::Size;
 use anyhow::{Context, Result, bail};
@@ -26,8 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 #[cfg(target_os = "macos")]
 use fork::Child;
-#[cfg(target_os = "macos")]
-pub use fork::{as_before, open_more};
+pub use limit::{open_more, program};
 
 /// A program with what it is told. Without words it is the person's shell, as at a login.
 pub struct Command {
@@ -118,8 +118,9 @@ impl First {
         let mut program = std::process::Command::new(file);
         program.arg0(&words[0]).args(&words[1..]).current_dir(place).env_clear().envs(variables);
         program.stdin(theirs.try_clone()?).stdout(theirs.try_clone()?).stderr(theirs);
+        let most = limit::most();
         // SAFETY: it only makes system calls, and none of them needs memory or a lock.
-        unsafe { program.pre_exec(|| begin(1024)) };
+        unsafe { program.pre_exec(move || limit::as_we_were().and_then(|()| begin(most))) };
         Ok(Self { child: program.spawn()? })
     }
 
@@ -192,12 +193,17 @@ fn begin(most: i32) -> io::Result<()> {
 /// Leaves the program its terminal and nothing else, whatever libraries of the desktop have
 /// open here. The files are closed as it begins, since one of them still tells of a failure.
 fn keep_ours(most: i32) {
-    const FIRST: i32 = 3;
     #[cfg(target_os = "linux")]
     // SAFETY: it takes three numbers. Older systems do not know it and say so.
     if unsafe { libc::syscall(libc::SYS_close_range, FIRST, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) } == 0 {
         return;
     }
+    keep_each_ours(most);
+}
+
+const FIRST: i32 = 3;
+
+fn keep_each_ours(most: i32) {
     for file in FIRST..most {
         // SAFETY: it fails for what is not open.
         unsafe { libc::fcntl(file, libc::F_SETFD, libc::FD_CLOEXEC) };

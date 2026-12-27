@@ -62,7 +62,8 @@ pub(super) fn percent_decoded(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn hexadecimal(text: &[u8]) -> Option<u8> {
+/// The byte that the first two digits stand for.
+pub(super) fn hexadecimal(text: &[u8]) -> Option<u8> {
     let digit = |b: u8| (b as char).to_digit(16);
     Some((digit(*text.first()?)? * 16 + digit(*text.get(1)?)?) as u8)
 }

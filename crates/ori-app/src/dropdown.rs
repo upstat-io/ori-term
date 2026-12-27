@@ -5,7 +5,7 @@
 use crate::app::{App, Signal};
 use crate::choice::words;
 use crate::commands::{Declared, Outcome, act};
-use crate::control::{self, write_private};
+use crate::control;
 use crate::keys::Chord;
 use crate::restore::Look;
 use crate::system::{self, Area, Hung};
@@ -146,7 +146,7 @@ fn door(settings: &Path) -> PathBuf {
 
 /// What the desktop gave this start for coming forward. Under X11 it has the older name, and says
 /// when the key was pressed.
-fn token() -> Option<String> {
+pub fn token() -> Option<String> {
     let given = |name| std::env::var(name).ok();
     given("XDG_ACTIVATION_TOKEN").or_else(|| if given("WAYLAND_DISPLAY").is_none() { given("DESKTOP_STARTUP_ID") } else { None })
 }
@@ -160,7 +160,7 @@ pub fn ask(settings: &Path, start: Start) -> Result<bool> {
     }
     system::let_forward();
     let token = token();
-    match client.call(&Call { command: TOGGLE.into(), arguments: Values::from_iter([("token".to_string(), json!(token))]), window: None })? {
+    match client.call(&Call { command: TOGGLE.into(), arguments: Values::from_iter([("token".to_string(), json!(token))]), window: None, most: None })? {
         Answer::Error(why) => bail!(why),
         Answer::Result(_) => Ok(true),
     }
@@ -416,12 +416,7 @@ impl App {
         }
         known.0.insert(area.name, left);
         let text = serde_json::to_vec(&known);
-        let path = self.settings.state().join("dropdown.json");
-        let written = text.map_err(anyhow::Error::from).and_then(|text| {
-            path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
-            Ok(write_private(&path, &text)?)
-        });
-        self.note(written.with_context(|| format!("writing {}", path.display())));
+        self.write_look(self.settings.state().join("dropdown.json"), text);
     }
 
     /// Whether a window that is about to be made is the one that drops down, which it is

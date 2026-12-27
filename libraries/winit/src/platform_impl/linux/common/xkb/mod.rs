@@ -1,3 +1,5 @@
+// Changed for Ori Term: the Compose table is read with the first key that needs it; see README.md.
+
 use std::ops::Deref;
 use std::os::raw::c_char;
 use std::ptr::{self, NonNull};
@@ -25,7 +27,7 @@ mod keymap;
 mod names;
 mod state;
 
-use compose::{ComposeStatus, XkbComposeState, XkbComposeTable};
+use compose::{Compose, ComposeStatus};
 use keymap::XkbKeymap;
 
 #[cfg(x11_platform)]
@@ -60,9 +62,7 @@ pub struct Context {
     pub core_keyboard_id: i32,
     state: Option<XkbState>,
     keymap: Option<XkbKeymap>,
-    compose_state1: Option<XkbComposeState>,
-    compose_state2: Option<XkbComposeState>,
-    _compose_table: Option<XkbComposeTable>,
+    compose: Compose,
     context: XkbContext,
     scratch_buffer: Vec<u8>,
     /// Only if libxkbcommon-x11 is missing.
@@ -77,25 +77,12 @@ impl Context {
         }
 
         let context = XkbContext::new()?;
-        let mut compose_table = XkbComposeTable::new(&context);
-        let mut compose_state1 = compose_table.as_ref().and_then(|table| table.new_state());
-        let mut compose_state2 = compose_table.as_ref().and_then(|table| table.new_state());
-
-        // Disable compose if anything compose related failed to initialize.
-        if compose_table.is_none() || compose_state1.is_none() || compose_state2.is_none() {
-            compose_state2 = None;
-            compose_state1 = None;
-            compose_table = None;
-        }
-
         Ok(Self {
             state: None,
             keymap: None,
-            compose_state1,
-            compose_state2,
+            compose: Compose::new(),
             #[cfg(x11_platform)]
             core_keyboard_id: 0,
-            _compose_table: compose_table,
             context,
             scratch_buffer: Vec::with_capacity(8),
             #[cfg(x11_platform)]
@@ -176,10 +163,9 @@ impl Context {
     pub fn key_context(&mut self) -> Option<KeyContext<'_>> {
         let state = self.state.as_mut()?;
         let keymap = self.keymap.as_mut()?;
-        let compose_state1 = self.compose_state1.as_mut();
-        let compose_state2 = self.compose_state2.as_mut();
+        let (compose, context) = (&mut self.compose, &self.context);
         let scratch_buffer = &mut self.scratch_buffer;
-        Some(KeyContext { state, keymap, compose_state1, compose_state2, scratch_buffer })
+        Some(KeyContext { state, keymap, compose, context, scratch_buffer })
     }
 
     /// Key builder context with the user provided xkb state.
@@ -191,18 +177,17 @@ impl Context {
         state: &'a mut XkbState,
     ) -> Option<KeyContext<'a>> {
         let keymap = self.keymap.as_mut()?;
-        let compose_state1 = self.compose_state1.as_mut();
-        let compose_state2 = self.compose_state2.as_mut();
+        let (compose, context) = (&mut self.compose, &self.context);
         let scratch_buffer = &mut self.scratch_buffer;
-        Some(KeyContext { state, keymap, compose_state1, compose_state2, scratch_buffer })
+        Some(KeyContext { state, keymap, compose, context, scratch_buffer })
     }
 }
 
 pub struct KeyContext<'a> {
     pub state: &'a mut XkbState,
     pub keymap: &'a mut XkbKeymap,
-    compose_state1: Option<&'a mut XkbComposeState>,
-    compose_state2: Option<&'a mut XkbComposeState>,
+    compose: &'a mut Compose,
+    context: &'a XkbContext,
     scratch_buffer: &'a mut Vec<u8>,
 }
 
@@ -264,12 +249,13 @@ impl<'a, 'b> KeyEventResults<'a, 'b> {
     fn new(context: &'a mut KeyContext<'b>, keycode: u32, compose: bool) -> Self {
         let keysym = context.state.get_one_sym_raw(keycode);
 
-        let compose = if let Some(state) = context.compose_state1.as_mut().filter(|_| compose) {
+        let states = if compose { context.compose.for_key(keysym, context.context) } else { None };
+        let compose = if let Some(states) = states {
             if RESET_DEAD_KEYS.swap(false, Ordering::SeqCst) {
-                state.reset();
-                context.compose_state2.as_mut().unwrap().reset();
+                states.typed.reset();
+                states.alone.reset();
             }
-            state.feed(keysym)
+            states.typed.feed(keysym)
         } else {
             ComposeStatus::None
         };
@@ -284,7 +270,7 @@ impl<'a, 'b> KeyEventResults<'a, 'b> {
         };
 
         if let ComposeStatus::Accepted(xkb_compose_status::XKB_COMPOSE_COMPOSING) = self.compose {
-            let compose_state = self.context.compose_state2.as_mut().unwrap();
+            let compose_state = &mut self.context.compose.states().unwrap().alone;
             // When pressing a dead key twice, the non-combining variant of that character will
             // be produced. Since this function only concerns itself with a single keypress, we
             // simulate this double press here by feeding the keysym to the compose state
@@ -354,7 +340,7 @@ impl<'a, 'b> KeyEventResults<'a, 'b> {
         match self.compose {
             ComposeStatus::Accepted(status) => match status {
                 xkb_compose_status::XKB_COMPOSE_COMPOSED => {
-                    let state = self.context.compose_state1.as_mut().unwrap();
+                    let state = &mut self.context.compose.states().unwrap().typed;
                     Ok(state.get_string(self.context.scratch_buffer))
                 },
                 xkb_compose_status::XKB_COMPOSE_COMPOSING

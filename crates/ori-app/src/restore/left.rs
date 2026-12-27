@@ -62,7 +62,7 @@ fn sorted(kept: Vec<Kept>, left: &[u64]) -> Vec<Left> {
 }
 
 /// Only the panes that `only` has something for. What was used last is not known any more.
-fn thinned(session: SavedSession<Was>, only: &mut dyn FnMut(Was) -> Option<Was>) -> SavedSession<Was> {
+pub fn thinned(session: SavedSession<Was>, only: &mut dyn FnMut(Was) -> Option<Was>) -> SavedSession<Was> {
     fn node(of: SavedNode<Was>, only: &mut dyn FnMut(Was) -> Option<Was>) -> Option<SavedNode<Was>> {
         let mut all = |children: Vec<SavedChild<Was>>| -> Option<Vec<_>> {
             let left: Vec<_> = children.into_iter().filter_map(|c| Some(SavedChild { weight: c.weight, node: node(c.node, only)? })).collect();
@@ -179,12 +179,15 @@ impl App {
         hidden.iter().for_each(|c| drop(self.consoles.remove(c)));
     }
 
-    fn all_left(&self) -> Vec<Left> {
+    fn all_left(&self) -> Result<Vec<Left>> {
         let left = self.host.left();
         if left.is_empty() {
-            return Vec::new();
+            if self.host.is_silent() {
+                bail!("Cannot list background sessions: the background session service is not responding. Some may still be running.");
+            }
+            return Ok(Vec::new());
         }
-        sorted(self.host.kept().iter().filter_map(|text| serde_json::from_slice(text.as_bytes()).ok()).collect(), &left)
+        Ok(sorted(self.host.kept().iter().filter_map(|text| serde_json::from_slice(text.as_bytes()).ok()).collect(), &left))
     }
 
     fn choose_left(&mut self, at: usize, all: &[Left], host: Option<&str>) {
@@ -245,14 +248,17 @@ pub fn commands() -> Vec<Declared> {
         }),
         act("window.take", "Reopen background session", "Windows", Effect::Risks, which, |app, event_loop, at, given| {
             let number = given["number"].as_u64();
-            let Some(host) = given["host"].as_str().filter(|h| !h.is_empty()) else { return app.take_left(event_loop, at, app.all_left(), number, None) };
+            let Some(host) = given["host"].as_str().filter(|h| !h.is_empty()) else {
+                let all = app.all_left()?;
+                return app.take_left(event_loop, at, all, number, None);
+            };
             let window = app.windows[at].id;
             app.hosts.list(host, window, number, &app.settings.now.ssh, &app.proxy)?;
             Ok(Outcome::DONE)
         }).needs(&[Right::Processes]),
         act("window.left", "Lists running background sessions", "Windows", Effect::Reads, Schema::default(), |app, _, _, _| {
             let one = |l: &Left| json!({ "number": l.number, "tabs": l.tabs(), "programs": l.names(), "directory": l.folder().as_deref().map(Path::to_string_lossy) });
-            Ok(app.all_left().iter().map(one).collect::<Value>().into())
+            Ok(app.all_left()?.iter().map(one).collect::<Value>().into())
         }).unlisted(),
     ]
 }

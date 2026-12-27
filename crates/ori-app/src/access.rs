@@ -13,7 +13,7 @@ use crate::themes::live::Making;
 use crate::system::Adapter;
 use crate::views::{self, Shown};
 use crate::window::Scene;
-use accesskit::{Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler};
+use accesskit::{Action, ActionData, Affine, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler};
 use accesskit::{Live, Node, NodeId, Rect, Role, TextPosition, TextSelection, TreeId, TreeInfo, TreeUpdate};
 use ori_core::{Registry, Values};
 use ori_mux::{PaneId, TabId, WindowId};
@@ -23,6 +23,8 @@ use ori_vt::Terminal;
 use ori_vt::cell::{Flags, Row};
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
@@ -47,6 +49,8 @@ pub enum Word {
 struct Relay {
     window: WindowId,
     proxy: EventLoopProxy<Signal>,
+    /// Set while the system holds what it knows of the window, so before it is told again.
+    knows_nothing: Arc<AtomicBool>,
 }
 
 impl Relay {
@@ -58,6 +62,7 @@ impl Relay {
 
 impl ActivationHandler for Relay {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        self.knows_nothing.store(true, Ordering::Release);
         self.say(Word::Wanted);
         None
     }
@@ -82,12 +87,33 @@ pub struct Access {
     /// The first line that was told of each pane. It stays while more is printed,
     /// so that only what is new is new to the reader.
     from: HashMap<PaneId, u64>,
+    lines: Lines,
+    knows_nothing: Arc<AtomicBool>,
+}
+
+/// The lines that were told last, by the first node of each, with the number of its nodes.
+/// The system still has them, so those that look the same are not made again.
+type Lines = HashMap<NodeId, (Look, usize)>;
+
+/// All that what is told of a line depends on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    stamp: u64,
+    /// The column of the cursor, if it is there.
+    cursor: Option<usize>,
+    /// Rows from the first line there ever was.
+    down: i64,
+    last: bool,
+    left: i32,
+    cell: (i32, i32),
+    columns: usize,
 }
 
 impl Access {
     pub fn new(event_loop: &ActiveEventLoop, window: &winit::window::Window, id: WindowId, proxy: EventLoopProxy<Signal>) -> Self {
-        let relay = Relay { window: id, proxy };
-        Self { adapter: Adapter::new(event_loop, window, relay), wanted: false, told: None, from: HashMap::new() }
+        let knows_nothing = Arc::new(AtomicBool::new(false));
+        let relay = Relay { window: id, proxy, knows_nothing: knows_nothing.clone() };
+        Self { adapter: Adapter::new(event_loop, window, relay), wanted: false, told: None, from: HashMap::new(), lines: Lines::new(), knows_nothing }
     }
 
     pub fn focus(&mut self, focused: bool) {
@@ -133,11 +159,23 @@ impl Access {
                 kept.insert(*id, *own);
             });
         }
-        self.adapter.update(|| tree(sight, scene, &from));
+        self.update(sight, scene, &from);
         // Old lines go in a step of their own, or all that stays would seem new.
         if kept.iter().any(|(id, own)| from.insert(*id, *own) != Some(*own)) {
-            self.adapter.update(|| tree(sight, scene, &from));
+            self.update(sight, scene, &from);
         }
+    }
+
+    fn update(&mut self, sight: &Sight, scene: &Scene, from: &HashMap<PaneId, u64>) {
+        let (lines, knows_nothing) = (&mut self.lines, &self.knows_nothing);
+        self.adapter.update(|| {
+            // Asked in here, as nobody begins or ends listening meanwhile. A line left out
+            // that the system has not got would end the app.
+            if knows_nothing.swap(false, Ordering::Acquire) {
+                lines.clear();
+            }
+            tree(sight, scene, from, lines)
+        });
     }
 }
 
@@ -227,17 +265,22 @@ fn words(characters: &[(String, usize)]) -> Vec<u8> {
     (0..characters.len()).filter(|&i| !blank(i) && (i == 0 || blank(i - 1))).map(|i| i as u8).collect()
 }
 
-/// One pane and its lines.
-fn pane(nodes: &mut Vec<(NodeId, Node)>, of: PaneId, console: &crate::console::Console, from: u64) {
+/// One pane and those of its lines that are not known as they are. What is known by now goes into `lines`.
+fn pane(nodes: &mut Vec<(NodeId, Node)>, of: PaneId, console: &crate::console::Console, from: u64, known: &Lines, lines: &mut Lines) {
     let (cells, (left, top)) = (console.site.cells, console.site.origin());
     let mut node = Node::new(Role::Terminal);
     node.set_label(console.title());
     let area = console.site.area;
-    node.set_bounds(rect(quad::Rect { x: area.x, y: area.y, width: area.width as i32, height: area.height as i32 }));
     node.add_action(Action::Focus);
     node.add_action(Action::ReplaceSelectedText);
     console.pane.with(|t| {
         let (grid, cursor, view) = (t.grid(), t.cursor(), console.pane.first_line(t));
+        // Lines have their places below the first there ever was, and the pane says how far all
+        // of them have moved. So one that scrolls stays as it was told.
+        let moved = (top - console.shift()) as f64 - console.pane.folds(t).rows(0, view) as f64 * cells.height as f64;
+        node.set_transform(Affine::translate((0.0, moved)));
+        let above = area.y as f64 - moved;
+        node.set_bounds(Rect { x0: area.x as f64, y0: above, x1: area.x as f64 + area.width as f64, y1: above + area.height as f64 });
         // Where keys select, their caret is what one follows.
         let (at, column) = console.pane.caret.map_or((grid.number(cursor.row), cursor.column), |c| (c.at.line, c.at.column));
         let end = end(t);
@@ -247,17 +290,30 @@ fn pane(nodes: &mut Vec<(NodeId, Node)>, of: PaneId, console: &crate::console::C
             if folds.shown(number) != number {
                 continue;
             }
-            let summary = folds.at(number).map(|f| std::borrow::Cow::Owned(ori_render::screen::summary(f, grid.size().columns)));
-            let Some(row) = summary.or_else(|| grid.line(number)) else { continue };
+            let fold = folds.at(number);
             let here = (number == at).then_some(column);
+            let (whole, down) = (line_id(of, t.is_alternate(), number, 0), folds.rows(0, number));
+            // What stands for a fold is no line of the grid, and the caret needs the letters.
+            let stamp = grid.stamp(number).filter(|_| fold.is_none());
+            let look = stamp.map(|stamp| Look { stamp, cursor: here, down, last: number + 1 == end, left, cell: (cells.width, cells.height), columns: grid.size().columns });
+            if let (None, Some(told)) = (here, known.get(&whole).filter(|told| Some(told.0) == look)) {
+                lines.insert(whole, *told);
+                (0..told.1).for_each(|part| node.push_child(line_id(of, t.is_alternate(), number, part)));
+                continue;
+            }
+            let summary = fold.map(|f| std::borrow::Cow::Owned(ori_render::screen::summary(f, grid.size().columns)));
+            let Some(row) = summary.or_else(|| grid.line(number)) else { continue };
             let (mut line, width) = (characters(&row, here), cells.large(row.size()).width);
             // Where the cursor is, or the last before it if it is past the end.
             let caret = here.map(|column| line.iter().position(|c| c.1 >= column).unwrap_or(line.len()));
             if !row.wrapped && number + 1 < end {
                 line.push(("\n".into(), line.last().map_or(0, |c| c.1 + 1)));
             }
-            let y = (top - console.shift()) as f64 + folds.rows(view, number) as f64 * cells.height as f64;
+            let y = down as f64 * cells.height as f64;
             let parts = line.len().div_ceil(RUN).max(1);
+            if let Some(look) = look {
+                lines.insert(whole, (look, parts));
+            }
             for part in 0..parts {
                 let run = &line[(part * RUN).min(line.len())..((part + 1) * RUN).min(line.len())];
                 let start = run.first().map_or(0, |c| c.1);
@@ -450,8 +506,10 @@ fn notices(scene: &Scene) -> Vec<(Notice, String)> {
     problem.into_iter().chain(signs).chain(together).chain(mode).collect()
 }
 
-fn tree(sight: &Sight, scene: &Scene, from: &HashMap<PaneId, u64>) -> TreeUpdate {
+fn tree(sight: &Sight, scene: &Scene, from: &HashMap<PaneId, u64>, lines: &mut Lines) -> TreeUpdate {
     let mut nodes = Vec::new();
+    // Only what is told now stays known: the system lets go of the rest.
+    let known = std::mem::take(lines);
     let mut root = Node::new(Role::Window);
     root.set_label(sight.title.as_str());
     root.set_bounds(Rect { x0: 0.0, y0: 0.0, x1: sight.size.0 as f64, y1: sight.size.1 as f64 });
@@ -518,7 +576,7 @@ fn tree(sight: &Sight, scene: &Scene, from: &HashMap<PaneId, u64>) -> TreeUpdate
     let mut focus = id(WINDOW, 0);
     for (of, content) in &sight.panes {
         let Some(console) = scene.consoles.get(content) else { continue };
-        pane(&mut nodes, *of, console, from.get(of).copied().unwrap_or_default());
+        pane(&mut nodes, *of, console, from.get(of).copied().unwrap_or_default(), &known, lines);
         root.push_child(id(PANE, of.0));
         if *of == sight.focused {
             focus = id(PANE, of.0);
@@ -560,6 +618,7 @@ impl App {
                 if let Some(access) = &mut self.windows[at].access {
                     (access.wanted, access.told) = (wanted, None);
                     access.from.clear();
+                    access.lines = Lines::new();
                 }
                 self.windows[at].refresh();
             }
@@ -644,12 +703,62 @@ mod tests {
         for (size, wide, shown) in [("#3", 20, "abcde"), ("#4", 20, "abcde"), ("#5", 10, "abcdefghij"), ("#6", 20, "abcde")] {
             let (console, _read) = crate::console::mouse::console(&format!("abcdefghij\x1b{size}"));
             let mut nodes = Vec::new();
-            pane(&mut nodes, PaneId(1), &console, 0);
+            pane(&mut nodes, PaneId(1), &console, 0, &Lines::new(), &mut Lines::new());
             let line = &nodes[0].1;
             assert_eq!((line.value(), line.bounds()), (Some(shown), Some(Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 20.0 })), "{size}");
             let place = |n: usize| (n * wide) as f32;
             assert_eq!((line.character_positions(), line.character_widths()), (Some(&*(0..shown.len()).map(place).collect::<Vec<_>>()), Some(&*vec![place(1); shown.len()])));
         }
+    }
+
+    /// What a pane is told as, and what is known of it after that.
+    fn told(console: &crate::console::Console, known: &Lines) -> (HashMap<NodeId, Node>, Lines) {
+        let (mut nodes, mut lines) = (Vec::new(), Lines::new());
+        let from = console.pane.with(first);
+        pane(&mut nodes, PaneId(1), console, from, known, &mut lines);
+        (nodes.into_iter().collect(), lines)
+    }
+
+    #[test]
+    fn what_is_left_out_is_as_it_would_be_told_now() {
+        let (console, _read) = crate::console::mouse::console("one\r\ntwo\r\n");
+        let (mut has, mut known) = told(&console, &Lines::new());
+        let steps = [
+            "three", "\r\n", "\x1b[A\x1b[2C!", "\r\n\r\n\r\n\r\nfour\r\n", "long enough to be wrapped", "\r\x1b[K", "\x1b[2;4r\x1b[4H\n\n\x1b[r", "\x1b[H\x1b[L", "\x1b[4H\x1b#6wide",
+            "\x1b[?1049h\x1b[Hfull", "\x1b[H\x1b[M", "\x1b[?1049l", "\x1b[2J", "\r\nmany\r\n\r\n\r\n\r\n\r\nmore", "\x1b[3J", "\x1b[H", "",
+        ];
+        for step in steps {
+            console.pane.tell(|t| t.advance(step.as_bytes()));
+            let (new, lines) = told(&console, &known);
+            has.extend(new);
+            known = lines;
+            let (all, _) = told(&console, &Lines::new());
+            // The system lets go of what is no longer a child.
+            has.retain(|id, _| all.contains_key(id));
+            assert_eq!(has, all, "after {step:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_only_scrolls_is_not_told_again() {
+        let (console, _read) = crate::console::mouse::console(&"some\r\n".repeat(50));
+        let (all, known) = told(&console, &Lines::new());
+        assert!(all.len() > 50, "{}", all.len());
+        console.pane.tell(|t| t.advance(b"new\r\n"));
+        let (new, _) = told(&console, &known);
+        // The pane, the new line and the one the cursor went to.
+        assert_eq!(new.len(), 3);
+        assert_eq!(told(&console, &Lines::new()).0[&id(PANE, 1)], new[&id(PANE, 1)]);
+    }
+
+    #[test]
+    fn a_line_is_where_it_shows() {
+        let (console, _read) = crate::console::mouse::console(&"some\r\n".repeat(50));
+        let (all, _) = told(&console, &Lines::new());
+        let (pane, last) = (&all[&id(PANE, 1)], line_id(PaneId(1), false, console.pane.with(|t| t.grid().number(t.cursor().row)), 0));
+        let shown = |node: &Node| pane.transform().unwrap().transform_rect_bbox(node.bounds().unwrap());
+        let row = console.pane.with(|t| t.cursor().row) as f64;
+        assert_eq!((shown(pane), shown(&all[&last]).y0), (Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0 }, row * 20.0));
     }
 
     #[test]

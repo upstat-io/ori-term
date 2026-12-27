@@ -3,8 +3,8 @@
 //! they are drawn.
 
 use super::menu;
-use crate::app::Signal;
-use crate::chrome::BAR;
+use crate::system::Tell;
+use crate::system::BAR;
 use crate::system::News;
 use block2::RcBlock;
 use objc2::{AnyThread, ClassType, DefinedClass, class, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
@@ -22,7 +22,6 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event_loop::EventLoopProxy;
 use winit::monitor::MonitorHandle;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Theme, Window, WindowAttributes};
@@ -62,7 +61,7 @@ pub enum DoubleClick {
 }
 
 impl Frame {
-    pub fn new(handle: &Window, id: WindowId, proxy: &EventLoopProxy<Signal>, ground: Rgba) -> Option<Self> {
+    pub fn new(handle: &Window, id: WindowId, proxy: &Tell, ground: Rgba) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
         let RawWindowHandle::AppKit(view) = handle.window_handle().ok()?.as_raw() else { return None };
         // SAFETY: the view is that of a window that is borrowed here.
@@ -109,7 +108,7 @@ impl Frame {
 
     /// In full screen the buttons come and go with the menu bar, and an empty
     /// toolbar would stay over ours.
-    fn on(&mut self, name: &NSNotificationName, full: bool, id: WindowId, proxy: EventLoopProxy<Signal>) {
+    fn on(&mut self, name: &NSNotificationName, full: bool, id: WindowId, proxy: Tell) {
         let (window, state, reveal) = (self.window.clone(), self.full.clone(), self.reveal.clone());
         let block = RcBlock::new(move |_: NonNull<NSNotification>| {
             state.set(full);
@@ -117,7 +116,7 @@ impl Frame {
                 toolbar.setVisible(!full);
             }
             reveal.follow(full);
-            let _ = proxy.send_event(Signal::System(News::Reframed(id)));
+            proxy(News::Reframed(id));
         });
         // SAFETY: without a queue it is called on the thread that posts it, which
         // for windows is this one.
@@ -243,20 +242,20 @@ define_class!(
     // SAFETY: an NSObject may be subclassed freely, and this has no Drop.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = EventLoopProxy<Signal>]
+    #[ivars = Tell]
     struct Shade;
 
     impl Shade {
         #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
         fn observe(&self, _: Option<&NSString>, _: Option<&AnyObject>, _: Option<&AnyObject>, _: *mut c_void) {
-            let _ = self.ivars().send_event(Signal::System(News::Turned));
+            (self.ivars())(News::Turned);
         }
     }
 );
 
 /// Tells when the system turns light or dark. The windows do not hear of it, since their
 /// own look is set to that of our colours.
-pub fn watch_shade(proxy: &EventLoopProxy<Signal>) {
+pub fn watch_shade(proxy: &Tell) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let this = Shade::alloc(mtm).set_ivars(proxy.clone());
     // SAFETY: this is how an NSObject is made.
@@ -269,7 +268,7 @@ pub fn watch_shade(proxy: &EventLoopProxy<Signal>) {
 }
 
 thread_local! {
-    static QUITS: RefCell<Option<EventLoopProxy<Signal>>> = const { RefCell::new(None) };
+    static QUITS: RefCell<Option<Tell>> = const { RefCell::new(None) };
 }
 
 /// Why an app is asked to quit by the system, if it is: `why?` in its events.
@@ -286,13 +285,13 @@ extern "C-unwind" fn should_terminate(_: &AnyObject, _: Sel, _: &AnyObject) -> u
         let event: Option<Retained<AnyObject>> = msg_send![&events, currentAppleEvent];
         event.and_then(|event| msg_send![&event, attributeDescriptorForKeyword: REASON])
     };
-    let told = reason.is_none() && QUITS.with_borrow(|q| q.as_ref().is_some_and(|q| q.send_event(Signal::System(News::Quit)).is_ok()));
+    let told = reason.is_none() && QUITS.with_borrow(|q| q.as_ref().is_some_and(|q| q(News::Quit)));
     usize::from(!told)
 }
 
 /// Brings every way to quit to our own command. The window library's delegate says
 /// nothing on this, so it is taught to.
-pub fn watch_quitting(proxy: &EventLoopProxy<Signal>) {
+pub fn watch_quitting(proxy: &Tell) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     let Some(delegate) = app.delegate() else { return };
@@ -305,6 +304,7 @@ pub fn watch_quitting(proxy: &EventLoopProxy<Signal>) {
         let method = std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel, &AnyObject) -> usize, Imp>(method);
         objc2::ffi::class_addMethod(std::ptr::from_ref(object.class()).cast_mut(), sel!(applicationShouldTerminate:), method, c"Q@:@".as_ptr());
     }
+    super::defaults::take(object.class(), proxy);
     // The system looks at what a delegate answers to when it is set.
     app.setDelegate(None);
     app.setDelegate(Some(&delegate));
@@ -343,7 +343,7 @@ pub struct Watch {
     /// What the system draws of its title bar.
     strip: RefCell<Option<Retained<NSView>>>,
     id: WindowId,
-    proxy: EventLoopProxy<Signal>,
+    proxy: Tell,
 }
 
 define_class!(
@@ -362,7 +362,7 @@ define_class!(
 );
 
 impl Reveal {
-    fn new(mtm: MainThreadMarker, window: &Retained<NSWindow>, id: WindowId, proxy: &EventLoopProxy<Signal>) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, window: &Retained<NSWindow>, id: WindowId, proxy: &Tell) -> Retained<Self> {
         let accessory = NSTitlebarAccessoryViewController::new(mtm);
         accessory.setView(&NSView::new(mtm));
         accessory.setHidden(true);
@@ -415,7 +415,7 @@ impl Reveal {
         }
         watch.covered.set((amount * self.menu()).round());
         self.clear();
-        let _ = watch.proxy.send_event(Signal::System(News::Reframed(watch.id)));
+        (watch.proxy)(News::Reframed(watch.id));
     }
 
     /// In full screen the system's title bar is in a window of its own, which comes

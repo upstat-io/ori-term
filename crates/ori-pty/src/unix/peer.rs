@@ -1,5 +1,8 @@
 //! Who is at the other end of a socket, by the word of the system and not by theirs.
 
+mod spare;
+
+pub use self::spare::Spare;
 use std::io::Result;
 use std::os::fd::{AsFd, AsRawFd};
 

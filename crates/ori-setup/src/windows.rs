@@ -284,6 +284,10 @@ fn unlist(places: &Places) -> Result<()> {
         registry::remove(key)?;
         registry::prune(key, CLASSES);
     }
+    // The system keeps these for whoever has shown a notification, and never takes them away.
+    for place in [r"Notifications\Settings", r"PushNotifications\Backup"] {
+        let _ = registry::remove(&format!(r"Software\Microsoft\Windows\CurrentVersion\{place}\{IDENTITY}"));
+    }
     registry::remove(ENTRY)?;
     changed();
     Ok(())
@@ -338,7 +342,7 @@ fn remove(places: &Places, asked: &Asked) -> Result<()> {
     if !left.is_empty() {
         return Err(words::left(&left.join(", ")));
     }
-    let said = if open { format!("{}\n\n{}", words::REMOVED, words::STILL_RUNS) } else { words::REMOVED.into() };
+    let said = if open { words::removed_open(&root.display().to_string()) } else { words::REMOVED.into() };
     println!("{said}");
     if !asked.quiet {
         tell(words::REMOVED_TITLE, &said);

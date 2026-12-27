@@ -1,5 +1,6 @@
 //! The installer: `ori-setup [--quiet] [--replace] [--remove [--settings]]`, and with
 //! `--update` what brings an installed copy up to date, and with `--back` to the version before.
+//! On Linux `--default` makes the app the terminal of the desktop, and `--no-default` undoes it.
 //!
 //! It is for one person and needs no rights beyond theirs. The app lies packed behind it in
 //! the same file. Installed, it stays beside the app without that, to take it away again.
@@ -10,6 +11,8 @@
 #[allow(dead_code)]
 mod folder;
 mod keys;
+#[cfg(target_os = "linux")]
+mod desktops;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -48,11 +51,15 @@ enum Wanted {
     /// Whether by itself, without the person having asked just now.
     Update(bool),
     Back,
+    /// Whether to be the terminal that the desktop opens, or to bring back the one before.
+    #[cfg(target_os = "linux")]
+    Default(bool),
 }
 
 fn read(words: impl Iterator<Item = std::ffi::OsString>) -> Result<Wanted> {
     let (mut asked, mut words) = (Asked::default(), words);
-    let (mut update, mut back) = (false, false);
+    // Those that are said by themselves.
+    let mut alone: Vec<(&str, Wanted)> = Vec::new();
     while let Some(word) = words.next() {
         match word.to_str() {
             Some("--quiet") => asked.quiet = true,
@@ -65,8 +72,12 @@ fn read(words: impl Iterator<Item = std::ffi::OsString>) -> Result<Wanted> {
             #[cfg(windows)]
             Some("--no-path") => asked.no_path = true,
             Some("--from") => asked.from = words.next().map(Into::into),
-            Some("--update") => update = true,
-            Some("--back") => back = true,
+            Some("--update") => alone.push(("--update", Wanted::Update(false))),
+            Some("--back") => alone.push(("--back", Wanted::Back)),
+            #[cfg(target_os = "linux")]
+            Some("--default") => alone.push(("--default", Wanted::Default(true))),
+            #[cfg(target_os = "linux")]
+            Some("--no-default") => alone.push(("--no-default", Wanted::Default(false))),
             Some("--version") => return Ok(Wanted::Say(env!("CARGO_PKG_VERSION").into())),
             Some("--help") => return Ok(Wanted::Say(words::usage())),
             _ => return Err(words::unknown(&word.to_string_lossy())),
@@ -75,14 +86,11 @@ fn read(words: impl Iterator<Item = std::ffi::OsString>) -> Result<Wanted> {
     if asked.settings && !asked.remove {
         return Err(words::unknown("--settings"));
     }
-    if !update && !back {
-        return Ok(Wanted::Work(asked));
-    }
-    let word = if update { "--update" } else { "--back" };
-    if (update && back) || asked != (Asked { quiet: asked.quiet, ..Asked::default() }) {
+    let Some((word, wanted)) = alone.pop() else { return Ok(Wanted::Work(asked)) };
+    if !alone.is_empty() || asked != (Asked { quiet: asked.quiet, ..Asked::default() }) {
         return Err(words::alone(word));
     }
-    Ok(if update { Wanted::Update(asked.quiet) } else { Wanted::Back })
+    Ok(if let Wanted::Update(_) = wanted { Wanted::Update(asked.quiet) } else { wanted })
 }
 
 fn main() -> ExitCode {
@@ -97,6 +105,8 @@ fn main() -> ExitCode {
         Wanted::Update(itself) => linux::update(itself),
         #[cfg(target_os = "linux")]
         Wanted::Back => linux::back(),
+        #[cfg(target_os = "linux")]
+        Wanted::Default(yes) => linux::default(yes),
         #[cfg(windows)]
         Wanted::Update(itself) => windows::update(itself),
         #[cfg(windows)]
@@ -162,5 +172,10 @@ mod tests {
         assert!(of("--settings").is_err(), "settings are deleted only with the program");
         assert!(matches!((of("--update"), of("--quiet --update"), of("--back")), (Ok(Wanted::Update(false)), Ok(Wanted::Update(true)), Ok(Wanted::Back))));
         assert!(of("--update --remove").is_err() && of("--back --update").is_err());
+        #[cfg(target_os = "linux")]
+        {
+            assert!(matches!((of("--default"), of("--no-default")), (Ok(Wanted::Default(true)), Ok(Wanted::Default(false)))));
+            assert!(of("--default --no-default").is_err() && of("--default --remove").is_err());
+        }
     }
 }

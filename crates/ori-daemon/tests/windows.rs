@@ -18,8 +18,13 @@ const LIMIT: Duration = Duration::from_secs(60);
 /// Tells this program, run as another process, what to be.
 const ROLE: &str = "OUTLIVE_ROLE";
 const SOCKET: &str = "OUTLIVE_SOCKET";
+/// How the process that reads a screen goes wrong.
+const LOOKS: &str = "OUTLIVE_LOOKS";
+/// The number of the process whose console is looked at.
+const SHELL: &str = "OUTLIVE_SHELL";
 const LAST: u32 = 5000;
-/// Holds the process number of each daemon there was.
+const PACED: u32 = 150;
+/// Holds the process number of each daemon there was, and when it began.
 const NUMBERS: &str = "numbers";
 
 /// Not a test by itself: the others start this program again, and this is what runs then.
@@ -28,20 +33,38 @@ fn another_process() {
     let (Some(role), Some(socket)) = (std::env::var_os(ROLE), std::env::var_os(SOCKET)) else { return };
     let socket = PathBuf::from(socket);
     if role == "daemon" {
+        // The process that reads a screen is begun with the same words, and with this besides.
+        if std::env::var_os("ORI_SHELLS_SCREEN").is_some() {
+            match std::env::var(LOOKS).as_deref() {
+                Ok("hangs") => loop {
+                    std::thread::park();
+                },
+                Ok("fails") => std::process::exit(1),
+                _ => {}
+            }
+        }
         let mut all = std::fs::OpenOptions::new().create(true).append(true).open(socket.with_file_name(NUMBERS)).unwrap();
-        writeln!(all, "{}", std::process::id()).unwrap();
+        writeln!(all, "{} {}", std::process::id(), began()).unwrap();
         drop(all);
         // What runs one test at a time has begun a line with its name, and the word needs its own.
         println!();
         ori_daemon::run(&socket).unwrap();
+    } else if role == "clearing" {
+        until_first_row(std::env::var(SHELL).unwrap().parse().unwrap());
     } else if role == "filling" {
         fill();
+    } else if role == "covering" {
+        cover();
     } else {
         // Reads a little of a job, and then nothing more until it is killed.
         let daemon = Daemon::connect(&socket, || again("daemon", &socket)).unwrap();
         let (job, enough) = match role.to_str() {
             Some("quiet") => ("echo on show& set /p x=".to_string(), "on show"),
             Some("fills") => (String::new(), "drawn at 24"),
+            Some("covers") => (String::new(), "covered"),
+            Some("asks") => ("echo first& echo second& set /p x=ask:& more".to_string(), "ask:"),
+            // Each line takes as long as it takes to start a program.
+            Some("paced") => (format!("(for /L %i in (1,1,{PACED}) do @cmd /d /c echo n%i.)& echo end& more"), "n5."),
             _ => (format!("(for /L %i in (1,1,{LAST}) do @echo n%i.)& echo end& more"), "n50."),
         };
         let seen = socket.with_file_name("seen");
@@ -50,22 +73,50 @@ fn another_process() {
         let mut spec = cmd(&job);
         match role.to_str() {
             Some("quiet") => spec.systems_console = true,
-            Some("fills") => {
+            Some(role @ ("fills" | "covers")) => {
                 let own = std::env::current_exe().unwrap().to_string_lossy().into_owned();
                 spec.command = [&own, "--exact", "another_process", "--nocapture"].map(String::from).into();
-                spec.environment = [(ROLE.into(), Some("filling".into()))].into();
+                spec.environment = [(ROLE.into(), Some(if role == "fills" { "filling" } else { "covering" }.into()))].into();
             }
             _ => {}
         }
         let shell = daemon.start(&spec, SIZE, Box::new(move |writer| Box::new(Once { seen, enough, all: Vec::new(), writer, told }))).unwrap();
         let mut set = screen(&[]);
         set.advance(b"\x1b[?1002h\x1b[>1u");
+        if role == "covers" {
+            set.advance(b"\x1b[?1049h");
+        }
         shell.note(&set.manner());
         enough_seen.recv().unwrap();
         println!("seen");
         loop {
             std::thread::park();
         }
+    }
+}
+
+/// Joins the console of a program and looks until its cursor is in the first row. While it clears,
+/// the console has only one row, so it has to have all of them again.
+fn until_first_row(shell: u32) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+        fn GetConsoleScreenBufferInfo(screen: *mut std::ffi::c_void, info: *mut [i16; 11]) -> i32;
+    }
+    // SAFETY: no pointers are passed.
+    assert_ne!(unsafe { AttachConsole(shell) }, 0, "{}", std::io::Error::last_os_error());
+    let screen = std::fs::File::options().read(true).write(true).open("CONOUT$").unwrap();
+    let begun = std::time::Instant::now();
+    loop {
+        // Its size, and then the column and row of the cursor.
+        let mut info = [0; 11];
+        // SAFETY: the screen is open, and there is room for all 22 bytes.
+        assert_ne!(unsafe { GetConsoleScreenBufferInfo(std::os::windows::io::AsRawHandle::as_raw_handle(&screen), &mut info) }, 0);
+        if (info[1], info[3]) == (SIZE.rows as i16, 0) {
+            return;
+        }
+        assert!(begun.elapsed() < LIMIT, "the cursor stays in row {} of {}", info[3], info[1]);
+        std::thread::yield_now();
     }
 }
 
@@ -93,6 +144,32 @@ fn fill() {
                 println!("drawn again at {rows}");
             }
         }
+    }
+}
+
+/// A program that shows something on a screen of its own, in color and wide letters, and then waits
+/// without ever drawing it again.
+fn cover() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        fn SetConsoleMode(console: *mut std::ffi::c_void, mode: u32) -> i32;
+        fn SetConsoleOutputCP(page: u32) -> i32;
+    }
+    const OUTPUT: u32 = -11_i32 as u32;
+    // To take text as it comes, wrap it and know sequences.
+    const MODE: u32 = 1 | 2 | 4;
+    const UTF8: u32 = 65001;
+    // SAFETY: the console is there for as long as this runs.
+    unsafe {
+        assert_ne!(SetConsoleOutputCP(UTF8), 0);
+        assert_ne!(SetConsoleMode(GetStdHandle(OUTPUT), MODE), 0);
+    }
+    let mut out = std::io::stdout().lock();
+    out.write_all("under it\r\n\x1b[?1049h\x1b[H\x1b[2J\x1b[31mred\x1b[m 日本 😀 end\x1b[24;1Hthe last row\x1b[3;5Hcovered".as_bytes()).unwrap();
+    out.flush().unwrap();
+    loop {
+        std::thread::park();
     }
 }
 
@@ -190,17 +267,66 @@ impl Place {
     fn nothing_is_left(&self) {
         let numbers = std::fs::read_to_string(self.0.join(NUMBERS)).unwrap();
         assert!(numbers.lines().count() > 0);
-        for number in numbers.lines() {
-            // It waits for the end of each, and names what does not end.
-            let script = format!(
-                "$all = @(Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -eq {number} -or $_.ParentProcessId -eq {number} }}); \
-                 foreach ($one in $all) {{ $p = Get-Process -Id $one.ProcessId -ErrorAction SilentlyContinue; if ($p -and -not $p.WaitForExit(60000)) {{ \
-                 '{{0}} of {{1}}: {{2}}' -f $one.ProcessId, $one.ParentProcessId, $one.CommandLine; $p.Threads | ForEach-Object {{ '{{0}} {{1}}' -f $_.ThreadState, $_.WaitReason }} }} }}; 'looked'"
-            );
-            let told = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).stdin(Stdio::null()).output().unwrap();
-            assert_eq!(String::from_utf8_lossy(&told.stdout).trim(), "looked", "{}", String::from_utf8_lossy(&told.stderr));
+        for line in numbers.lines() {
+            let (number, began) = line.split_once(' ').unwrap();
+            let (left, errors) = left_of(number.parse().unwrap(), began.parse().unwrap(), LIMIT);
+            assert_eq!(left, "looked", "{errors}");
         }
     }
+}
+
+/// When this process began, in the count of the system.
+fn began() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessTimes(process: *mut std::ffi::c_void, begin: *mut u64, end: *mut u64, inside: *mut u64, outside: *mut u64) -> i32;
+    }
+    let [mut begin, mut end, mut inside, mut outside] = [0; 4];
+    // SAFETY: there is room for each, and what stands for this process needs no closing.
+    assert_ne!(unsafe { GetProcessTimes(GetCurrentProcess(), &mut begin, &mut end, &mut inside, &mut outside) }, 0);
+    begin
+}
+
+/// Waits for the end of a process that began then, and of those that it began. Names what does
+/// not end, and then says that it has looked. Also gives what went wrong with looking.
+///
+/// A number is given again once its process has ended, and a process keeps the number of whoever
+/// began it for as long as it runs. So the number alone may mean one that ended long before, or
+/// one that came after.
+fn left_of(number: u32, began: u64, most: Duration) -> (String, String) {
+    // The list has the times less finely, by far less than a number takes to be given again.
+    const NEAR: u64 = 10_000;
+    let (from, to, most) = (began - NEAR, began + NEAR, most.as_millis());
+    let script = format!(
+        "$all = @(Get-CimInstance Win32_Process | Where-Object {{ $_.CreationDate -and ($_.ProcessId -eq {number} -or $_.ParentProcessId -eq {number}) }}); \
+         $later = [long]::MaxValue; foreach ($one in $all) {{ $at = $one.CreationDate.ToFileTimeUtc(); if ($one.ProcessId -eq {number} -and $at -gt {to}) {{ $later = $at }} }}; \
+         foreach ($one in $all) {{ $at = $one.CreationDate.ToFileTimeUtc(); if ($at -lt {from} -or $at -ge $later -or ($one.ProcessId -eq {number} -and $at -gt {to})) {{ continue }}; \
+         $p = Get-Process -Id $one.ProcessId -ErrorAction SilentlyContinue; if ($p -and -not $p.WaitForExit({most})) {{ \
+         '{{0}} {{1}} of {{2}}, began {{3:o}}: {{4}}' -f $one.ProcessId, $one.Name, $one.ParentProcessId, $one.CreationDate, $one.CommandLine; \
+         $p.Threads | ForEach-Object {{ '{{0}} {{1}}' -f $_.ThreadState, $_.WaitReason }} }} }}; 'looked'"
+    );
+    let told = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).stdin(Stdio::null()).output().unwrap();
+    (String::from_utf8_lossy(&told.stdout).trim().into(), String::from_utf8_lossy(&told.stderr).into())
+}
+
+#[test]
+fn what_is_left_is_found_and_what_only_has_the_number_is_not() {
+    const HOUR: u64 = 3600 * 10_000_000;
+    let own = std::process::id();
+    // It stays until its input ends.
+    let mut stays = Command::new("cmd.exe").args(["/d", "/c", "more"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let (left, errors) = left_of(own, began(), Duration::ZERO);
+    let line = format!("{} cmd.exe of {own}, began ", stays.id());
+    assert!(left.lines().any(|l| l.starts_with(&line)), "{left}\n{errors}");
+    assert!(left.lines().any(|l| l.starts_with(&format!("{own} "))), "{left}\n{errors}");
+    // One that had this number before, and one that would get it after all of these.
+    for other in [began() - HOUR, began() + HOUR] {
+        let (left, errors) = left_of(own, other, Duration::ZERO);
+        assert_eq!(left, "looked", "{errors}");
+    }
+    drop(stays.stdin.take());
+    stays.wait().unwrap();
 }
 
 impl Drop for Place {
@@ -464,6 +590,103 @@ fn a_program_that_fills_the_screen_draws_it_for_the_next_window() {
     place.until_over();
 }
 
+/// The newer console draws nothing by itself, and `cmd` draws no prompt for another size. Before
+/// anything is typed or printed, the next window has what was on the screen.
+#[test]
+fn a_shell_that_waits_shows_its_last_screen_after_its_window_died() {
+    if !has_newer_console() {
+        return;
+    }
+    let place = Place::new("asks");
+    let daemon = place.connect();
+    place.killed("asks");
+    let (kept, before, heard) = take_up(&daemon);
+    let mut next = screen(&before);
+    assert_eq!(text(&next).trim_end(), "first\nsecond\nask:");
+    let at = next.cursor();
+    assert_eq!((at.row, at.column), (2, 4));
+    assert!(next.mode(ori_vt::mode::Mode::MouseButton) && next.keyboard_flags() == 1);
+    // What is typed goes on there, and no name that the console had meanwhile is seen.
+    kept.writer().write("typed");
+    until_shown(&mut next, &heard, "ask:typed");
+    assert!(!next.title().contains("ori-"), "{}", next.title());
+    drop((kept, daemon));
+    place.until_over();
+}
+
+/// The next window comes up without the last screen then, and the shell goes on.
+#[test]
+fn a_shell_is_taken_up_if_the_reading_of_its_screen_hangs_or_fails() {
+    if !has_newer_console() {
+        return;
+    }
+    for how in ["", "fails", "hangs"] {
+        let place = Place::new(&format!("looks{how}"));
+        let socket = place.socket();
+        let daemon = Daemon::connect(&socket, || {
+            let mut command = again("daemon", &socket);
+            command.env(LOOKS, how);
+            command
+        })
+        .unwrap();
+        place.killed("asks");
+        let begun = std::time::Instant::now();
+        let (kept, before, heard) = take_up(&daemon);
+        println!("{how:?}: taken up after {} ms", begun.elapsed().as_millis());
+        let mut next = screen(&before);
+        assert_eq!(text(&next).contains("ask:"), how.is_empty(), "{how:?}");
+        kept.writer().write("typed");
+        until_shown(&mut next, &heard, "typed");
+        drop((kept, daemon));
+        place.until_over();
+    }
+}
+
+#[test]
+fn a_screen_of_its_own_that_nobody_draws_again_comes_back_with_its_colors() {
+    if !has_newer_console() {
+        return;
+    }
+    let place = Place::new("covers");
+    let daemon = place.connect();
+    place.killed("covers");
+    let (kept, before, _heard) = take_up(&daemon);
+    let next = screen(&before);
+    assert!(next.is_alternate());
+    let all = text(&next);
+    let all: Vec<_> = all.lines().collect();
+    // The console does not tell which emoji it has, but what follows stands where it stood.
+    assert_eq!((all[0], all[2], all[23]), ("red 日本 \u{fffd}  end", "    covered", "the last row"));
+    let cells = next.grid().row(0).cells().to_vec();
+    assert!(cells[0].fg != cells[4].fg && cells[4].fg == ori_vt::cell::Cell::default().fg);
+    let at = next.cursor();
+    assert_eq!((at.row, at.column), (2, 11));
+    drop((kept, daemon));
+    place.until_over();
+}
+
+/// The screen is read while lines come one after the other, and while a flood ends.
+#[test]
+fn no_line_is_lost_or_there_twice_while_the_screen_is_read() {
+    if !has_newer_console() {
+        return;
+    }
+    for round in 0..5 {
+        let place = Place::new(&format!("paced{round}"));
+        let daemon = place.connect();
+        place.killed("paced");
+        let (kept, before, heard) = take_up(&daemon);
+        let mut next = screen(&before);
+        until_shown(&mut next, &heard, "end");
+        let seen = numbers(&text(&next));
+        // What the dead window had may be on the screen, and all after it is there.
+        assert_eq!(seen, (seen[0]..=PACED).collect::<Vec<_>>(), "round {round}");
+        assert!(seen[0] <= 6, "{}", seen[0]);
+        drop((kept, daemon));
+        place.until_over();
+    }
+}
+
 /// Everything is sent on, and questions are answered by the terminal of the test.
 struct Hears(Sender<Vec<u8>>);
 
@@ -490,14 +713,33 @@ impl Shown {
     }
 
     /// Reads on until that is there. Before each piece is shown, `first` may do something.
+    ///
+    /// All that has come is shown before the text is looked at, which takes long once there is
+    /// much of it. The newer console waits half a second for an answer about the cursor. It still
+    /// puts the cursor there if the answer comes later, wherever its program has got to by then.
+    /// The app is never that late, as it answers where it reads.
     fn until(&mut self, what: &str, first: &mut dyn FnMut(&mut Self), done: &dyn Fn(&str) -> bool) {
         while !done(&text(&self.screen)) {
-            let bytes = self.heard.recv_timeout(LIMIT).unwrap_or_else(|_| panic!("no {what}: {}", text(&self.screen)));
-            first(self);
-            self.screen.advance(&bytes);
+            let mut next = Some(self.heard.recv_timeout(LIMIT).unwrap_or_else(|_| panic!("no {what}: {}", text(&self.screen))));
+            while let Some(bytes) = next {
+                first(self);
+                self.screen.advance(&bytes);
+                let replies = self.screen.take_replies();
+                if !replies.is_empty() {
+                    self.running.writer().answer(replies);
+                }
+                next = self.heard.try_recv().ok();
+            }
+        }
+    }
+
+    /// Reads on until the console has asked something, and answers it.
+    fn answer_one(&mut self) {
+        loop {
+            self.screen.advance(&self.heard.recv_timeout(LIMIT).expect("a question"));
             let replies = self.screen.take_replies();
             if !replies.is_empty() {
-                self.running.writer().answer(replies);
+                return self.running.writer().answer(replies);
             }
         }
     }
@@ -576,8 +818,20 @@ fn a_line_that_is_being_typed_goes_on_in_the_first_row() {
         shell.running.writer().write(begun);
         shell.until("line", &mut |_| (), &|text| text.trim_end().ends_with(&format!(">{begun}")));
         shell.clear();
-        // What is typed goes to the console by another way than this, and could come first.
+        // The daemon answers this after it has passed that on. It does so only while nothing but
+        // `cmd` is in the console, so nobody may join it before.
         daemon.list().unwrap();
+        // What is typed goes to the console by another way, and could still come first. The
+        // console does not say when it has cleared, so its cursor tells.
+        const DETACHED: u32 = 0x8;
+        let mut looks = again("clearing", &place.socket());
+        std::os::windows::process::CommandExt::creation_flags(&mut looks, DETACHED).env(SHELL, shell.running.pid().unwrap().to_string());
+        let looks = looks.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        // After another size the first call of a program has the console ask where the cursor is,
+        // and wait for that.
+        shell.answer_one();
+        let looked = looks.wait_with_output().unwrap();
+        assert!(looked.status.success(), "{}", String::from_utf8_lossy(&looked.stdout) + String::from_utf8_lossy(&looked.stderr));
         shell.running.writer().write("echo behind".strip_prefix(begun).unwrap());
         shell.until("rest", &mut |_| (), &|text| text.contains("hind"));
         shell.running.writer().write("\r");

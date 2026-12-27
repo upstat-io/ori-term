@@ -130,6 +130,9 @@ pub struct Console {
     pub program: String,
     /// What it was asked to run instead of the shell.
     pub command: Vec<String>,
+    /// The variables it began with, unless those of the app. Only for its program to run once more
+    /// here: they may hold secrets, so they are told to nobody and written nowhere.
+    pub inherited: Option<Arc<ori_pty::Inherited>>,
     /// Put at its first prompt for the person to run, or not.
     pub offer: Option<Offer>,
     /// Whether its shell was started so that it tells of its prompts.
@@ -271,6 +274,7 @@ impl Console {
             smooth: true,
             program,
             command: spec.command.clone(),
+            inherited: spec.inherited.clone(),
             offer: None,
             tells: false,
             asked: Asked::default(),
@@ -496,7 +500,7 @@ impl Console {
                 "area": { "x": area.x, "y": area.y, "width": area.width, "height": area.height }, "origin": { "x": x, "y": y },
                 "rows": t.grid().size().rows, "columns": t.grid().size().columns, "first_line": self.pane.first_line(t), "text_steps": self.steps, "shift": self.shift(), "lines": t.grid().numbers().end,
                 "cursor": { "row": t.cursor().row, "column": t.cursor().column, "visible": t.mode(Mode::CursorVisible) },
-                "alternate": t.is_alternate(), "mouse": input::wants_clicks(t), "drops": self.handing.as_ref().map(Handing::state), "drags": self.pane.outgoing.state(), "ended": self.pane.ended, "selection": self.pane.selection.as_ref().map(|s| s.text(t.grid())), "find": self.pane.finding.as_ref().map(|f| f.state()), "caret": self.pane.caret.map(|c| c.state()), "picking": self.pane.picking.as_ref().map(|p| p.state()), "link": self.pane.over.as_ref().map(|o| o.state()),
+                "alternate": t.is_alternate(), "mouse": input::wants_clicks(t), "drops": self.handing.as_ref().map(Handing::state), "drags": self.pane.outgoing.state(), "ended": self.pane.ended, "selected": self.pane.selection.is_some(), "selection": self.pane.selection.as_ref().map(|s| s.text(t.grid())), "find": self.pane.finding.as_ref().map(|f| f.state()), "caret": self.pane.caret.map(|c| c.state()), "picking": self.pane.picking.as_ref().map(|p| p.state()), "link": self.pane.over.as_ref().map(|o| o.state()),
             })
         })
     }
@@ -1083,12 +1087,35 @@ pub mod mouse {
 
     /// Ten by five cells of 10 by 20 pixels, at the corner of the window.
     pub fn console(setup: &str) -> (Console, Receiver<Vec<u8>>) {
+        console_of(&Spec::default(), setup)
+    }
+
+    fn console_of(spec: &Spec, setup: &str) -> (Console, Receiver<Vec<u8>>) {
         let (sender, read) = channel();
         let cells = Cells { size: 16.0, width: 10, height: 20, baseline: 15, light: 1, underline: 17, under: 1, strike: 10 };
         let site = Site { area: Rect { x: 0, y: 0, width: 100, height: 100 }, padding: 0, beside: 0, centered: false, cells, given: None, past: (0, 0) };
-        let console = Console::spawn(&Nobody(sender), &Begin::from(&Spec::default()), site, Rules { scrollback: 100, ..Rules::default() }, &Arc::new(Theme::built_in()), |_| ()).unwrap();
+        let console = Console::spawn(&Nobody(sender), &Begin::from(spec), site, Rules { scrollback: 100, ..Rules::default() }, &Arc::new(Theme::built_in()), |_| ()).unwrap();
         console.pane.tell(|t| t.advance(setup.as_bytes()));
         (console, read)
+    }
+
+    #[test]
+    fn a_pane_keeps_the_variables_of_another_start_to_itself() {
+        // Two ways to the same name are one too many, so this stops being compiled once they can
+        // be written down, as what is kept for the next start is.
+        trait Unwritten<Way> {
+            fn holds() {}
+        }
+        impl<T> Unwritten<()> for T {}
+        impl<T: serde::Serialize> Unwritten<u8> for T {}
+        <ori_pty::Inherited as Unwritten<_>>::holds();
+
+        let inherited = ori_pty::Inherited([("THEIRS".into(), "hush".into())].into());
+        let spec = Spec { inherited: Some(Arc::new(inherited)), ..Spec::default() };
+        let (console, _) = console_of(&spec, "");
+        assert!(console.inherited == spec.inherited, "for its program to run once more");
+        let told = format!("{} {:?} {spec:?} {}", console.state(), console.inherited, serde_json::to_string(&spec).unwrap());
+        assert!(!told.contains("hush") && !told.contains("THEIRS"), "{told}");
     }
 
     #[test]
@@ -1286,6 +1313,36 @@ pub mod mouse {
         // As the system says where a shell is that went there.
         console.directory = Some(std::os::unix::ffi::OsStringExt::from_vec(b"/srv/\xff".to_vec())).map(|n: std::ffi::OsString| n.into());
         assert_eq!(console.state()["directory"], "/srv/\u{fffd}");
+    }
+
+    #[test]
+    fn who_may_not_read_screens_is_told_nothing_that_stands_there() {
+        // The shell says of its own accord what runs, and that is no title.
+        let (mut console, _read) = console("\x1b]3008;start=1;type=command;cmdline=hush now;user=me\x1b\\hush\r\nhush");
+        console.pane.select_all();
+        console.pane.start_finding(crate::finding::Wanted { text: "hush".into(), ..Default::default() }, crate::find::Case::Smart);
+        let list = json!({ "id": "mine.list", "text": "hush", "rows": [{ "title": "hush" }], "count": 1 });
+        let asleep = json!({ "asleep": true, "title": "a title", "command": "hush", "with": ["hush"], "text": "hush" });
+        let mut state = json!({ "id": 1, "title": "a title", "problem": "hush", "signs": ["hush"], "overlay": list, "tabs": [{ "id": 2, "panes": [console.state(), asleep], "later": "hush" }], "later": { "deep": "hush" } });
+        let pane = &state["tabs"][0]["panes"][0];
+        for field in ["selection", "find", "contexts"] {
+            assert!(pane[field].to_string().contains("hush"), "{field} has it for those who may: {pane}");
+        }
+        assert_eq!(pane["selected"], true);
+        crate::control::without_texts(&mut state);
+        assert!(!state.to_string().contains("hush"), "{state}");
+        // What plugins without rights go by stays, and what is missing is said.
+        let (tab, pane) = (&state["tabs"][0], &state["tabs"][0]["panes"][0]);
+        assert_eq!((&pane["selected"], &pane["contexts"][0]["user"]), (&json!(true), &json!("me")));
+        assert!(pane["title"].is_string() && pane["variables"].is_object() && pane["columns"] == 10 && pane["running"].is_null());
+        assert_eq!(state["overlay"], json!({ "id": "mine.list", "left_out": true }));
+        assert!([&state, tab, pane, &pane["contexts"][0], &tab["panes"][1]].iter().all(|of| of["left_out"] == true), "{state}");
+        // Where nothing is missing, nothing is said.
+        let (plain, _read) = self::console("");
+        let mut state = json!({ "id": 1, "overlay": null, "tabs": [{ "id": 2, "panes": [plain.state()] }] });
+        let whole = state.clone();
+        crate::control::without_texts(&mut state);
+        assert_eq!(state, whole);
     }
 
     #[test]

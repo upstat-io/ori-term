@@ -10,6 +10,7 @@ use crate::events;
 use crate::features;
 use crate::install;
 use crate::manifest::{self, Manifest, Stamp};
+use crate::outside::Maker;
 use crate::printed::{self, Mark, Turn};
 use anyhow::{Context, Result, bail};
 use ori_api::{Answer, Call, Reply};
@@ -59,6 +60,8 @@ struct Entry {
     /// What it showed while it was loading.
     shows: Vec<Values>,
     flags: Vec<Values>,
+    /// The key modes it turned on then, of which the last counts.
+    modes: Vec<Values>,
     /// What it takes the place of. That works on until this one is loaded, and stays
     /// if this one fails.
     last: Option<Box<Entry>>,
@@ -102,6 +105,12 @@ impl Entry {
             Some(_) => self.last.as_deref_mut().expect("it was there"),
             None => self,
         }
+    }
+
+    /// Whether all that runs of it, or is about to, has no other rights than these.
+    fn keeps_to(&self, rights: &BTreeSet<Right>) -> bool {
+        let next = self.next.as_ref().map(|n| &n.0);
+        std::iter::once(&self.source).chain(next).all(|s| s.rights.is_subset(rights)) && self.last.as_ref().is_none_or(|l| l.keeps_to(rights))
     }
 }
 
@@ -172,11 +181,15 @@ impl Line {
 
 impl Host for Line {
     fn call(&self, plugin: &str, command: &str, arguments: Values) -> Result<Value, String> {
-        self.ask(plugin, |reply| Word::Call(Call { command: command.into(), arguments, window: None }, reply))
+        self.ask(plugin, |reply| Word::Call(Call { command: command.into(), arguments, window: None, most: None }, reply))
     }
 
     fn declare(&self, plugin: &str, what: Declaration) -> Result<(), String> {
         self.ask(plugin, |reply| Word::Declare(Box::new(what), reply)).map(drop)
+    }
+
+    fn program(&self, name: &str) -> std::process::Command {
+        ori_pty::program(name)
     }
 
     fn log(&self, plugin: &str, text: &str) {
@@ -195,7 +208,7 @@ pub fn needed(traits: &Traits, given: &Values) -> impl Iterator<Item = Right> {
 }
 
 /// Whether a plugin with those rights may do this.
-fn allowed(registry: &Registry<Handler>, name: &str, rights: &BTreeSet<Right>, call: &Call) -> Result<(), String> {
+pub fn allowed(registry: &Registry<Handler>, name: &str, rights: &BTreeSet<Right>, call: &Call) -> Result<(), String> {
     // One that does not exist is refused where it would run.
     let Ok(command) = registry.command(&call.command) else { return Ok(()) };
     let traits = command.handler.traits();
@@ -306,13 +319,14 @@ impl Plugins {
     }
 }
 
-impl App {
-    /// Whether what a plugin has the person click may be done. Who is no plugin came
-    /// in from outside, where everything is allowed.
-    pub fn plugin_may(&self, name: &str, call: &Call) -> Result<(), String> {
-        self.plugins.entries.get(name).map_or(Ok(()), |e| allowed(&self.registry, name, &e.at_work().source.rights, call))
+impl Plugins {
+    /// What a plugin that is there was allowed.
+    pub fn rights(&self, name: &str) -> Option<&BTreeSet<Right>> {
+        self.entries.get(name).map(|e| &e.at_work().source.rights)
     }
+}
 
+impl App {
     /// Something a plugin said.
     pub fn said(&mut self, event_loop: &ActiveEventLoop, name: &str, run: u64, word: Word) {
         // One that was unloaded has nothing more to say; its replies are dropped.
@@ -331,13 +345,21 @@ impl App {
                 let kept = match call.command.as_str() {
                     "view.show" => Some(&mut entry.shows),
                     "pane.flag" => Some(&mut entry.flags),
+                    "keys.enter" => Some(&mut entry.modes),
                     _ => None,
                 };
-                if let Some(kept) = kept.filter(|_| !old && !entry.loaded) {
-                    kept.push(call.arguments);
-                    return reply.send(Answer::Result(Value::Null));
+                if !old && !entry.loaded {
+                    if let Some(kept) = kept {
+                        kept.push(call.arguments);
+                        return reply.send(Answer::Result(Value::Null));
+                    }
+                    // It leaves the one that it has just asked for.
+                    if call.command == "keys.leave" && entry.modes.pop().is_some() {
+                        entry.modes.clear();
+                        return reply.send(Answer::Result(Value::Null));
+                    }
                 }
-                self.answer(event_loop, call, Some(name), reply);
+                self.on_behalf(Maker::Plugin(name.into()), |app| app.answer(event_loop, call, Some(name), reply));
             }
             Word::Declare(..) if old => {}
             Word::Declare(what, reply) => {
@@ -358,7 +380,7 @@ impl App {
                     Value::Null
                 });
                 if let Err(problem) = self.start(name, source.clone(), state, done.take()) {
-                    self.failed(name, Some(source), format!("{problem:#}"));
+                    self.failed(name, Some(source), format!("{problem:#}; keeping the previous version"));
                 }
             }
             Word::Loaded(result) => self.loaded(name, result),
@@ -525,7 +547,8 @@ pub fn commands() -> Vec<Declared> {
         act("plugin.log", "Returns messages logged by a plugin", "Plugins", Effect::Reads, named(), |app, _, _, given| {
             let entry = app.plugins.entries.get(name(given)).with_context(|| format!("Plugin \"{}\" is not installed. Check the name or install it first.", name(given)))?;
             Ok(json!(entry.log).into())
-        }),
+        // It may have written down what it read on a screen.
+        }).needs(&[Right::Screens]),
         act("plugin.stubs", "Returns Lua type definitions so a code editor can autocomplete and check plugin code", "Plugins", Effect::Reads, Schema::default(), |app, _, _, _| Ok(json!(ori_lua::stubs(&app.registry)).into())).unlisted(),
     ]
 }
@@ -540,7 +563,7 @@ mod tests {
         let registry = crate::commands::registry();
         let asks = |command: &str, arguments: Value, rights: &[Right]| {
             let Value::Object(arguments) = arguments else { panic!("not a table") };
-            allowed(&registry, "mine", &rights.iter().copied().collect(), &Call { command: command.into(), arguments, window: None })
+            allowed(&registry, "mine", &rights.iter().copied().collect(), &Call { command: command.into(), arguments, window: None, most: None })
         };
         // What it needs may hang on what it is given.
         for (command, given, rights) in [
@@ -555,7 +578,13 @@ mod tests {
             ("app.wait", json!({ "event": "pane.printed" }), &[Right::Screens]),
             ("app.wait", json!({ "event": "pane.asked" }), &[Right::Screens]),
             ("app.wait", json!({ "event": "pane.rang" }), &[]),
+            ("app.state", json!({}), &[]),
+            ("find.open", json!({}), &[]),
+            ("find.open", json!({ "text": "x" }), &[Right::Screens]),
+            ("plugin.log", json!({ "name": "other" }), &[Right::Screens]),
             ("settings.get", json!({ "id": "shell.environment" }), &[Right::Processes]),
+            ("settings.get", json!({ "id": "input.keys" }), &[Right::Processes]),
+            ("settings.get", json!({ "id": "input.modes", "profile": "work" }), &[Right::Processes]),
             ("settings.get", json!({ "id": "text.size" }), &[]),
             ("settings.set", json!({ "id": "mine.size" }), &[]),
             ("view.show", json!({ "id": "mine.list" }), &[]),
@@ -572,6 +601,8 @@ mod tests {
         // No right is enough for these.
         let all = [Right::Processes, Right::Network, Right::Files, Right::Clipboard, Right::Input, Right::Screens];
         for (command, given) in [
+            ("app.wait", json!({ "event": "picker.changed" })),
+            ("app.wait", json!({ "event": "picker.closed" })),
             ("plugin.install", json!({ "from": "x" })),
             ("plugin.load", json!({ "directory": "x" })),
             ("plugin.reload", json!({ "name": "mine" })),

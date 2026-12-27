@@ -89,7 +89,7 @@ impl crate::app::App {
             return;
         }
         let proxy = self.proxy.clone();
-        let look = move || due.into_iter().for_each(|look| drop(proxy.send_event(Signal::Own(look.run()))));
+        let look = move || due.into_iter().for_each(|look| drop(proxy.send_event(Signal::Own(Box::new(look.run())))));
         // Without it, what was guessed stays.
         let _ = std::thread::Builder::new().name("own fonts".into()).spawn(look);
     }

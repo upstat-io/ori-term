@@ -5,7 +5,14 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 pub fn of(pid: u32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    // Linux puts this behind the name of a folder that is gone. The name of a
+    // folder that is there may end so too.
+    match path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(name) if !path.exists() => Some(std::ffi::OsString::from_vec(name.to_vec()).into()),
+        _ => Some(path),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -91,5 +98,28 @@ mod tests {
     fn our_own_directory_is_found() {
         let found = super::of(std::process::id()).unwrap();
         assert_eq!(found.canonicalize().unwrap(), std::env::current_dir().unwrap().canonicalize().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_is_gone_keeps_its_plain_name() {
+        use std::process::{Command, Stdio};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../.local/test/directory-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        for (name, goes) in [("gone", true), ("gone (deleted)", true), ("there (deleted)", false)] {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            // It ends when its input is closed.
+            let mut inside = Command::new("cat").current_dir(&folder).stdin(Stdio::piped()).spawn().unwrap();
+            if goes {
+                std::fs::remove_dir(&folder).unwrap();
+            }
+            let found = super::of(inside.id());
+            drop(inside.stdin.take());
+            inside.wait().unwrap();
+            assert_eq!(found, Some(folder));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

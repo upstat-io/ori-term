@@ -371,7 +371,7 @@ impl crate::app::App {
     pub fn theme_act(&mut self, at: usize, act: live::Act) {
         match act {
             live::Act::Nothing => {}
-            live::Act::Shown => self.windows[at].refresh(),
+            live::Act::Shown => self.windows[at].refresh_overlay(),
             live::Act::Cancel => {
                 self.close_overlay(at);
                 self.settings.unfinished = None;
@@ -519,7 +519,7 @@ pub fn commands() -> Vec<Declared> {
             let value = given.get("value").and_then(Value::as_str).map(|v| ori_theme::color::parse(v).map(|c| c.rgb).with_context(|| format!("Cannot read `{v}` as a color. Use a format like `#ff8800`."))).transpose()?;
             let making = app.making(at).context("The color scheme editor is not open. Run `theme.make` to open it.")?;
             making.give(part, value);
-            app.windows[at].refresh();
+            app.windows[at].refresh_overlay();
             Ok(Outcome::DONE)
         }).keeps_overlay(),
         act("theme.rename", "Rename custom color scheme", "View", Effect::Risks, Schema::default().with_default("name", Kind::Text.optional(), Value::Null, "Name of the custom color scheme to rename. If left out, a list opens so you can pick one.").with_default("to", Kind::Text.optional(), Value::Null, "New name for the color scheme. If left out, a dialog asks for it."), |app, _, at, given| {

@@ -27,18 +27,21 @@ impl App {
 
     pub fn title_in_time(&mut self) {
         let now = Instant::now();
-        for window in self.windows.iter_mut().filter(|w| w.title.due().is_some_and(|d| d <= now)) {
-            if let Some(title) = window.title.give_waiting(now) {
-                window.handle.set_title(title);
-            }
-        }
+        self.windows.iter_mut().filter(|w| w.title.due().is_some_and(|d| d <= now)).for_each(|w| w.entitle_in_time(now));
     }
 
     pub fn redraw_in_time(&mut self) {
         let now = Instant::now();
-        for window in self.windows.iter_mut().filter(|w| w.deadline.is_some_and(|d| d <= now)) {
+        for at in 0..self.windows.len() {
+            let window = &mut self.windows[at];
+            if window.deadline.is_none_or(|due| due > now) {
+                continue;
+            }
             window.deadline = None;
             window.handle.request_redraw();
+            if window.is_unheard() {
+                self.draw(at, |window, scene, _| window.tell_undrawn(scene));
+            }
         }
     }
 }

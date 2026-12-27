@@ -1,6 +1,5 @@
-//! How many columns a character takes.
+//! How many columns a character takes, and whether it may run from right to left.
 
-use crate::cell::may_turn;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use unicode_segmentation::UnicodeSegmentation;
@@ -11,9 +10,12 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// the wrong cells. So these follow glibc 2.43. All others that it can print agree.
 #[inline]
 pub(crate) fn columns(c: char) -> usize {
-    if is_picture(c) {
-        return 2;
-    }
+    if is_picture(c) { 2 } else { columns_of_other(c) }
+}
+
+/// The same for who knows already that it is no picture.
+#[inline]
+pub(crate) fn columns_of_other(c: char) -> usize {
     whole_block(c).or_else(|| like_c(c)).unwrap_or_else(|| c.width().unwrap_or(0))
 }
 
@@ -48,7 +50,8 @@ fn whole_block(c: char) -> Option<usize> {
 /// Unicode, which one after a joiner is joined to. The skin tones are not among them.
 #[inline]
 pub(crate) fn is_picture(c: char) -> bool {
-    matches!(c, '\u{1f400}'..='\u{1f43e}' | '\u{1f442}'..='\u{1f4fc}' | '\u{1f5fb}'..='\u{1f64f}' | '\u{1f680}'..='\u{1f6c5}' | '\u{1f90c}'..='\u{1f93a}' | '\u{1f947}'..='\u{1f9ff}')
+    // Most characters are in none of them, and one look at where they all are says so.
+    matches!(c, '\u{1f400}'..='\u{1f9ff}') && matches!(c, '\u{1f400}'..='\u{1f43e}' |'\u{1f442}'..='\u{1f4fc}' | '\u{1f5fb}'..='\u{1f64f}' | '\u{1f680}'..='\u{1f6c5}' | '\u{1f90c}'..='\u{1f93a}' | '\u{1f947}'..='\u{1f9ff}')
 }
 
 /// Whether a text is one letter by a look at its pictures alone: a picture, and then selectors,
@@ -61,6 +64,12 @@ pub(crate) fn is_joined_picture(text: &str) -> bool {
         joined = joins;
         fits
     })
+}
+
+/// Whether a character may run from right to left. Asked of nearly each that is not ASCII, so
+/// only for the ranges.
+pub(crate) fn may_turn(ch: char) -> bool {
+    matches!(ch, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{1efff}')
 }
 
 /// The columns of a character that needs no look at what is beside it: whatever stands there, it

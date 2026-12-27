@@ -42,7 +42,7 @@ impl Offer {
 
     /// As a notice has room for it: on one line, with nothing in it that does not show or that
     /// turns the letters around.
-    fn brief(&self) -> String {
+    pub fn brief(&self) -> String {
         let words = self.line.split_whitespace().collect::<Vec<_>>().join(" ");
         let shown: String = words.chars().filter(|c| !is_unseen(*c)).collect();
         match shown.char_indices().nth(ROOM) {

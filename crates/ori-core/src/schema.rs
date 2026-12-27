@@ -121,7 +121,10 @@ impl Kind {
             },
             Self::Optional { of } => return if value.is_null() { Ok(()) } else { of.check(value) },
         };
-        if ok { Ok(()) } else { Err(Invalid::new(format!("value {value} is the wrong type; needs {}", self.name()))) }
+        // Where any text may stand, a password may, and such a message is shown and handed on.
+        let any_text = matches!(self, Self::Text | Self::Path | Self::Keys | Self::List { .. } | Self::Map { .. } | Self::Record { .. });
+        let told = |kind| if any_text { format!("value must be {kind}") } else { format!("value {value} is the wrong type; needs {kind}") };
+        if ok { Ok(()) } else { Err(Invalid::new(told(self.name()))) }
     }
 
     fn name(&self) -> &'static str {
@@ -154,9 +157,12 @@ pub struct Field {
     pub default: Option<Value>,
     pub help: String,
     /// What the command is called with each word of a choice, in their order, where a
-    /// list has a row for each.
+    /// list has a row for each. Of anything else, with each of `values`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ways: Vec<String>,
+    /// The few values that have a row, where it is no choice. The others are allowed too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<Value>,
 }
 
 /// The arguments of a command, or what an event brings.
@@ -166,12 +172,12 @@ pub struct Schema(pub Vec<Field>);
 
 impl Schema {
     pub fn required(mut self, name: &str, kind: Kind, help: &str) -> Self {
-        self.0.push(Field { name: name.into(), kind, default: None, help: help.into(), ways: Vec::new() });
+        self.0.push(Field { name: name.into(), kind, default: None, help: help.into(), ways: Vec::new(), values: Vec::new() });
         self
     }
 
     pub fn with_default(mut self, name: &str, kind: Kind, default: impl Into<Value>, help: &str) -> Self {
-        self.0.push(Field { name: name.into(), kind, default: Some(default.into()), help: help.into(), ways: Vec::new() });
+        self.0.push(Field { name: name.into(), kind, default: Some(default.into()), help: help.into(), ways: Vec::new(), values: Vec::new() });
         self
     }
 
@@ -179,6 +185,14 @@ impl Schema {
     pub fn called(mut self, ways: &[&str]) -> Self {
         if let Some(field) = self.0.iter_mut().find(|f| matches!(f.kind, Kind::Choice { .. })) {
             field.ways = ways.iter().map(|w| (*w).into()).collect();
+        }
+        self
+    }
+
+    /// Names the command for some values of the argument that was declared last.
+    pub fn named_for<const N: usize>(mut self, rows: [(&str, Value); N]) -> Self {
+        if let Some(field) = self.0.last_mut() {
+            (field.ways, field.values) = rows.into_iter().map(|(name, value)| (name.to_string(), value)).unzip();
         }
         self
     }
@@ -219,14 +233,24 @@ mod tests {
         assert_eq!(check(&schema, json!({"font": {"family": "Mono"}})), Ok(json!({"font": {"family": "Mono", "size": 12}, "tags": []})));
         for (value, error) in [
             (json!({}), "font: required but missing"),
-            (json!({"font": {"family": 3}}), "font.family: value 3 is the wrong type; needs text in quotes"),
-            (json!({"font": {"family": "a"}, "tags": {"a": 1}}), "tags: value {\"a\":1} is the wrong type; needs a list in square brackets"),
+            (json!({"font": {"family": 3}}), "font.family: value must be text in quotes"),
+            (json!({"font": {"family": "a"}, "tags": {"a": 1}}), "tags: value must be a list in square brackets"),
+            (json!({"font": {"family": "a", "size": true}}), "font.size: value true is the wrong type; needs a number"),
             (json!({"font": {"family": "a", "size": 1}}), "font.size: value 1 is out of range; use a number from 4 to 144"),
-            (json!({"font": {"family": "a"}, "tags": ["a", 1]}), "tags.1: value 1 is the wrong type; needs text in quotes"),
+            (json!({"font": {"family": "a"}, "tags": ["a", 1]}), "tags.1: value must be text in quotes"),
             (json!({"font": {"family": "a"}, "tag": 1}), "tag: unknown name; use one of: font, tags"),
         ] {
             assert_eq!(check(&schema, value), Err(error.to_string()));
         }
+    }
+
+    #[test]
+    fn names_for_some_values_can_be_declared_as_data_and_leave_the_others_allowed() {
+        let schema = Schema::default().with_default("by", Kind::Integer { min: -9, max: 9 }, 1, "").named_for([("Next", json!(1)), ("Previous", json!(-1))]);
+        let told = json!([{ "name": "by", "kind": { "type": "integer", "min": -9, "max": 9 }, "default": 1, "help": "", "ways": ["Next", "Previous"], "values": [1, -1] }]);
+        assert_eq!(serde_json::to_value(&schema).unwrap(), told);
+        assert_eq!(serde_json::from_value::<Schema>(told).unwrap(), schema);
+        assert_eq!(check(&schema, json!({ "by": 3 })), Ok(json!({ "by": 3 })));
     }
 
     #[test]

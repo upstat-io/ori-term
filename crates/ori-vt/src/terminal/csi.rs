@@ -33,7 +33,8 @@ const MOST_SAID: u16 = 16383;
 const MOST_LINES: usize = 255;
 
 impl Machine {
-    /// The table of what is understood. What takes more than a call has a name of its own.
+    /// The table of what is understood. What takes more than a call has a name of its own. Here
+    /// is what programs draw with, which leaves [`Self::manner`] as it is, or says so itself.
     pub(super) fn control_sequence(&mut self, p: &Params, intermediates: &[u8], action: u8) {
         if p.has_subparameters() && action != b'm' && (intermediates, action) != (b"$", b'r') && intermediates != b"> " {
             return;
@@ -74,6 +75,17 @@ impl Machine {
             (b"", b's') if self.modes.get(Mode::LeftRightMargins) => self.set_left_and_right(p),
             (b"", b's') => self.save_cursor(),
             (b"", b'u') => self.restore_cursor(),
+            (b"", b'h' | b'l') => self.set_modes(Space::Ansi, p, action == b'h'),
+            (b"?", b'h' | b'l') => self.set_modes(Space::Dec, p, action == b'h'),
+            _ => self.other_sequence(p, intermediates, action),
+        }
+    }
+
+    /// The rest of the table: whatever is not certain to leave alone how the terminal is set.
+    fn other_sequence(&mut self, p: &Params, intermediates: &[u8], action: u8) {
+        self.manner = None;
+        let n = p.count(0);
+        match (intermediates, action) {
             (b"'", b'}') => self.shift_columns(self.screen().cursor.point.column, n, true),
             (b"'", b'~') => self.shift_columns(self.screen().cursor.point.column, n, false),
             (b"'", b'z' | b'{' | b'w' | b'|') => self.locator_sequence(p, action),
@@ -101,8 +113,6 @@ impl Machine {
             (b"#", b'y') => self.sum = p.get(0, 0),
             (b"$", b'x') => self.fill_asked(p),
             (b"$", b'v') => self.copy_asked(p),
-            (b"", b'h' | b'l') => self.set_modes(Space::Ansi, p, action == b'h'),
-            (b"?", b'h' | b'l') => self.set_modes(Space::Dec, p, action == b'h'),
             // Lines from top to bottom, or from the bottom up, are not shown so.
             (b" ", b'k') if p.get(0, 0) <= 2 => self.turn(p.get(0, 0) == 2),
             (b" ", b'S') if matches!(p.get(0, 0), 0 | 3) => self.turn(p.get(0, 0) == 3),
@@ -249,10 +259,10 @@ impl Machine {
         self.cursor_shape = match style {
             // The usual one, whichever that is.
             0 | 7 => None,
-            1 | 2 => Some(CursorShape::Block),
-            3 | 4 => Some(CursorShape::Underline),
-            5 | 6 => Some(CursorShape::Bar),
-            _ => return,
+            _ => match CursorShape::numbered(style) {
+                None => return,
+                shape => shape,
+            },
         };
         self.calm = None;
         self.modes.set(Mode::CursorBlink, style < 7 && style % 2 == 1);
@@ -260,6 +270,17 @@ impl Machine {
 
     fn set_modes(&mut self, space: Space, p: &Params, on: bool) {
         for number in p.groups().filter_map(|g| g[0]) {
+            // Programs hide the cursor and show it with each picture, and say each time that it
+            // does not blink. Whether it shows, and whether a picture is under way, does not last.
+            let stays = space == Space::Dec
+                && match number {
+                    25 | 2026 => true,
+                    12 => self.modes.get(Mode::CursorBlink) == on && self.calm.is_none(),
+                    _ => false,
+                };
+            if !stays {
+                self.manner = None;
+            }
             self.set_mode(space, number, on);
         }
     }

@@ -1,6 +1,6 @@
 //! The fonts of a Mac, which no person can set to others.
 
-use crate::fonts::found::Wish;
+use crate::system::Wish;
 use std::path::PathBuf;
 
 /// They are files in one place.

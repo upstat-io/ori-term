@@ -78,6 +78,19 @@ pub enum CursorShape {
     Bar,
 }
 
+impl CursorShape {
+    /// By their numbers in DECSCUSR while they blink. The next one up is the same, but steady.
+    const NUMBERED: [(u16, Self); 3] = [(1, Self::Block), (3, Self::Underline), (5, Self::Bar)];
+
+    fn numbered(number: u16) -> Option<Self> {
+        Self::NUMBERED.iter().find(|(own, _)| (*own..=own + 1).contains(&number)).map(|(_, shape)| *shape)
+    }
+
+    fn number(self, steady: bool) -> u16 {
+        Self::NUMBERED.iter().find(|(_, own)| *own == self).map_or(0, |(number, _)| number + steady as u16)
+    }
+}
+
 /// The cursor as the person wants it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UsualCursor {
@@ -207,6 +220,7 @@ impl Terminal {
     }
 
     pub fn finish(&mut self, done: Done) {
+        self.state.manner = None;
         self.state.finish(done);
     }
 
@@ -253,6 +267,7 @@ impl Terminal {
     /// columns and not one, as somebody may want it among Chinese, Japanese or Korean text. What
     /// was printed before keeps the columns it has.
     pub fn set_ambiguous_wide(&mut self, wide: bool) {
+        self.state.manner = None;
         self.state.ambiguous_wide = wide;
     }
 
@@ -264,8 +279,9 @@ impl Terminal {
     /// was loaded goes when they no longer may. Who takes over says so before `go_on`.
     pub fn set_key_texts(&mut self, on: bool) {
         self.state.takes_key_texts = on;
-        if !on && self.state.key_texts.take().is_some() {
-            self.state.key_changes = self.state.key_changes.wrapping_add(1);
+        if !on {
+            self.state.manner = None;
+            self.state.key_texts = None;
         }
     }
 
@@ -273,6 +289,7 @@ impl Terminal {
     /// as if its program had taken it away. See [`Self::status_line`].
     pub fn set_status_lines(&mut self, on: bool) {
         self.state.takes_status_lines = on;
+        self.state.manner = None;
         self.state.mind_status_line();
     }
 
@@ -372,6 +389,7 @@ impl Terminal {
     }
 
     pub fn palette_mut(&mut self) -> &mut Palette {
+        self.state.manner = None;
         &mut self.state.palette
     }
 
@@ -433,9 +451,8 @@ struct Machine {
     loaded: Option<Box<Store>>,
     macros: Option<Box<Macros>>,
     calls: Calls,
-    /// What the program put on function keys, if the owner lets it, and a number for each change.
+    /// What the program put on function keys, if the owner lets it.
     key_texts: Option<Box<KeyTexts>>,
-    key_changes: u8,
     takes_key_texts: bool,
     takes_status_lines: bool,
     /// Bytes above 7F are characters of the sets, as a program asked for ISO 2022.
@@ -492,6 +509,10 @@ struct Machine {
     /// The previous action printed a character that a cluster may extend.
     joinable: bool,
     last_printed: Option<char>,
+    /// A letter and what came after it, to see whether they are one. Kept so that not every
+    /// character that is asked about takes memory. It is never longer than what one cell holds
+    /// and one character more. After a letter that had no room, it is that one.
+    asked: String,
     /// What REP repeats: the last character that took cells of its own.
     repeatable: Option<char>,
     /// What the shell told of itself.
@@ -517,6 +538,8 @@ struct Machine {
     transfers: transfer::Transfers,
     events: Events,
     replies: Vec<u8>,
+    /// The sum of what lasts of its manner, until something comes that may change that.
+    manner: Option<u64>,
 }
 
 impl Machine {
@@ -535,7 +558,6 @@ impl Machine {
             macros: None,
             calls: Calls::default(),
             key_texts: None,
-            key_changes: 0,
             takes_key_texts: false,
             takes_status_lines: true,
             eight_bit: false,
@@ -574,6 +596,7 @@ impl Machine {
             gone: Vec::new(),
             joinable: false,
             last_printed: None,
+            asked: String::new(),
             repeatable: None,
             before: None,
             transfers: Default::default(),
@@ -589,6 +612,7 @@ impl Machine {
             tells_drags: None,
             events: Events::default(),
             replies: Vec::new(),
+            manner: None,
         }
     }
 
@@ -742,8 +766,8 @@ impl Machine {
             loaded,
             macros: _,
             calls,
-            key_texts,
-            key_changes,
+            key_texts: _,
+            manner: _,
             takes_key_texts,
             takes_status_lines,
             eight_bit: _,
@@ -772,6 +796,7 @@ impl Machine {
             styles: _,
             joinable: _,
             last_printed: _,
+            asked: _,
             repeatable: _,
             printing_again: _,
             told: _,
@@ -783,7 +808,7 @@ impl Machine {
         palette.reset_all();
         locator.stop();
         let size = grid.size();
-        *self = Self { palette, shell: shell.after_reset(), cell, loaded, calls, key_changes: key_changes.wrapping_add(key_texts.is_some() as u8), takes_key_texts, takes_status_lines, picture_memory, usual, unseen, sums, window, ambiguous_wide, locator, reads, transfers, tells_drags, events, replies, ..Self::new(size, 0) };
+        *self = Self { palette, shell: shell.after_reset(), cell, loaded, calls, takes_key_texts, takes_status_lines, picture_memory, usual, unseen, sums, window, ambiguous_wide, locator, reads, transfers, tells_drags, events, replies, ..Self::new(size, 0) };
         self.screen.grid = grid;
         self.screen.graphics = Graphics::default();
         if !statuses.is_empty() {
@@ -900,6 +925,10 @@ impl Handler for Machine {
             return;
         }
         self.joinable = false;
+        // Any but these, which programs send as they draw, may change how it is set.
+        if !matches!((intermediates, action), (b"", b'7' | b'8' | b'D' | b'E' | b'M') | ([b'(' | b')', ..], _)) {
+            self.manner = None;
+        }
         match (intermediates, action) {
             (b"", b'7') => self.save_cursor(),
             (b"", b'8') => self.restore_cursor(),
@@ -966,10 +995,12 @@ impl Handler for Machine {
     }
 
     fn osc(&mut self, data: &mut Vec<u8>, bell: bool) {
+        self.manner = None;
         self.operating_system_command(data, bell);
     }
 
     fn dcs(&mut self, params: &Params, intermediates: &[u8], action: u8, data: &[u8]) {
+        self.manner = None;
         match (intermediates, action) {
             (b"$", b'q') => self.report_setting(data),
             (b"$", b't') => self.restore_presentation(params.get(0, 0), data),
@@ -993,7 +1024,6 @@ impl Handler for Machine {
                     if texts.is_empty() && !texts.locked() {
                         self.key_texts = None;
                     }
-                    self.key_changes = self.key_changes.wrapping_add(1);
                 }
             }
             (b"", b'{') => Store::soft(&mut self.loaded, &params.groups().map(|g| g[0]).collect::<Vec<_>>(), data),
@@ -1020,6 +1050,7 @@ impl Handler for Machine {
     }
 
     fn dcs_ends(&mut self, whole: bool) {
+        self.manner = None;
         if whole {
             self.sixel_ends();
         } else if let Some(mut sixel) = self.arriving.sixel.take() {
@@ -1029,10 +1060,12 @@ impl Handler for Machine {
     }
 
     fn tune(&mut self, tune: &[u8]) {
+        self.manner = None;
         self.play(crate::music::tune(tune).unwrap_or_default());
     }
 
     fn apc(&mut self, data: &mut Vec<u8>) {
+        self.manner = None;
         if data.first() == Some(&b'G') {
             return self.graphics_command(data);
         }

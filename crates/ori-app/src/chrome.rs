@@ -1,20 +1,19 @@
 //! What is drawn around the panes, as views made from plain data.
 
+pub use crate::system::{BAR, Buttons};
 use crate::buttons::{Button, Controls, Ink, Layer};
 use crate::console::Consoles;
 use crate::screen::Spot;
 use crate::theme::Chrome;
 use ori_mux::{ContentId, Side, Tab, TabId};
 use ori_render::quad::{Rgba, opaque};
+use ori_render::text::Text;
 use ori_vt::palette::Rgb;
 use ori_ui::{Border, Icon, Length, Sketch, View};
 use ori_vt::terminal::{Progress, ProgressState};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-/// Logical pixels. On a Mac it is as tall as the title bar in which the system puts
-/// its buttons.
-pub const BAR: f64 = if cfg!(target_os = "macos") { 38.0 } else { 36.0 };
 pub const STATUS: f64 = 22.0;
 pub const LINE: f64 = 2.0;
 const TAB: f64 = 200.0;
@@ -24,6 +23,9 @@ const SMALLEST_TAB: f64 = 80.0;
 const COUNT: f64 = 40.0;
 /// A narrower one shows its name without the mark before it and without flags.
 const ROOMY: f64 = 120.0;
+/// What lies free at both ends of a tab, and between its parts.
+const ENDS: f64 = 23.0;
+const BETWEEN: f64 = 8.0;
 /// The cross of a tab, a little smaller than the signs of the buttons beside the tabs, and the
 /// room in which a click counts for it.
 const CROSS: f64 = 10.0;
@@ -50,6 +52,8 @@ pub enum Area {
     Row(usize),
     /// A place on the settings screen.
     Setting(Spot),
+    /// The list of pages beside the settings, where it has none.
+    Pages,
     /// A place in the panel of the theme that is being made.
     Theme(crate::themes::live::Spot),
     /// The rest of those.
@@ -71,6 +75,7 @@ impl Area {
             Self::Bar => "bar".into(),
             Self::Row(row) => format!("row {row}"),
             Self::Setting(spot) => crate::screen::name(spot),
+            Self::Pages => "pages".into(),
             Self::Theme(spot) => crate::themes::live::name(spot),
             Self::Panel => "panel".into(),
             Self::Piece(view, piece) => format!("view {view} piece {piece}"),
@@ -117,6 +122,8 @@ pub struct TabLook {
     pub flags: Vec<View<Area>>,
     /// Keys typed elsewhere go to it too.
     pub receives: bool,
+    /// The digit of the key that leads to it, if it is to be seen and there is one.
+    pub number: Option<usize>,
 }
 
 pub struct Look<'a> {
@@ -129,15 +136,18 @@ pub struct Look<'a> {
     pub controls: &'a Controls,
     /// What others show there, with its width.
     pub more: (Vec<View<Area>>, f64),
+    /// What `numbered` says.
+    pub numbered: [f64; 2],
 }
 
-/// Who draws the buttons that close, minimize and maximize the window.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Buttons {
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    Ours { maximized: bool },
-    /// The system does, over the ends of the bar, which are left free.
-    Native { left: f64, right: f64 },
+/// The least width of a tab that shows its number, and of one that tells of progress besides.
+/// Among many tabs a number helps the most, so it gives way only when a few letters of the
+/// name would not fit beside it.
+pub fn numbered(scale: f64, text: &mut Text) -> [f64; 2] {
+    let mut wide = |view: View<Area>| ori_ui::width(&view, scale, text) + BETWEEN;
+    let ink = [0; 4];
+    let least = ENDS - BETWEEN + wide(View::text("8 ", 11.0, ink).fixed()) + wide(View::text("abcde", 12.0, ink));
+    [least, least + wide(View::text("100%", 11.0, ink))]
 }
 
 fn line(width: f64, color: Rgba) -> Option<Border> {
@@ -150,6 +160,12 @@ fn line(width: f64, color: Rgba) -> Option<Border> {
 fn page(count: usize, active: usize, most: usize) -> Range<usize> {
     let first = active / most * most;
     first..(first + most).min(count)
+}
+
+/// The digit of the key that leads to the tab at this place. The last digit is for the last tab,
+/// however many there are, so some before that have none.
+pub fn digit(count: usize, index: usize) -> Option<usize> {
+    if index < 8 { Some(index + 1) } else { (index + 1 == count).then_some(9) }
 }
 
 /// The place that a dragged tab gets on the page after the one that shows, or before it: the
@@ -171,7 +187,8 @@ fn others(look: &Look, tabs: &[TabLook], shown: &Range<usize>, side: Side) -> Op
     let hidden = || tabs[..shown.start].iter().chain(&tabs[shown.end..]);
     let count = hidden().count();
     let ink = if look.hover == Some(Area::Button("tab.list")) { look.colors.text } else { look.colors.text_muted };
-    let number = View::text(count.to_string(), 12.0, ink).length(Length::Share(1.0));
+    // The sign keeps it apart from the digits that lead to tabs.
+    let number = View::text(format!("+{count}"), 12.0, ink).length(Length::Share(1.0));
     // In a list it begins where the rows above it do.
     let (number, padding) = match side {
         Side::Top | Side::Bottom => (number.centered(), [0.0, 6.0, 0.0, 4.0]),
@@ -311,7 +328,8 @@ pub fn list(look: &Look, tabs: &[TabLook], height: f64, side: Side) -> View<Area
     // The count of the others is a row as well.
     let most = if most < tabs.len() { (most - 1).max(1) } else { most };
     let shown = page(tabs.len(), tabs.iter().position(|t| t.active).unwrap_or(0), most);
-    let mut rows: Vec<_> = tabs[shown.clone()].iter().map(|t| tab(look, t, side, look.width).length(Length::Fixed(LISTED))).collect();
+    let numbers = tabs[shown.clone()].iter().any(|t| t.number.is_some());
+    let mut rows: Vec<_> = tabs[shown.clone()].iter().map(|t| tab(look, t, side, look.width, numbers).length(Length::Fixed(LISTED))).collect();
     rows.extend(others(look, tabs, &shown, side).map(|view| view.length(Length::Fixed(LISTED))));
     // The narrowest list has no room for whole buttons.
     let mut under: Vec<_> = offers(look, (look.width / OFFERS.len() as f64).floor().min(ACTION)).collect();
@@ -338,7 +356,8 @@ pub fn bar(look: &Look, tabs: &[TabLook], side: Side) -> View<Area> {
     let under = if side == Side::Bottom { [edge, None, None, None] } else { [None, None, edge, None] };
     let free = |width| (width > 0.0).then(|| View::empty().length(Length::Fixed(width)).borders(under));
     let mut row: Vec<_> = free(left).into_iter().chain(before.into_iter().map(|b| b.borders(under))).collect();
-    row.extend(tabs[range.clone()].iter().map(|t| tab(look, t, side, width).length(Length::Fixed(width))));
+    let numbers = tabs[range.clone()].iter().any(|t| t.number.is_some());
+    row.extend(tabs[range.clone()].iter().map(|t| tab(look, t, side, width, numbers).length(Length::Fixed(width))));
     row.extend(others(look, tabs, &range, side).map(|view| view.borders(under)));
     row.extend(offers(look, ACTION).map(|b| b.borders(under)));
     if !look.more.0.is_empty() {
@@ -350,7 +369,8 @@ pub fn bar(look: &Look, tabs: &[TabLook], side: Side) -> View<Area> {
     View::row(row).id(Area::Bar).fill(c.surface).length(Length::Fixed(BAR))
 }
 
-fn tab(look: &Look, tab: &TabLook, side: Side, width: f64) -> View<Area> {
+/// One tab. `numbers` says whether one of those in sight has a number.
+fn tab(look: &Look, tab: &TabLook, side: Side, width: f64, numbers: bool) -> View<Area> {
     let c = look.colors;
     let hovered = matches!(look.hover, Some(Area::Tab(id) | Area::CloseTab(id)) if id == tab.id);
     let (fill, ink) = match (tab.active, hovered) {
@@ -361,8 +381,16 @@ fn tab(look: &Look, tab: &TabLook, side: Side, width: f64) -> View<Area> {
     let title = View::text(tab.title.clone(), 12.0, ink).ending(tab.title.starts_with(['/', '~'])).length(Length::Share(1.0));
     let mut row = vec![if tab.receives { receiving(title, c) } else { title }];
     // The name is what tells tabs apart, so the mark goes first where room is short.
-    if width >= ROOMY {
-        row.insert(0, View::text(">_", 11.0, if tab.receives { c.danger } else if tab.active { c.accent } else { c.text_muted }).fixed());
+    // All that may stand there is equally wide, blanks too, so that names stand in line.
+    let counted = width >= ROOMY || width >= look.numbered[tab.progress.is_some() as usize];
+    let mark = match tab.number {
+        Some(number) if counted => Some(format!("{number:<2}")),
+        _ if width >= ROOMY => Some(">_".into()),
+        None if counted && numbers => Some("  ".into()),
+        _ => None,
+    };
+    if let Some(mark) = mark {
+        row.insert(0, View::text(mark, 11.0, if tab.receives { c.danger } else if tab.active { c.accent } else { c.text_muted }).fixed());
     }
     if let Some(Progress { state, percent }) = tab.progress {
         let (words, ink) = match state {
@@ -394,7 +422,7 @@ fn tab(look: &Look, tab: &TabLook, side: Side, width: f64) -> View<Area> {
     let (lit, edge) = (line(LINE, c.accent).filter(|_| tab.active), line(LINE, c.border).filter(|_| !tab.active));
     // The lines come out of the padding, so the text stays where it is.
     let gap = |line: Option<Border>| if line.is_some() { 0.0 } else { LINE };
-    let view = View::row(row).id(Area::Tab(tab.id)).fill(fill).gap(8.0);
+    let view = View::row(row).id(Area::Tab(tab.id)).fill(fill).gap(BETWEEN);
     // A stripe where no other line is, so that the active one stays as plain as ever.
     let stripe = tab.color.and_then(|color| line(STRIPE, opaque(color)));
     let room = if stripe.is_some() { STRIPE } else { 0.0 };
@@ -577,7 +605,7 @@ mod tests {
     use super::*;
     use crate::theme::Theme;
     use ori_render::quad::Rect;
-    use ori_render::text::{Text, TextOptions};
+    use ori_render::text::TextOptions;
     use ori_ui::{Painted, paint};
 
     #[test]
@@ -617,16 +645,17 @@ mod tests {
     }
 
     fn looks(count: usize, active: usize) -> Vec<TabLook> {
-        let one = |id| TabLook { id: TabId(id as u64), title: "a name".into(), active: id == active, news: false, failed: false, progress: None, color: None, zoomed: false, flags: vec![], receives: false };
+        let one = |id| TabLook { id: TabId(id as u64), title: "a name".into(), active: id == active, news: false, failed: false, progress: None, color: None, zoomed: false, flags: vec![], receives: false, number: None };
         (0..count).map(one).collect()
     }
 
     fn painted(tabs: &[TabLook], side: Side, width: i32, height: i32) -> Painted<Area> {
         let (theme, controls) = (Theme::built_in(), Controls::default());
-        let look = Look { colors: &theme.chrome, hover: None, width: width as f64, buttons: Buttons::Ours { maximized: false }, controls: &controls, more: (vec![], 0.0) };
+        let mut text = Text::new(TextOptions::default(), 2048);
+        let look = Look { colors: &theme.chrome, hover: None, width: width as f64, buttons: Buttons::Ours { maximized: false }, controls: &controls, more: (vec![], 0.0), numbered: numbered(1.0, &mut text) };
         let view = if matches!(side, Side::Left | Side::Right) { list(&look, tabs, height as f64, side) } else { bar(&look, tabs, side) };
         let mut out = Painted::default();
-        paint(&view, Rect { x: 0, y: 0, width, height }, theme.chrome.base, 1.0, &mut Text::new(TextOptions::default(), 2048), &mut out);
+        paint(&view, Rect { x: 0, y: 0, width, height }, theme.chrome.base, 1.0, &mut text, &mut out);
         out
     }
 
@@ -673,6 +702,43 @@ mod tests {
         assert_eq!((letters(&looks(40, 1), 920), letters(&looks(40, 1), 480)), (5, 5));
         let closes = |tabs: &[TabLook]| painted(tabs, Side::Top, 920, 36).areas.iter().filter(|a| matches!(a.0, Area::CloseTab(_))).count();
         assert_eq!((closes(&looks(2, 1)), closes(&looks(40, 1))), (2, 0));
+        let numbered: Vec<_> = looks(2, 0).into_iter().map(|tab| TabLook { number: Some(2), ..tab }).collect();
+        assert_eq!(letters(&numbered, 920), 6);
+        let ends = |tabs: &[TabLook]| within(&painted(tabs, Side::Top, 920, 36), Area::Tab(TabId(1))).filter(|q| q.under != q.color).map(|q| i32::from(q.x) + i32::from(q.width)).max();
+        assert_eq!(ends(&numbered), ends(&looks(2, 0)), "the name stays where it is");
+    }
+
+    #[test]
+    fn a_number_gives_way_only_to_the_first_letters_of_the_name() {
+        let [least, telling] = numbered(1.0, &mut Text::new(TextOptions::default(), 2048)).map(|width| width.ceil() as i32);
+        assert!(least < telling && telling < ROOMY as i32, "{least} {telling}");
+        // Where the first sign of each of three tabs stands: one with a number, one that no key
+        // leads to, and one that tells of progress.
+        let first = |width, number| {
+            let mut tabs = looks(3, 0);
+            tabs[0].number = number;
+            tabs[2].number = number;
+            tabs[2].progress = Some(Progress { state: ProgressState::Normal, percent: 100 });
+            let out = painted(&tabs, Side::Left, width, 400);
+            [0, 1, 2].map(|id| within(&out, Area::Tab(TabId(id))).filter(|q| q.under != q.color).map(|q| q.x).min().unwrap())
+        };
+        let [plain, _, _] = first(least, None);
+        let near = |a: i16, b: i16| (a - b).abs() <= 2;
+        let [number, name, busy] = first(least, Some(1));
+        assert!(near(number, plain) && name > plain + 15 && near(busy, plain), "{number} {name} {busy}, without any {plain}");
+        let [number, name, busy] = first(telling, Some(1));
+        assert!(near(number, busy) && name > plain + 15, "{number} {name} {busy}");
+        // One narrower, all names begin where they do without numbers.
+        assert_eq!(first(least - 1, Some(1)), first(least - 1, None));
+        assert_eq!(first(telling - 1, Some(1))[2], first(telling - 1, None)[2]);
+    }
+
+    #[test]
+    fn a_tab_has_the_digit_of_its_key() {
+        let all = |count| (0..count).map(|i| digit(count, i)).collect::<Vec<_>>();
+        assert_eq!(all(3), [Some(1), Some(2), Some(3)]);
+        assert_eq!(all(9)[7..], [Some(8), Some(9)]);
+        assert_eq!(all(11)[7..], [Some(8), None, None, Some(9)]);
     }
 
     #[test]
@@ -713,8 +779,8 @@ mod tests {
     fn a_tab_shows_the_colour_that_its_program_gave_it() {
         let (theme, controls) = (Theme::built_in(), Controls::default());
         let colors = &theme.chrome;
-        let look = Look { colors, hover: None, width: 600.0, buttons: Buttons::Native { left: 0.0, right: 0.0 }, controls: &controls, more: (vec![], 0.0) };
-        let tabs = |color| [true, false].map(|active| TabLook { id: TabId(active as u64), title: "a".into(), active, news: false, failed: false, progress: None, color, zoomed: false, flags: vec![], receives: false });
+        let look = Look { colors, hover: None, width: 600.0, buttons: Buttons::Native { left: 0.0, right: 0.0 }, controls: &controls, more: (vec![], 0.0), numbered: Default::default() };
+        let tabs = |color| [true, false].map(|active| TabLook { id: TabId(active as u64), title: "a".into(), active, news: false, failed: false, progress: None, color, zoomed: false, flags: vec![], receives: false, number: None });
         let quads = |tabs: &[TabLook], side| {
             let mut out = Painted::default();
             let (view, height) = if side == Side::Left { (list(&look, tabs, 400.0, side), 400) } else { (bar(&look, tabs, side), 36) };
@@ -733,8 +799,8 @@ mod tests {
     #[test]
     fn every_part_of_the_bar_can_be_reached_with_the_pointer() {
         let (theme, controls) = (Theme::built_in(), Controls::default());
-        let tab = |id, active| TabLook { id: TabId(id), title: "a title that is far too long".into(), active, news: true, failed: false, progress: None, color: None, zoomed: true, flags: vec![], receives: false };
-        let look = Look { colors: &theme.chrome, hover: None, width: 920.0, buttons: Buttons::Ours { maximized: false }, controls: &controls, more: (vec![], 0.0) };
+        let tab = |id, active| TabLook { id: TabId(id), title: "a title that is far too long".into(), active, news: true, failed: false, progress: None, color: None, zoomed: true, flags: vec![], receives: false, number: None };
+        let look = Look { colors: &theme.chrome, hover: None, width: 920.0, buttons: Buttons::Ours { maximized: false }, controls: &controls, more: (vec![], 0.0), numbered: Default::default() };
         let mut out = Painted::default();
         let area = Rect { x: 0, y: 0, width: 1380, height: 54 };
         paint(&bar(&look, &[tab(1, true), tab(2, false)], Side::Top), area, theme.chrome.base, 1.5, &mut Text::new(TextOptions::default(), 2048), &mut out);

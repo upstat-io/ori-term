@@ -195,8 +195,6 @@ struct Reader<W> {
     wake: W,
     /// Bytes to take at once.
     slice: usize,
-    /// How the terminal was set last. Its owner has to hear of it, seen or not.
-    manner: u128,
     /// While tmux speaks here, which goes on elsewhere.
     link: Option<Link>,
     shed: Shed,
@@ -223,7 +221,9 @@ impl<W: Wake> Reader<W> {
                 if !terminal.is_alternate() && !self.shared.rewrapping.load(Ordering::Relaxed) {
                     self.shed.follow(terminal.grid().scrollback());
                 }
-                *events |= terminal.has_events() | (std::mem::replace(&mut self.manner, terminal.manner_key()) != terminal.manner_key());
+                // Its owner has to hear how it is set, seen or not. Whether that is another way than
+                // before is asked once for all that came until somebody looks.
+                *events |= terminal.has_events() | terminal.manner_may_differ();
                 (terminal.take_replies(), terminal.take_work(), terminal.take_handed_over())
             };
             let held = begun.elapsed();
@@ -482,12 +482,57 @@ pub struct Pane {
     /// What its program ended with, if it stays to be read.
     pub ended: Option<u32>,
     /// How the terminal was set when its owner was last told.
-    noted: Cell<u128>,
+    noted: Cell<u64>,
     /// Its size is that of a pane of tmux, whose output is made for it.
     led: bool,
     /// How wide it was when it was last given a place.
     columns: usize,
     bold_is_bright: bool,
+}
+
+/// Text that was saved, without the lines at its end that `state` begins with. The newer console of
+/// Windows gives the screen that a dead window had, and most of that was saved too. The last line
+/// saved only says that it was restored, which goes as well where the text goes on without a gap.
+fn without_shown(saved: Vec<u8>, state: &[u8], size: Size, history: usize) -> Vec<u8> {
+    let rows = |t: &Terminal, until: u64| -> Vec<String> {
+        let grid = t.grid();
+        (grid.numbers().start..until).map(|n| grid.line(n).map_or(String::new(), |l| l.text(0..size.columns).trim_end().into())).collect()
+    };
+    let mut next = Terminal::new(size, history);
+    next.go_on(state);
+    if saved.is_empty() || next.is_alternate() {
+        return saved;
+    }
+    let mut shown = rows(&next, next.grid().numbers().end);
+    shown.truncate(shown.iter().rposition(|row| !row.is_empty()).map_or(0, |n| n + 1));
+    // All that can be on both is on this one's screen, with room for the last line.
+    let mut own = Terminal::new(Size { rows: size.rows * 2, ..size }, history);
+    own.print_again(&saved);
+    let Some(last) = own.cursor().row.checked_sub(1) else { return saved };
+    let had = rows(&own, own.grid().number(last));
+    let is_shown = |many: &usize| {
+        let both = || had[had.len() - many..].iter().zip(&shown).enumerate();
+        // Something may have been typed or printed behind the last since. By itself it could be
+        // another line that only begins alike.
+        both().all(|(n, (had, shown))| is_row(had, shown) || n > 0 && n + 1 == *many && !had.is_empty() && shown.starts_with(had.as_str())) && both().any(|(_, (had, _))| !had.is_empty())
+    };
+    match (1..=last.min(had.len()).min(shown.len())).rev().find(is_shown) {
+        Some(many) => {
+            own.print_again(format!("\x1b[{};1H\x1b[J", last - many + 1).as_bytes());
+            own.written(usize::MAX)
+        }
+        None => saved,
+    }
+}
+
+/// Whether the console shows that row. It has a sign of its own for each letter that it cannot tell.
+fn is_row(had: &str, shown: &str) -> bool {
+    let mut parts = shown.split(char::REPLACEMENT_CHARACTER).map(str::trim);
+    if !shown.contains(char::REPLACEMENT_CHARACTER) {
+        return had == shown;
+    }
+    let begins = parts.next().and_then(|first| had.trim_start().strip_prefix(first));
+    begins.is_some_and(|rest| parts.try_fold(rest, |rest, part| rest.split_once(part).map(|r| r.1)).is_some())
 }
 
 /// How long tmux may take to let go of a pane that is left. The window waits for it.
@@ -535,7 +580,7 @@ impl Pane {
             shared.tmux.expect();
         }
         let heard = shared.clone();
-        let reader = move |writer| Reader { shared: heard, writer, wake, slice: *SLICE.end(), manner, link: None, shed: Shed::default() };
+        let reader = move |writer| Reader { shared: heard, writer, wake, slice: *SLICE.end(), link: None, shed: Shed::default() };
         let source = match begin.left {
             None => host.start(begin.spec, size, Box::new(move |writer| Box::new(reader(writer))))?,
             Some(number) => {
@@ -550,7 +595,10 @@ impl Pane {
                     reader.shared.asked.store(consoles && !state.redraws, Ordering::Relaxed);
                     // Its lines stand as they do at the size that it has.
                     terminal.resize(grid_size(state.size), cell);
-                    if state.blank {
+                    if state.blank && consoles && !state.redraws {
+                        let history = reader.shared.history.load(Ordering::Relaxed);
+                        terminal.print_again(&without_shown(before, state.bytes, grid_size(state.size), history));
+                    } else if state.blank {
                         terminal.print_again(&before);
                     }
                     if !talks {
@@ -1227,6 +1275,9 @@ mod tests {
             self.1.lock().unwrap().push(format!("clear {screen_too}"));
             screen_too
         }
+        fn note(&self, manner: &[u8]) {
+            self.1.lock().unwrap().push(format!("note {}", String::from_utf8_lossy(manner)));
+        }
         fn running(&self) -> Option<String> {
             Some("elsewhere".into())
         }
@@ -1265,6 +1316,34 @@ mod tests {
         assert_eq!(host.1.lock().unwrap()[1..], ["clear true", "clear false"]);
         sink.exited(3);
         assert_eq!(news.recv().unwrap(), News::Exited(3));
+    }
+
+    #[test]
+    fn whoever_keeps_the_shell_is_told_how_the_terminal_is_set_once_for_each_look() {
+        let (sender, news) = channel();
+        let host = Told(std::sync::Mutex::default(), Arc::default());
+        let wake = move |heard| {
+            let _ = sender.send(heard);
+        };
+        let pane = Pane::spawn(&host, &Begin::from(&Spec::default()), SIZE, LINES, &Theme::built_in(), wake).unwrap();
+        let (_, mut sink) = host.0.lock().unwrap().take().unwrap();
+        pane.set_seen(false);
+        let mut told = |sent: &str| {
+            sink.output(sent.as_bytes());
+            // Out of sight only what matters has anybody look.
+            if news.try_recv().is_ok() {
+                pane.events();
+            }
+            std::mem::take(&mut *host.1.lock().unwrap())
+        };
+        for lasting in ["\x1b[>4;2m", "\x1b[6 q", "\x1b]2;a title\x07", "\x1b]11;rgb:12/34/56\x07", "\x1b[?2004h"] {
+            let notes = told(lasting);
+            assert_eq!(notes.len(), 1, "{lasting:?}: {notes:?}");
+        }
+        let notes = told("\x1b]2;one\x07$ \x1b]2;two\x07$ \x1b[?2004l");
+        assert!(notes.len() == 1 && notes[0].contains("two") && !notes[0].contains("one"), "{notes:?}");
+        // The same title at each prompt, and text with its colours, are nothing new.
+        assert!(told("\x1b]2;two\x07$ \x1b[31mred\x1b[m\r\n").is_empty() && told("\x1b[?25l\x1b[2Jtext\x1b[?25h").is_empty());
     }
 
     /// One that was left, and what its reader is given.
@@ -1601,6 +1680,36 @@ mod tests {
         link.feed(b"%layout-change @0 a35d,40x11,0,0,0 a35d,40x11,0,0,0 *\r\n");
         assert_eq!(pane.with(|t| t.grid().size().columns), 40);
         assert_eq!(rows_shown(&pane), 300);
+    }
+
+    /// The mark is the line under saved text, and `screen` what the console shows, drawn row by row.
+    #[test]
+    fn saved_text_that_is_on_the_screen_too_is_there_once() {
+        const MARK: &str = "[Restored]\r\n";
+        let size = Size { rows: 5, columns: 20 };
+        let lines = |all: std::ops::Range<usize>| all.map(|n| format!("n{n}")).collect::<Vec<_>>();
+        let shown = |saved: &[String], screen: &[&str]| {
+            let state: String = screen.iter().enumerate().map(|(row, text)| format!("\x1b[{};1H{text}", row + 1)).collect();
+            let saved: String = saved.iter().map(|line| format!("{line}\r\n")).collect();
+            let left = without_shown(format!("{saved}{MARK}").into_bytes(), state.as_bytes(), size, 100);
+            let mut terminal = Terminal::new(Size { rows: 60, ..size }, 100);
+            terminal.print_again(&left);
+            let all: Vec<_> = (0..60).map(|row| terminal.grid().row(row).text(0..20).trim_end().to_string()).collect();
+            all[..all.iter().rposition(|row| !row.is_empty()).map_or(0, |n| n + 1)].to_vec()
+        };
+        let with_mark = |all: std::ops::Range<usize>| [lines(all), vec!["[Restored]".into()]].concat();
+        // A full screen, one that has room, and one on which more was printed since.
+        assert_eq!(shown(&lines(0..20), &["n15", "n16", "n17", "n18", "n19"]), lines(0..15));
+        assert_eq!(shown(&lines(0..3), &["n0", "n1", "n2", "> typed"]), lines(0..0));
+        assert_eq!(shown(&lines(0..20), &["n18", "n19", "n20", "n21", ">"]), lines(0..18));
+        // The last line went on, and an emoji that the console does not tell.
+        assert_eq!(shown(&[lines(0..3), vec![">".into()]].concat(), &["n1", "n2", "> typed"]), lines(0..1));
+        assert_eq!(shown(&["n0".into(), "a 😀 b".into()], &["a \u{fffd}  b", ">"]), lines(0..1));
+        // Nothing of it is there, or nothing but empty rows, or it is not the end, or another line.
+        for screen in [&["m1", "m2"][..], &["", "m1"], &[], &["n1", "m1"], &["n25", "n26"]] {
+            assert_eq!(shown(&lines(0..3), screen), with_mark(0..3), "{screen:?}");
+        }
+        assert_eq!(shown(&["n0".into(), String::new()], &["", "m1"]), ["n0", "", "[Restored]"]);
     }
 
     fn rows() -> String {

@@ -88,10 +88,10 @@ impl App {
 }
 
 pub fn commands() -> [Declared; 2] {
-    let by = naming_pane(Schema::default()).with_default("by", Kind::Number { min: -100.0, max: 100.0 }, 1.0, "Amount to add to the font size. Decimal numbers are allowed, and a negative number makes it smaller.");
+    let by = naming_pane(Schema::default()).with_default("by", Kind::Number { min: -100.0, max: 100.0 }, 1.0, "Amount to add to the font size. Decimal numbers are allowed, and a negative number makes it smaller.").named_for([("Increase font size in the current pane", 1.0.into()), ("Decrease font size in the current pane", (-1.0).into())]);
     [
-        act("pane.font_size", "Increase font size in current pane", "View", Effect::Arranges, by, |app, _, at, given| app.step_size(at, given, Some(given["by"].as_f64().unwrap_or(0.0) as f32))),
-        act("pane.font_size_reset", "Reset font size in current pane", "View", Effect::Arranges, naming_pane(Schema::default()), |app, _, at, given| app.step_size(at, given, None)),
+        act("pane.font_size", "Adjust font size in the current pane", "View", Effect::Arranges, by, |app, _, at, given| app.step_size(at, given, Some(given["by"].as_f64().unwrap_or(0.0) as f32))),
+        act("pane.font_size_reset", "Reset font size in the current pane", "View", Effect::Arranges, naming_pane(Schema::default()), |app, _, at, given| app.step_size(at, given, None)),
     ]
 }
 

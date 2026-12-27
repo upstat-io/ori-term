@@ -9,6 +9,7 @@ use ori_vt::grid::Grid;
 use ori_vt::unseen::is_unseen;
 use regex::Regex;
 use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -37,6 +38,10 @@ const BARE: [&str; 5] = ["mailto", "tel", "sms", "magnet", "urn"];
 
 /// More characters than any system takes in a path.
 const LONGEST: usize = 4096;
+
+/// Rows that a marked link is followed up and down. It is looked for whenever the pointer
+/// moves, and a program can mark all that it ever printed as one.
+const MOST_ROWS: u64 = 1024;
 
 /// What finds addresses of these kinds. None if no kind can be read.
 pub fn pattern(kinds: &[String]) -> Option<Regex> {
@@ -151,9 +156,9 @@ fn holds(found: &Match, at: Place) -> bool {
 /// What a program marked at a cell, with all of it that hangs together there.
 pub fn marked(grid: &Grid, at: Place) -> Option<Link> {
     let row = grid.line(at.line)?;
-    let link = |row: &ori_vt::cell::Row, column| row.extra(column).and_then(|e| e.link.clone());
-    let own = link(&row, at.column)?;
-    let same = |row: &ori_vt::cell::Row, column| link(row, column).is_some_and(|l| *l == *own);
+    let own = row.extra(at.column)?.link.clone()?;
+    // Cells that were written at once share theirs, and an address may be long.
+    let same = |row: &ori_vt::cell::Row, column| row.extra(column).and_then(|e| e.link.as_ref()).is_some_and(|l| Arc::ptr_eq(l, &own) || **l == *own);
     let width = grid.size().columns;
     let (mut start, mut end) = (at, Place { line: at.line, column: at.column + 1 });
     let left = |row: &ori_vt::cell::Row, from: usize| (0..from).rev().take_while(|c| same(row, *c)).last().unwrap_or(from);
@@ -161,11 +166,11 @@ pub fn marked(grid: &Grid, at: Place) -> Option<Link> {
     start.column = left(&row, start.column);
     end.column = right(&row, end.column);
     // On to the rows beside it, for as long as it reaches the edge.
-    while start.column == 0 && start.line > grid.numbers().start {
+    while start.column == 0 && start.line > grid.numbers().start && at.line - start.line < MOST_ROWS {
         let Some(row) = grid.line(start.line - 1).filter(|r| r.len() >= width && same(r, width - 1)) else { break };
         start = Place { line: start.line - 1, column: left(&row, width - 1) };
     }
-    while end.column >= width {
+    while end.column >= width && end.line - at.line < MOST_ROWS {
         let Some(row) = grid.line(end.line + 1).filter(|r| same(r, 0)) else { break };
         end = Place { line: end.line + 1, column: right(&row, 0) };
     }
@@ -313,6 +318,14 @@ mod tests {
         let at = |column| marked(t.grid(), Place { line: 0, column }).unwrap();
         assert_eq!((at(0).target, at(0).place.end.column), (Target::Address("a:b".into()), 2));
         assert_eq!((at(3).target, at(3).place.start.column), (Target::Address("a:c".into()), 2));
+    }
+
+    #[test]
+    fn one_link_over_all_of_the_history_is_followed_so_far_and_no_further() {
+        let mut t = Terminal::new(Size { rows: 6, columns: 10 }, 5000);
+        t.advance(format!("\x1b]8;;a:b\x1b\\{}", "x".repeat(10 * 5000)).as_bytes());
+        let found = marked(t.grid(), Place { line: 2500, column: 4 }).unwrap().place;
+        assert_eq!((found.start, found.end), (Place { line: 2500 - MOST_ROWS, column: 0 }, Place { line: 2500 + MOST_ROWS, column: 10 }));
     }
 
     #[test]

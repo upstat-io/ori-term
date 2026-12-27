@@ -195,7 +195,7 @@ impl Pane {
         self.caret.iter_mut().for_each(Caret::let_go);
     }
 
-    fn select_all(&mut self) {
+    pub fn select_all(&mut self) {
         self.selection = Some(self.with(|t| {
             let grid = t.grid();
             let mut selection = Selection::new(Unit::Cell, Place { line: grid.numbers().start, column: 0 }, grid);

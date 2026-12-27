@@ -9,16 +9,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Counting;
 static HELD: AtomicUsize = AtomicUsize::new(0);
+/// Each piece costs the allocator some bytes more than were asked for.
+static PIECES: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: every call goes on to the system's allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         HELD.fetch_add(layout.size(), Ordering::Relaxed);
+        PIECES.fetch_add(1, Ordering::Relaxed);
         // SAFETY: as the caller promised us.
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         HELD.fetch_sub(layout.size(), Ordering::Relaxed);
+        PIECES.fetch_sub(1, Ordering::Relaxed);
         // SAFETY: as the caller promised us.
         unsafe { System.dealloc(at, layout) }
     }
@@ -64,7 +68,37 @@ fn scrollback_stays_within_its_budget_and_goes_when_cleared() {
         let left = HELD.load(Ordering::Relaxed) / 1000;
         assert!(left <= empty + 200, "{name} leaves {left} kB of {empty}");
     }
+    lines_cost_what_is_in_them();
     pages_cost_what_is_on_them();
+}
+
+/// What one line of a full scrollback costs beside its place in it, in bytes and in pieces of
+/// memory, for lines as programs print them.
+fn lines_cost_what_is_in_them() {
+    let link = |i: usize, name: &str| format!("\x1b]8;;file://host/home/me/project/{name}{i}.txt\x1b\\{name}{i}.txt\x1b]8;;\x1b\\");
+    type Line<'a> = &'a dyn Fn(usize) -> String;
+    let cases: [(&str, usize, usize, Line); 6] = [
+        ("letters", 80, 1, &|i| format!("{i:06} {}\r\n", "letters ".repeat(8))),
+        ("a link", 260, 5, &|i| format!("{}\r\n", link(i, "name"))),
+        ("five links", 1_200, 13, &|i| (0..5).map(|n| link(i * 5 + n, "name") + "  ").chain(["\r\n".into()]).collect()),
+        ("one emoji", 160, 4, &|i| format!("\u{1f44d}\u{1f3fd} {i:06} done\r\n")),
+        ("nine letters of several characters", 1_130, 12, &|_| format!("{}\r\n", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{1f44d}\u{1f3fd} e\u{301} ".repeat(3))),
+        ("the same emoji nine times", 690, 4, &|_| format!("{}\r\n", "\u{1f44d}\u{1f3fd}".repeat(9))),
+    ];
+    let now = || [&HELD, &PIECES].map(|count| count.load(Ordering::Relaxed));
+    for (name, bytes, pieces, line) in cases {
+        let mut terminal = Terminal::new(SIZE, LINES);
+        let print = |terminal: &mut Terminal, lines: std::ops::Range<usize>| lines.for_each(|i| terminal.advance(line(i).as_bytes()));
+        // The places of all lines are there after this, and lines of nothing in them.
+        (0..2 * LINES).for_each(|_| terminal.advance(b"\r\n"));
+        let empty = now();
+        print(&mut terminal, 0..2 * LINES);
+        let full = now();
+        let each = [0, 1].map(|n| full[n].saturating_sub(empty[n]) as f64 / LINES as f64);
+        println!("{name}: {:.0} bytes in {:.1} pieces a line", each[0], each[1]);
+        // The rows on the screen hold a little too.
+        assert!(each[0] <= bytes as f64 && each[1] < pieces as f64 + 0.5,"{name}: {:.0} bytes in {:.1} pieces a line", each[0], each[1]);
+    }
 }
 
 /// Each of the five beside the first is a screen at most. One of plain text is 16 bytes a cell,

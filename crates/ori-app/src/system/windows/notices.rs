@@ -3,17 +3,18 @@
 //! registry of the person, without which it shows nothing.
 
 use super::identity::NAME;
-use crate::notices::News;
+use crate::system::Notified as News;
 use ori_vt::terminal::Notice;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler};
 use windows::UI::Notifications::{ToastActivatedEventArgs, ToastDismissalReason, ToastDismissedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::core::{HSTRING, Interface, Result};
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
 
 /// The system refuses more buttons.
@@ -138,8 +139,24 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+/// Whether our installer put this program where it is, and took itself away since. The program
+/// itself stays there for as long as it runs.
+fn is_removed(app: &Path, local: &Path) -> bool {
+    app.parent().is_some_and(|folder| folder == local.join(r"Programs\Ori Term") && !folder.join("ori-setup.exe").exists())
+}
+
+/// Once the app was removed nothing is shown any more: we and the system would write of it in the
+/// registry, and nobody would take that back.
+fn may_show() -> Result<()> {
+    match (std::env::current_exe(), std::env::var_os("LOCALAPPDATA")) {
+        (Ok(app), Some(local)) if is_removed(&app, Path::new(&local)) => Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(ERROR_FILE_NOT_FOUND))),
+        _ => Ok(()),
+    }
+}
+
 /// Tells the system what we are called, which it shows above each.
 fn register() -> Result<()> {
+    may_show()?;
     let (key, entry, name) = (wide(&format!("Software\\Classes\\AppUserModelId\\{NAME}")), wide("DisplayName"), wide("Ori Term"));
     // SAFETY: all three end with a zero, and the size is that of the last.
     let result = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), entry.as_ptr(), REG_SZ, name.as_ptr().cast(), (name.len() * 2) as u32) };
@@ -147,6 +164,7 @@ fn register() -> Result<()> {
 }
 
 fn show(notifier: &ToastNotifier, desk: &Arc<Desk>, group: &HSTRING, key: u64, showing: u64, notice: &Notice) -> Result<ToastNotification> {
+    may_show()?;
     let document = XmlDocument::new()?;
     document.LoadXml(&HSTRING::from(told(notice)))?;
     let toast = ToastNotification::CreateToastNotification(&document)?;
@@ -223,6 +241,20 @@ fn told(notice: &Notice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_copy_whose_installer_is_gone_counts_as_removed() {
+        let local = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../.local/test/notices-{}", std::process::id()));
+        let folder = local.join(r"Programs\Ori Term");
+        std::fs::create_dir_all(&folder).unwrap();
+        let app = folder.join("ori-term.exe");
+        assert!(is_removed(&app, &local));
+        // One that somebody unpacked elsewhere never had an installer.
+        assert!(!is_removed(&local.join("ori-term.exe"), &local));
+        std::fs::write(folder.join("ori-setup.exe"), "").unwrap();
+        assert!(!is_removed(&app, &local));
+        std::fs::remove_dir_all(local).unwrap();
+    }
 
     #[test]
     fn nothing_that_a_program_says_is_markup() {

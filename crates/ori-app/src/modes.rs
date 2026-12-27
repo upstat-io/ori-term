@@ -7,17 +7,15 @@ use crate::bindings::{self, Binding, Found, Now, When};
 use crate::choice::words;
 use crate::commands::{act, Declared, Handler, Outcome};
 use crate::keys::Chord;
-use crate::plugins::owner;
+use crate::outside::Maker;
 use crate::selecting;
 use crate::views;
 use anyhow::{Context, bail};
-use ori_api::Call;
 use ori_core::{Effect, Event, Kind, Registry, Schema, Values};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-use winit::event_loop::ActiveEventLoop;
 
 const LEAVE: &str = "keys.leave";
 pub const CHANGED: &str = "keys.mode_changed";
@@ -69,6 +67,8 @@ pub struct Mode {
     pub while_held: bool,
     /// When it ends if no key comes.
     pub until: Option<Instant>,
+    /// Whose keys they are. They do no more than that one may.
+    pub maker: Maker,
 }
 
 /// A mode as it is written, and by their keys the bindings in it that are wrong.
@@ -84,7 +84,7 @@ pub fn read(registry: &Registry<Handler>, name: &str, given: &Value) -> Result<(
     }
     let timeout = Some(given.timeout).filter(|t| *t > 0.0).map(|t| Duration::from_secs_f64(t.min(3600.0)));
     let title = if given.title.is_empty() { name.into() } else { given.title };
-    Ok((Mode { name: name.into(), title, bindings, others: given.others, once: given.once, timeout, keep: given.keep, while_held: given.while_held, until: None }, wrong))
+    Ok((Mode { name: name.into(), title, bindings, others: given.others, once: given.once, timeout, keep: given.keep, while_held: given.while_held, until: None, maker: Maker::Person }, wrong))
 }
 
 /// Where something stands, and what is wrong with it.
@@ -162,20 +162,26 @@ impl Mode {
 }
 
 impl App {
-    /// Runs a command that a plugin put on something with this id. It may do no more than
-    /// the plugin.
-    pub fn command_of(&mut self, event_loop: &ActiveEventLoop, at: usize, id: &str, command: String, arguments: Values) {
-        let call = Call { command, arguments, window: None };
-        match owner(id).map_or(Ok(()), |name| self.plugin_may(name, &call)) {
-            Ok(()) => self.command(event_loop, at, &call.command, call.arguments),
-            Err(problem) => self.fail(problem),
-        }
-    }
-
     /// Enters a mode of the settings.
     pub fn enter(&mut self, name: &str) -> anyhow::Result<()> {
         let mode = self.settings.modes.get(name).with_context(|| format!("No key mode named {name} is defined in the settings file. Check the name or add it there."))?.clone();
         self.enter_mode(mode);
+        Ok(())
+    }
+
+    /// Enters one of the settings by its name, or one whose keys are given here.
+    pub fn enter_given(&mut self, given: &Values) -> anyhow::Result<()> {
+        let name = given.get("name").and_then(Value::as_str).unwrap_or_default();
+        if given.get("keys").is_none_or(Value::is_null) {
+            return self.enter(name);
+        }
+        let mut given = given.clone();
+        given.remove("name");
+        let (mode, wrong) = read(&self.registry, name, &given.into()).map_err(anyhow::Error::msg)?;
+        if let Some((keys, what)) = wrong.first() {
+            bail!("{keys}: {what}");
+        }
+        self.enter_mode(Mode { maker: self.outside.maker(), ..mode });
         Ok(())
     }
 
@@ -208,9 +214,17 @@ impl App {
 
     /// Ends a mode of a plugin that is gone or has other code now.
     pub fn leave_mode_of(&mut self, plugin: &str) {
-        if self.keying.mode().is_some_and(|m| owner(&m.name) == Some(plugin)) {
+        if self.keying.mode().is_some_and(|m| matches!(&m.maker, Maker::Plugin(name) if name == plugin)) {
             self.leave_mode();
         }
+    }
+
+    /// Turns on what a plugin asked for while it was loading. Of several the last counts.
+    pub fn enter_mode_of(&mut self, plugin: &str, modes: &[Values]) {
+        let Some(mut given) = modes.last().cloned() else { return };
+        let ready = self.registry.prepare("keys.enter", &mut given).map(drop).map_err(Into::into);
+        let result = ready.and_then(|()| self.on_behalf(Maker::Plugin(plugin.into()), |app| app.enter_given(&given)));
+        self.note(result);
     }
 
     pub fn end_mode_in_time(&mut self) {
@@ -232,7 +246,7 @@ impl App {
 pub fn events() -> Vec<Event> {
     let event = |id: &str, help: &str, payload| Event { id: id.into(), help: help.into(), payload };
     vec![
-        event(CHANGED, "Sent when a key mode turns on or off.", Schema::default().required("mode", Kind::Text.optional(), "Name of the key mode. Null for normal keys.")),
+        event(CHANGED, "Sent when a key mode turns on or off.", Schema::default().required("mode", Kind::Text.optional(), "Name of the current key mode. No value if normal keys are active.")),
         event(BEGUN, "Sent when the first part of a key sequence is typed. Sent again with empty text when the sequence finishes or is canceled.", Schema::default().required("keys", Kind::Text, "Keys typed so far in the key sequence. Empty once it ends.")),
     ]
 }
@@ -254,19 +268,8 @@ pub fn commands() -> Vec<Declared> {
         .with_default("keep", Kind::Text.list(), json!([]), "IDs of actions whose shortcuts keep working in the key mode, such as `edit.paste`.")
         .with_default("while_held", Kind::Bool, false, "Leave the key mode as soon as no modifier key is held or the window is no longer active.");
     vec![
-        act("keys.enter", "Turns on a key mode from the settings or one given in the call", "Scripting", Effect::Arranges, enter, |app, _, _, given| {
-            let name = given.get("name").and_then(Value::as_str).unwrap_or_default();
-            if given.get("keys").is_none_or(Value::is_null) {
-                app.enter(name)?;
-                return Ok(Outcome::DONE);
-            }
-            let mut given = given.clone();
-            given.remove("name");
-            let (mode, wrong) = read(&app.registry, name, &given.into()).map_err(anyhow::Error::msg)?;
-            if let Some((keys, what)) = wrong.first() {
-                bail!("{keys}: {what}");
-            }
-            app.enter_mode(mode);
+        act("keys.enter", "Turns on a key mode from the settings or one given in the call", "Scripting", Effect::Risks, enter, |app, _, _, given| {
+            app.enter_given(given)?;
             Ok(Outcome::DONE)
         }).guarded(own_mode),
         act(LEAVE, "Exit key mode", "View", Effect::Arranges, Schema::default(), |app, _, _, _| {
@@ -281,21 +284,48 @@ pub fn commands() -> Vec<Declared> {
                 }
                 None => app.keying.mode().map_or(&app.settings.bindings, |m| &m.bindings),
             };
-            let one = |b: &Binding| {
-                let title = b.command.as_ref().and_then(|c| app.registry.command(c).ok()).map(|c| &c.title);
-                json!({
-                    "keys": b.chords.iter().map(|c| c.written()).collect::<Vec<_>>().join(" "), "printed": b.keys(), "command": b.command,
-                    "arguments": b.arguments, "title": title, "when": b.when.to_string(),
-                })
-            };
-            Ok(bindings.iter().map(one).collect::<Value>().into())
-        }),
+            let all = app.tells_all();
+            Ok(bindings.iter().map(|b| told(&app.registry, b, all)).collect::<Value>().into())
+        }).leaves_out(),
     ]
+}
+
+/// A key and what it runs. What that is told may be a password, and is left out unless `all` may be
+/// known.
+pub fn told(registry: &Registry<Handler>, b: &Binding, all: bool) -> Value {
+    let row = |id: &String| crate::overlay::row_of(registry, id, &b.arguments).map(|r| r.0);
+    let title = b.command.as_ref().and_then(|c| row(c).or_else(|| Some(registry.command(c).ok()?.title.clone())));
+    let mut told = json!({
+        "keys": b.chords.iter().map(|c| c.written()).collect::<Vec<_>>().join(" "), "printed": b.keys(), "command": b.command,
+        "arguments": b.arguments, "title": title, "when": b.when.to_string(),
+    });
+    if !all && !b.arguments.is_empty() {
+        told["arguments"] = json!({});
+        told["left_out"] = json!(true);
+    }
+    told
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_is_listed_without_what_it_types_for_whoever_may_not_know() {
+        let registry = crate::commands::registry();
+        let given = json!({ "keys": { "p": { "run": "edit.paste", "text": "no-secret", "hidden": true }, "n": "tab.new" } });
+        let (mode, wrong) = read(&registry, "m", &given).unwrap();
+        assert_eq!(wrong, []);
+        let list = |all: bool| mode.bindings.iter().filter(|b| b.command.is_some()).map(|b| told(&registry, b, all)).collect::<Vec<_>>();
+        let of = |list: Vec<Value>, command: &str| list.into_iter().find(|b| b["command"] == command).unwrap();
+        assert_eq!(of(list(true), "edit.paste")["arguments"]["text"], "no-secret");
+        assert!(!json!(list(false)).to_string().contains("no-secret"));
+        let paste = of(list(false), "edit.paste");
+        // The hints and all others that show the keys still have what they show.
+        assert_eq!((&paste["keys"], &paste["left_out"], &paste["arguments"]), (&json!("p"), &json!(true), &json!({})));
+        assert!(paste["title"].is_string() && paste["printed"].is_string());
+        assert!(of(list(false), "tab.new").get("left_out").is_none(), "nothing is missing there");
+    }
 
     fn mode(given: Value) -> Result<(Mode, Vec<(String, String)>), String> {
         read(&crate::commands::registry(), "m", &given)

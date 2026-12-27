@@ -206,9 +206,7 @@ impl Graphics {
     pub(super) fn drop_orphans(&mut self) {
         while self.loose {
             let keys: BTreeSet<u64> = self.placements.iter().map(|p| p.key).collect();
-            let count = self.placements.len();
-            self.placements.retain(|p| !matches!(p.loose, Some(Loose::Tied { parent, .. }) if !keys.contains(&parent)));
-            if count == self.placements.len() {
+            if !self.keep_placements(|p| !matches!(p.loose, Some(Loose::Tied { parent, .. }) if !keys.contains(&parent))) {
                 self.loose = self.placements.iter().any(|p| p.loose.is_some());
                 return;
             }

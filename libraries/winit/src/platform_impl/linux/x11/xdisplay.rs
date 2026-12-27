@@ -1,3 +1,5 @@
+// Changed for Ori Term: keeps when something was pressed in a window of the app; see README.md.
+
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -42,6 +44,10 @@ pub struct XConnection {
 
     /// The last timestamp received by this connection.
     timestamp: AtomicU32,
+
+    /// When a key or button was last pressed in a window of this app, or 0 if none was. The
+    /// timestamp above also moves with what is pressed in other programs.
+    pressed: AtomicU32,
 
     /// List of monitor handles.
     pub monitor_handles: Mutex<Option<Vec<MonitorHandle>>>,
@@ -133,6 +139,7 @@ impl XConnection {
             atoms: Box::new(atoms),
             default_screen,
             timestamp: AtomicU32::new(0),
+            pressed: AtomicU32::new(0),
             latest_error: Mutex::new(None),
             monitor_handles: Mutex::new(None),
             database: RwLock::new(database),
@@ -247,6 +254,20 @@ impl XConnection {
                 Ok(_) => break,
                 Err(x) => last_timestamp = x,
             }
+        }
+    }
+
+    /// When a key or button was last pressed in a window of this app, if ever.
+    #[inline]
+    pub fn pressed(&self) -> Option<u32> {
+        Some(self.pressed.load(Ordering::Relaxed)).filter(|time| *time != x11rb::CURRENT_TIME)
+    }
+
+    /// Keeps the time of such a press. An input method may hand on a key without one.
+    #[inline]
+    pub fn set_pressed(&self, time: u32) {
+        if time != x11rb::CURRENT_TIME {
+            self.pressed.store(time, Ordering::Relaxed);
         }
     }
 

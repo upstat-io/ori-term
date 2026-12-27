@@ -9,7 +9,7 @@
 
 use super::foreign;
 use super::gift::{Desk, Gift};
-use crate::app::Signal;
+use crate::system::Tell;
 use crate::giving::{Giving, Hears};
 use crate::system::{Carry, Files, News};
 use std::sync::Arc;
@@ -36,7 +36,6 @@ use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActiva
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1;
 use wayland_protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_v1::XdgToplevelDragV1;
-use winit::event_loop::EventLoopProxy;
 use winit::platform::wayland::WindowExtWayland;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
@@ -64,7 +63,7 @@ impl SurfaceId {
 }
 
 struct State {
-    proxy: EventLoopProxy<Signal>,
+    proxy: Tell,
     /// The serial of a press that is still held, or 0.
     press: Arc<AtomicU32>,
     /// The serial of the last press of a button or a key, or 0.
@@ -87,11 +86,11 @@ struct State {
 impl State {
     fn tell(&self, news: Carry) {
         // The loop is gone only when the app is ending.
-        let _ = self.proxy.send_event(Signal::System(News::Carry(news)));
+        (self.proxy)(News::Carry(news));
     }
 
     fn say(&self, news: Files) {
-        let _ = self.proxy.send_event(Signal::System(News::Files(news)));
+        (self.proxy)(News::Files(news));
     }
 
     fn moved(&self, x: f64, y: f64) {
@@ -125,7 +124,7 @@ impl State {
                 Ok(_) => Files::Text(text),
                 Err(_) => Files::Away,
             };
-            let _ = proxy.send_event(Signal::System(News::Files(news)));
+            proxy(News::Files(news));
         };
         if let Err(error) = std::thread::Builder::new().name("dropped".into()).stack_size(1 << 17).spawn(read) {
             eprintln!("ori-term: Could not read the content dragged onto the window: {error}");
@@ -147,7 +146,7 @@ struct Running {
 }
 
 pub struct TearOff {
-    proxy: EventLoopProxy<Signal>,
+    proxy: Tell,
     connection: Connection,
     handle: QueueHandle<State>,
     /// With the thread while a drag goes on.
@@ -173,7 +172,7 @@ pub struct TearOff {
 
 impl TearOff {
     /// `None` where the window system has no such thing.
-    pub fn new(display: &impl HasDisplayHandle, proxy: EventLoopProxy<Signal>) -> Option<Self> {
+    pub fn new(display: &impl HasDisplayHandle, proxy: Tell) -> Option<Self> {
         let connection = foreign::connection(display)?;
         let (globals, queue) = registry_queue_init::<State>(&connection).ok()?;
         let handle = queue.handle();
@@ -332,7 +331,7 @@ impl TearOff {
             if *attached == toplevel {
                 return true;
             }
-            let _ = self.proxy.send_event(Signal::System(News::Carry(Carry::Again)));
+            (self.proxy)(News::Carry(Carry::Again));
             return false;
         }
         running.drag.attach(&toplevel, grip.0, grip.1);

@@ -52,19 +52,30 @@ pub enum Event {
 }
 
 impl Event {
+    /// What it holds beside itself. Each kind is named, so that a new one cannot wait without
+    /// bound unseen.
     fn weight(&self) -> usize {
         match self {
             Self::Title(text) | Self::TabTitle(text) | Self::Directory(text) => text.len(),
             Self::Notify(notice) => notice.weight(),
             Self::NoticeClosed(id) | Self::NoticesAsked(id) => id.len(),
             Self::Variable { name, value } => name.len() + value.as_ref().map_or(0, String::len),
-            Self::ClipboardWrite { data, .. } | Self::Unhandled { data, .. } => data.len(),
+            Self::ClipboardWrite { selection, data } => selection.len() + data.len(),
+            Self::ClipboardRead { selection, bell: _ } => selection.len(),
+            Self::Unhandled { kind: _, data } => data.len(),
             Self::Clip(clip) => clip.weight(),
             Self::Music(notes) => std::mem::size_of_val(&notes[..]),
             Self::Drag(Drag::Runs(machine)) => machine.len(),
-            _ => 0,
+            Self::Drag(Drag::Taken { .. } | Drag::Refused | Drag::Would(_) | Drag::Wants(_) | Drag::Done) => 0,
+            Self::Bell(_) | Self::Attention | Self::Progress(_) | Self::PointerShape | Self::PaletteChanged | Self::Contexts => 0,
+            Self::Status | Self::StatusLine | Self::CommandStarted | Self::CommandFinished { .. } | Self::Wish(_) => 0,
         }
     }
+}
+
+/// What a list of names holds. Short ones take less room than what stands for them in the list.
+pub(super) fn weight_of(names: &[String]) -> usize {
+    size_of_val(names) + names.iter().map(String::len).sum::<usize>()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -33,7 +33,7 @@ fn question(lines: usize) -> String {
 
 impl App {
     /// The panes that get what is typed into this one.
-    fn receivers(&self, content: ContentId) -> Vec<ContentId> {
+    pub fn receivers(&self, content: ContentId) -> Vec<ContentId> {
         if self.together.contains(&content) { self.together.iter().copied().collect() } else { vec![content] }
     }
 

@@ -62,7 +62,7 @@ pub(crate) unsafe fn replace_im(inner: *mut ImeInner, asks: bool) -> Result<(), 
     let (new_im, is_fallback) = {
         let new_im = unsafe { (*inner).potential_input_methods.open_im(xconn, asks) };
         let is_fallback = new_im.is_fallback();
-        if asks && is_fallback {
+        if asks && is_fallback && unsafe { !(*inner).is_destroyed } {
             // That is what there is already.
             if let Some(im) = new_im.ok() {
                 let _ = unsafe { close_im(xconn, im.im) };
@@ -94,11 +94,12 @@ pub(crate) unsafe fn replace_im(inner: *mut ImeInner, asks: bool) -> Result<(), 
 
     let mut new_contexts = HashMap::new();
     for (window, old_context) in unsafe { (*inner).contexts.iter() } {
-        let spot = old_context.as_ref().map(|old_context| old_context.ic_spot);
+        let wish = unsafe { (*inner).wishes.get(window).copied().unwrap_or_default() };
+        let spot = old_context.as_ref().map(|old_context| old_context.ic_spot).or(wish.spot);
 
         // Check if the IME was allowed on that context.
         let is_allowed =
-            old_context.as_ref().map(|old_context| old_context.is_allowed()).unwrap_or_default();
+            old_context.as_ref().map_or(wish.allowed, |old_context| old_context.is_allowed());
 
         let new_context = {
             let result = unsafe {
@@ -125,6 +126,7 @@ pub(crate) unsafe fn replace_im(inner: *mut ImeInner, asks: bool) -> Result<(), 
         let _ = (*inner).close_im_if_necessary();
         (*inner).im = Some(new_im);
         (*inner).contexts = new_contexts;
+        (*inner).wishes = HashMap::new();
         (*inner).is_destroyed = false;
         (*inner).is_fallback = is_fallback;
         // The new context does not know yet that its window has the keyboard. Without that it

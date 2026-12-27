@@ -39,14 +39,14 @@ impl App {
 pub fn commands() -> [Declared; 2] {
     [
         // It is for the person to run it, whatever was saved: they see where it stands.
-        act(INSERT, "Put restored command at the prompt", "Edit", Effect::Risks, Schema::default(), |app, _, at, _| {
+        act(INSERT, "Put command from before restart at the prompt", "Edit", Effect::Risks, Schema::default(), |app, _, at, _| {
             let (content, offer) = app.take_offer(at)?;
             if let Some(console) = app.consoles.get_mut(&content) {
                 console.pane.input(offer.line().as_bytes().to_vec());
             }
             Ok(Outcome::DONE)
         }),
-        act(DISMISS, "Discard restored command", "Edit", Effect::Arranges, Schema::default(), |app, _, at, _| {
+        act(DISMISS, "Forget command from before restart", "Edit", Effect::Arranges, Schema::default(), |app, _, at, _| {
             app.take_offer(at)?;
             Ok(Outcome::DONE)
         }),

@@ -25,7 +25,7 @@ mod view;
 mod views;
 mod wire;
 
-pub use client::{Daemon, Older};
+pub use client::{Daemon, Older, Silent};
 pub use server::{run, serve};
 pub use views::Counts;
 pub use wire::{Listed, PROTOCOL, ShellId};
@@ -33,13 +33,14 @@ pub use wire::{Listed, PROTOCOL, ShellId};
 use anyhow::Result;
 use ori_vt::Terminal;
 use std::path::Path;
+use std::time::Duration;
 #[cfg(unix)]
 use unix as system;
 #[cfg(windows)]
 use windows as system;
 
-/// The lines above the screen that a copy holds if nobody says how many.
-const LINES: usize = 10_000;
+/// The lines above the screen that a terminal holds if nobody says how many.
+pub const LINES: usize = 10_000;
 
 /// The most that one message brings, in bytes. More goes in parts, to those that take them.
 const PART: usize = 16 << 20;
@@ -47,6 +48,19 @@ const PART: usize = 16 << 20;
 /// The longest that is made of a terminal for somebody else, which has to fit into the memory of
 /// both. A million lines of many colours are half of that.
 pub const WHOLE: usize = 256 << 20;
+
+/// How long a window waits for a daemon that lives and says nothing. It bounds something broken: on
+/// a machine with three times the work it can do, the longest answer of thousands took a tenth of a
+/// second.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// The same for all that a terminal holds, which is written down only when it is asked for. For a
+/// million lines on such a machine that took six seconds.
+const LONG_PATIENCE: Duration = Duration::from_secs(60);
+
+/// So many bytes of a state a daemon reads in a second at the least, before it answers what is
+/// asked next. On such a machine it was ten times as many.
+const PACE: u64 = 4 << 20;
 
 /// All that a terminal holds as `write` makes it, or as many of its last lines as are not longer
 /// than `longest`. `write` is told how many.

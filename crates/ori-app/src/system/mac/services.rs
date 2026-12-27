@@ -1,20 +1,19 @@
 //! The entry of the Finder's Services menu that opens a window at a folder. The bundle's
 //! Info.plist names it with the method below, and the system starts the app for it if need be.
 
-use crate::app::Signal;
+use crate::system::Tell;
 use crate::system::News;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSPasteboard};
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationQueue, NSPostingStyle, NSString, NSURL};
-use winit::event_loop::EventLoopProxy;
 
 define_class!(
     // SAFETY: an NSObject may be subclassed freely, and this has no Drop.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = EventLoopProxy<Signal>]
+    #[ivars = Tell]
     struct Provider;
 
     impl Provider {
@@ -22,7 +21,7 @@ define_class!(
         fn open_here(&self, board: &NSPasteboard, _: Option<&NSString>, _: *mut *mut NSString) {
             for folder in folders(board) {
                 // It fails only if the app is ending.
-                let _ = self.ivars().send_event(Signal::System(News::Open(folder)));
+                (self.ivars())(News::Open(folder));
             }
         }
 
@@ -55,7 +54,7 @@ const REST: &str = "OriTermAtRest";
 /// Tells the system who answers to the entry, once the app is at rest: that takes a while, and
 /// would hold up the first window. Where the system has started the app for the entry, it waits
 /// for this.
-pub fn offer(proxy: &EventLoopProxy<Signal>) {
+pub fn offer(proxy: &Tell) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let this = Provider::alloc(mtm).set_ivars(proxy.clone());
     // SAFETY: this is how an NSObject is made.

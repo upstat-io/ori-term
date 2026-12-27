@@ -34,6 +34,19 @@ const KILLED: [u32; 5] = [128 + 1, 128 + 9, 128 + 15, 0xC000_013A, 0x4001_0004];
 const ENDED: &str = "{program} exited with code {code}. Press Enter to run it again or Ctrl+D to close the pane.";
 const DONE: &str = "{program} exited. Press Enter to run it again or Ctrl+D to close the pane.";
 
+/// Whether a pane stays when its program has ended with this code. `edits` is for the editor that
+/// shows what another pane printed.
+fn stays(by: Stays, code: u32, typed: bool, edits: bool) -> bool {
+    match by {
+        // One that failed before anyone typed has something to say, and would take it along. In an
+        // editor everyone types, and that says nothing about how it ended.
+        Stays::Failed => code != 0 && (edits || !typed),
+        // Whoever quits the editor is done with the text, and nothing is left to read.
+        Stays::Always => code != 0 || !edits,
+        Stays::Never => false,
+    }
+}
+
 /// What a batch of events comes to, however many there were.
 #[derive(Default)]
 struct Heard<'a> {
@@ -158,7 +171,7 @@ impl App {
     pub fn quieten(&mut self) {
         let listened = self.plugins.hear(printed::EVENT) || self.plugins.hear(crate::watching::EVENT) || self.plugins.hear(crate::watching::ASKED);
         let around = Around { made: Console::made(), regrouped: regrouped(), listened, awaited: self.told.due().is_some() };
-        let glasses = self.windows.iter().map(|w| Glass { id: w.id, covered: w.covered, pictured: w.pictured });
+        let glasses = self.windows.iter().map(|w| Glass { id: w.id, covered: w.covered, pictured: w.picture.pictured });
         let due = self.walked.is_due(&self.session, glasses.clone(), around);
         // A shown pane that stayed quiet would look frozen, so tests and trials go on to see
         // that there was nothing to do.
@@ -210,7 +223,7 @@ impl App {
         let watched = beside || shown && window.as_ref().is_some_and(|w| w.focused);
         let events = console.pane.events();
         let heard = console.gather(&events, shown, watched, self.settings.now.announce, self.settings.now.progress);
-        let at = Stand { leads: tab.is_some_and(|t| t.focused() == pane.id), named: tab.is_some_and(|t| t.name().is_some()), shown, pictured: window.as_ref().is_some_and(|w| w.pictured == Some(spot.tab)) };
+        let at = Stand { leads: tab.is_some_and(|t| t.focused() == pane.id), named: tab.is_some_and(|t| t.name().is_some()), shown, pictured: window.as_ref().is_some_and(|w| w.picture.pictured == Some(spot.tab)) };
         // A screen reader is told the title of every pane in sight.
         let read = heard.titled && shown && window.as_ref().is_some_and(|w| w.access.as_ref().is_some_and(Access::wanted));
         let (renamed, told) = (heard.is_renamed(), heard.is_told(at) || read);
@@ -231,8 +244,8 @@ impl App {
         console.news &= !shown;
         let told = told || mark(&self.consoles) != marked_before;
         match &mut window {
-            Some(window) if told => window.refresh(),
-            Some(window) if shown || at.pictured => window.handle.request_redraw(),
+            Some(window) if told => window.refresh_bars(),
+            Some(window) if shown || at.pictured => window.redraw(),
             _ => {}
         }
         if shaped && window.is_some_and(|w| w.under == crate::window::Under::Pane(pane.id)) {
@@ -310,18 +323,21 @@ impl App {
         if self.hosts.is_over(content) {
             return;
         }
-        let stays = self.settings.now.stays;
+        // One that was closed did not come to its end, whatever it makes of that.
+        let closed = self.shut.alive().any(|c| c == content);
+        if let Some((given, ended)) = &mut self.given && *given == content && !closed {
+            *ended = Some(code);
+        }
+        let number = self.consoles.get(&content).and_then(|c| c.pane.number());
+        // Each pane with the program hears of its end, a closed one maybe first. One that still
+        // shows it knows how it went.
+        if !closed || self.shown_elsewhere(content).is_none() {
+            self.starts.ended(content, number, if closed { 1 } else { code });
+        }
+        let (by, edits) = (self.settings.now.stays, self.edited.is_in(content));
         let killed = KILLED.contains(&code);
-        let stays = self.consoles.get(&content).is_some_and(|console| {
-            // Nobody knows here what was typed in the others.
-            console.pane.common().is_none() && match stays {
-                // One that failed before anyone typed has something to say, and would
-                // take it along.
-                Stays::Failed => code != 0 && !console.pane.typed,
-                Stays::Always => true,
-                Stays::Never => false,
-            }
-        });
+        // Nobody knows here what was typed in the others.
+        let stays = self.consoles.get(&content).is_some_and(|console| console.pane.common().is_none() && stays(by, code, console.pane.typed, edits));
         if (stays || self.asks_before_last(event_loop, content, killed)) && let Some(console) = self.consoles.get_mut(&content) {
             let line = if code == 0 { DONE } else { ENDED };
             let line = line.replace("{code}", &code.to_string()).replace("{program}", &console.program);
@@ -336,6 +352,19 @@ impl App {
         self.close_ended(event_loop, content);
     }
 
+    /// Another pane that is open and has the program of this one. Other machines number their own.
+    pub fn shown_elsewhere(&self, content: ContentId) -> Option<ContentId> {
+        let number = |of: ContentId| self.consoles.get(&of).filter(|_| self.hosts.of(of).is_none()).and_then(|c| c.pane.number());
+        let own = number(content)?;
+        self.session.panes().map(|(p, _)| p.content).find(|other| *other != content && number(*other) == Some(own))
+    }
+
+    /// What the start gives back. Whoever asked for a command, as git does for an editor, hears how
+    /// that went, and nothing good of one that was closed before its end.
+    pub fn code(&self) -> u32 {
+        self.given.map_or(0, |(_, ended)| ended.unwrap_or(1))
+    }
+
     /// Runs the program of a pane once more, in its place and below what the last one printed.
     /// If that one still runs, it ends. It is what the pane was opened with that counts, and not what
     /// a profile says by now.
@@ -344,7 +373,7 @@ impl App {
         let Some((console, (pane, _))) = self.consoles.get(&content).zip(self.session.showing(content)) else { return Ok(()) };
         let before = console.pane.written();
         let (pane, profile, steps) = (pane.id, console.profile.clone(), console.steps);
-        let spec = Spec { command: console.command.clone(), directory: console.whereabouts(), host, ..self.options.spec.clone() };
+        let spec = Spec { command: console.command.clone(), directory: console.whereabouts(), host, inherited: console.inherited.clone(), ..self.options.spec.clone() };
         let spec = self.profiled(spec, profile.as_deref());
         let session = self.session.clone();
         // Late news of the old one, its end among it, must not reach the new one.
@@ -356,6 +385,8 @@ impl App {
         if begun.is_ok() {
             self.consoles.get_mut(&new).into_iter().for_each(|c| c.steps = steps);
             self.edited.passes(content, new);
+            self.starts.passes(content, new, self.consoles.get(&new).and_then(|c| c.pane.number()));
+            self.given = self.given.map(|given| if given.0 == content { (new, None) } else { given });
             if self.together.remove(&content) {
                 self.together.insert(new);
             }
@@ -411,6 +442,18 @@ mod tests {
     use super::*;
     use crate::console::mouse::console;
     use ori_vt::terminal::{Progress, ProgressState};
+
+    #[test]
+    fn a_pane_stays_as_the_setting_says_and_an_editor_that_was_quit_goes() {
+        // Each time: ended well, and with an error before and after something was typed.
+        let table = |by, edits| [stays(by, 0, true, edits), stays(by, 1, false, edits), stays(by, 1, true, edits)];
+        assert_eq!(table(Stays::Failed, false), [false, true, false]);
+        assert_eq!(table(Stays::Always, false), [true, true, true]);
+        assert_eq!(table(Stays::Never, false), [false, false, false]);
+        assert_eq!(table(Stays::Failed, true), [false, true, true]);
+        assert_eq!(table(Stays::Always, true), [false, true, true]);
+        assert_eq!(table(Stays::Never, true), [false, false, false]);
+    }
 
     #[test]
     fn what_is_told_again_changes_nothing_but_is_still_a_prompt() {

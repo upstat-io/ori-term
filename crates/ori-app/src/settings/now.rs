@@ -42,9 +42,13 @@ pub struct Now {
     pub preview: bool,
     /// Whether tabs show how far programs are.
     pub progress: bool,
+    pub numbers: Numbers,
     pub tear_off: bool,
     pub ask: Ask,
     pub restore: Restore,
+    pub new_start: NewStart,
+    /// Whether the system opens files and links of a terminal with the app.
+    pub default_terminal: bool,
     pub outlive: bool,
     /// Whether each program has a group of its own.
     pub own_scope: bool,
@@ -261,6 +265,14 @@ words! {
 }
 
 words! {
+    /// Where the terminal of a new start opens while the app runs already.
+    pub enum NewStart {
+        Window = "window",
+        Tab = "tab",
+    }
+}
+
+words! {
     /// What comes back at a start.
     pub enum Restore {
         Layout = "layout",
@@ -334,6 +346,14 @@ words! {
         Always = "always",
         Several = "several",
         Never = "never",
+    }
+}
+
+words! {
+    /// When tabs show the digits of the keys that lead to them.
+    pub enum Numbers {
+        Never = "never",
+        Always = "always",
     }
 }
 
@@ -483,9 +503,12 @@ pub fn resolve(registry: &Registry<Handler>, file: &Settings) -> Now {
         },
         preview: get(registry, file, "tabs.preview"),
         progress: get(registry, file, "tabs.progress"),
+        numbers: get(registry, file, "tabs.numbers"),
         tear_off: get(registry, file, "tabs.tear_off"),
         ask: get(registry, file, "app.ask_before_closing"),
         restore: get(registry, file, "app.restore"),
+        new_start: get(registry, file, "app.new_start"),
+        default_terminal: get(registry, file, "app.default_terminal"),
         outlive: get(registry, file, "app.outlive"),
         own_scope: get(registry, file, "shell.own_scope"),
         systems_console: cfg!(windows) && get::<system::Console>(registry, file, "shell.console") == system::Console::System,

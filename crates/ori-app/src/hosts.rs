@@ -42,7 +42,7 @@ pub enum News {
     /// Whether the person wants that copy.
     Allowed(bool),
     /// The connection that brought the app and has started it, or why there is none.
-    Sent(Result<ssh::Running, String>),
+    Sent(Result<Box<ssh::Running>, String>),
 }
 
 /// Where a pane is that another is opened beside.
@@ -204,9 +204,19 @@ impl Hosts {
     }
 }
 
-/// A name that ssh takes for a machine and for nothing else.
+/// What means something to a shell. The person's own ssh settings may put a name into a command,
+/// and an ssh older than 9.6 passes it on as it is.
+const OF_SHELLS: &str = "'`\";&<>|(){}";
+
+/// A name that ssh takes for a machine and for nothing else. It allows what the ssh of today
+/// does: a user may have a backslash in it, as `DOMAIN\user` has, a machine may not.
 fn checked(name: &str) -> Result<&str> {
-    if name.is_empty() || name.starts_with('-') || name.contains(|c: char| c.is_control() || c.is_whitespace()) {
+    let odd = |c: char| c.is_control() || c.is_whitespace() || OF_SHELLS.contains(c);
+    // ssh takes the codes out of an address before it uses its parts.
+    let plain = name.strip_prefix("ssh://").map(|rest| String::from_utf8_lossy(&crate::percent::decoded(rest)).into_owned());
+    let (user, host) = plain.as_deref().unwrap_or(name).rsplit_once('@').map_or((None, plain.as_deref().unwrap_or(name)), |(user, host)| (Some(user), host));
+    let bad_user = user.is_some_and(|u| u.starts_with('-') || u.ends_with('\\') || u.contains(odd));
+    if bad_user || host.is_empty() || host.starts_with('-') || host.contains(|c| odd(c) || c == '$' || c == '\\') {
         bail!("Cannot use \"{name}\" as a host name. Check the name and try again.");
     }
     Ok(name)
@@ -257,7 +267,7 @@ impl App {
             News::Allowed(true) => self.copy_to(name),
             News::Allowed(false) => drop(self.hosts.lacking.remove(name)),
             News::Sent(Ok(ssh)) => {
-                let result = self.hosts.lines.goes_on(name, ssh, &self.proxy);
+                let result = self.hosts.lines.goes_on(name, *ssh, &self.proxy);
                 self.note(result);
                 for content in self.hosts.lacking.remove(name).unwrap_or_default() {
                     let result = self.begin_again(name, content);
@@ -405,10 +415,22 @@ mod tests {
 
     #[test]
     fn a_name_is_never_an_option_and_never_two_words() {
-        for good in ["laptop", "me@host.example", "ssh://me@host:22", "::1"] {
+        for good in ["laptop", "me@host.example", "ssh://me@host:22", "ssh://me@[2001:db8::1]:22", "::1", "[::1]", "me@fe80::1%eth0", r"CORP\me@host", "me@corp.example@host", "ssh://me%40corp.example@host", "日本"] {
             assert_eq!(checked(good).unwrap(), good);
         }
-        for bad in ["", "-oProxyCommand=x", "a b", "a\nb"] {
+        for bad in ["", "-oProxyCommand=x", "a b", "a\nb", "me@", "me@-oProxyCommand=x", "-l@host", "ssh://-oProxyCommand=x", "ssh://"] {
+            assert!(checked(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_has_nothing_in_it_that_a_shell_would_run() {
+        for c in OF_SHELLS.chars() {
+            for bad in [format!("a{c}b"), format!("a{c}b@host"), format!("me@a{c}b"), format!("ssh://a%{:02X}b@host", c as u32), format!("ssh://me@a{c}b:22")] {
+                assert!(checked(&bad).is_err(), "{bad:?}");
+            }
+        }
+        for bad in ["$HOME", "me@$HOME", r"a\b", r"me@a\b", r"me\@host", "ssh://me%0a@host", "ssh://%2DoProxyCommand=x@host"] {
             assert!(checked(bad).is_err(), "{bad:?}");
         }
     }

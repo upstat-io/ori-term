@@ -113,9 +113,8 @@ impl Lines {
             Some(asking) => asking,
             None => self.asking.insert(Asking::begin(proxy)?),
         };
-        let mut command = Command::new(program);
+        let mut command = ori_pty::program(program);
         command.args(words(own, name, quiet, runs)).envs(asking.variables(name)?);
-        ori_pty::as_before(&mut command);
         system::silence(&mut command);
         Ok(command)
     }
@@ -126,7 +125,7 @@ impl Lines {
         let command = self.command(name, ssh, false, runs, proxy)?;
         let (number, host, proxy) = (self.numbered(name), name.to_string(), proxy.clone());
         thread::Builder::new().name("ssh-copy".into()).stack_size(256 << 10).spawn(move || {
-            let news = News::Sent(copying::send(command, program).map_err(|e| format!("{e:#}")));
+            let news = News::Sent(copying::send(command, program).map(Box::new).map_err(|e| format!("{e:#}")));
             let _ = proxy.send_event(Signal::Host(host, number, news));
         })?;
         Ok(())

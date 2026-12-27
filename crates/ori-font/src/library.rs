@@ -1121,6 +1121,7 @@ mod tests {
 
     fn beside_with(folder: &Folder, full: bool, options: Options) -> (Fonts, std::sync::mpsc::Receiver<()>) {
         let (wake, woken) = std::sync::mpsc::channel();
+        std::fs::create_dir_all(folder.0.join("state")).unwrap();
         let apart = Apart { memory: Some(folder.0.join("state/found")), wake: Arc::new(move || _ = wake.send(())) };
         let fonts = Fonts::with([options, Options::default()], None, Some(apart));
         goes_by(&fonts, folder);

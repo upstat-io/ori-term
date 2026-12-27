@@ -2,6 +2,7 @@
 //! all else together, does so on a thread of its own, and until it is ready the
 //! processor draws. Where there is no usable GPU it goes on doing so.
 
+pub use crate::system::Shows;
 use crate::system;
 use crate::drivers;
 use anyhow::{Context, Result, anyhow, bail};
@@ -31,6 +32,25 @@ pub struct Graphics {
     pub effects: Option<Effects>,
     /// The files that they were asked to be made of.
     pub asked: Vec<PathBuf>,
+    /// It draws on the processor, and is here only for what we cannot do there ourselves.
+    pub stands_in: bool,
+}
+
+/// The only drivers there are draw on the processor. We do that ourselves with a fraction of the
+/// work, memory and threads.
+#[derive(Debug)]
+pub struct NoneFaster;
+
+impl std::fmt::Display for NoneFaster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the graphics driver draws on the processor")
+    }
+}
+
+impl std::error::Error for NoneFaster {}
+
+fn is_slower(kind: wgpu::DeviceType) -> bool {
+    kind == wgpu::DeviceType::Cpu
 }
 
 /// What of a window is drawn through effects.
@@ -73,6 +93,25 @@ pub enum Canvas {
 pub struct Processor {
     surface: softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>,
     past: Past,
+    tries: Tries,
+}
+
+/// The wait before the first new try of a picture that failed. It doubles with each.
+const AGAIN: Duration = Duration::from_millis(50);
+
+/// How often in a row a picture could not be shown.
+#[derive(Debug, Default)]
+struct Tries(u32);
+
+impl Tries {
+    /// One failed. Says whether it is the first in a row, and how long to wait before the next.
+    /// After some it is left to whatever changes next, or a window that can never be drawn would
+    /// keep the processor awake.
+    fn failed(&mut self) -> (bool, Option<Duration>) {
+        let before = self.0;
+        self.0 = before.saturating_add(1);
+        (before == 0, (before < MOST_REFUSED).then(|| AGAIN * (1 << before)))
+    }
 }
 
 impl Canvas {
@@ -80,7 +119,7 @@ impl Canvas {
         let failed = |e: softbuffer::SoftBufferError| anyhow!("drawing without the GPU: {e}");
         let context = softbuffer::Context::new(display).map_err(failed)?;
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(failed)?;
-        Ok(Self::Cpu(Processor { surface, past: Past::default() }))
+        Ok(Self::Cpu(Processor { surface, past: Past::default(), tries: Tries::default() }))
     }
 
     /// The processor's follows the window by itself.
@@ -96,7 +135,7 @@ impl Canvas {
         match (self, graphics) {
             (Self::Gpu(surface), Some(graphics)) => graphics.show(surface, window, text, quads, layer),
             (Self::Gpu(_), None) => Shown::Later,
-            (Self::Cpu(Processor { surface, past }), _) => {
+            (Self::Cpu(Processor { surface, past, tries }), _) => {
                 let size = window.inner_size();
                 let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return Shown::Later };
                 let mut show = || {
@@ -110,11 +149,17 @@ impl Canvas {
                     pixels.present()
                 };
                 match show() {
-                    Ok(()) => Shown::Yes,
+                    Ok(()) => {
+                        *tries = Tries::default();
+                        Shown::Yes
+                    }
                     Err(error) => {
                         past.forget();
-                        eprintln!("ori-term: Could not use the GPU: {error}. The app will draw with the CPU instead, which is slower.");
-                        Shown::Later
+                        let (first, wait) = tries.failed();
+                        if first {
+                            eprintln!("ori-term: the processor's picture could not be shown, and is tried again: {error}");
+                        }
+                        wait.map_or(Shown::Later, Shown::After)
                     }
                 }
             }
@@ -155,15 +200,6 @@ impl Surface {
     }
 }
 
-/// Whether what is behind a window shows through it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Shows {
-    Yes,
-    /// It would if the window were opened now.
-    Anew,
-    No,
-}
-
 /// How a window comes to show what is behind it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Clear {
@@ -198,15 +234,18 @@ pub enum Shown {
     Yes,
     /// The window cannot be drawn on now, or not before it is drawn again.
     Later,
+    /// It failed, and is worth another try after this time.
+    After(Duration),
     Again,
 }
 
 impl Graphics {
-    /// Starts the driver and tells when that is done, and when it fails later.
-    pub fn start(display: OwnedDisplayHandle, window: Arc<Window>, failed: impl Fn() + Clone + Send + Sync + 'static, tell: impl FnOnce(Started) + Send + 'static) -> Result<()> {
+    /// Starts the driver and tells when that is done, and when it fails later. One that draws on
+    /// the processor is taken only if `needed`, and else it ends with [`NoneFaster`].
+    pub fn start(display: OwnedDisplayHandle, window: Arc<Window>, needed: bool, failed: impl Fn() + Clone + Send + Sync + 'static, tell: impl FnOnce(Started) + Send + 'static) -> Result<()> {
         STARTING.store(true, Ordering::Relaxed);
         let run = move || {
-            let started = Started(Self::new((&display, &window), failed));
+            let started = Started(Self::new((&display, &window), needed, failed));
             STARTING.store(false, Ordering::Relaxed);
             tell(started);
         };
@@ -223,34 +262,48 @@ impl Graphics {
         self.since.elapsed() >= PROVEN
     }
 
-    fn new(on: (&OwnedDisplayHandle, &Arc<Window>), failed: impl Fn() + Clone + Send + Sync + 'static) -> Result<(Self, wgpu::Surface<'static>)> {
+    fn new(on: (&OwnedDisplayHandle, &Arc<Window>), needed: bool, failed: impl Fn() + Clone + Send + Sync + 'static) -> Result<(Self, wgpu::Surface<'static>)> {
         // Starting every kind of driver takes twice as long as starting one, so
         // the second is tried only where the first fails.
         let mut order = [wgpu::Backends::PRIMARY, wgpu::Backends::GL];
         if drivers::opengl_first() {
             order.reverse();
         }
-        let (instance, surface, gpu) = Self::connect(on, order[0], failed.clone()).or_else(|_| Self::connect(on, order[1], failed))?;
+        let always = drivers::software_too();
+        let any = needed || always;
+        let (instance, surface, gpu) = Self::connect(on, order[0], any, failed.clone()).or_else(|first| {
+            let slow = first.is::<NoneFaster>();
+            if slow && !drivers::has_hardware() {
+                return Err(first);
+            }
+            // That the first was slow says more than that there is no second.
+            Self::connect(on, order[1], any, failed).map_err(|second| if slow { first } else { second })
+        })?;
         let formats = surface.get_capabilities(&gpu.adapter).formats;
         // Text is blended as it is stored, so the format must not convert.
         let format = formats.iter().copied().find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm));
         let format = format.with_context(|| format!("the screen and GPU share no image format (only {formats:?})"))?;
         let renderer = Renderer::new(&gpu, format);
-        let graphics = Self { instance, gpu, renderer, format, since: Instant::now(), effects: None, asked: Vec::new() };
+        let stands_in = !always && is_slower(gpu.adapter.get_info().device_type);
+        let graphics = Self { instance, gpu, renderer, format, since: Instant::now(), effects: None, asked: Vec::new(), stands_in };
         if let Some(why) = graphics.gpu.failure() {
             bail!("the GPU: {why}");
         }
         Ok((graphics, surface))
     }
 
-    fn connect((display, window): (&OwnedDisplayHandle, &Arc<Window>), backends: wgpu::Backends, failed: impl Fn() + Send + Sync + 'static) -> Result<(wgpu::Instance, wgpu::Surface<'static>, Gpu)> {
+    fn connect((display, window): (&OwnedDisplayHandle, &Arc<Window>), backends: wgpu::Backends, any: bool, failed: impl Fn() + Send + Sync + 'static) -> Result<(wgpu::Instance, wgpu::Surface<'static>, Gpu)> {
         let mut options = wgpu::InstanceDescriptor { backends, ..wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display.clone())) };
         // What a window showed by the usual way stays under it for good, and would be seen
         // where the window is made see-through later.
         options.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         let instance = wgpu::Instance::new(options);
         let surface = instance.create_surface(Anywhere(window.clone()))?;
-        let mut gpu = Gpu::new(&instance, Some(&surface), failed)?;
+        let adapter = Gpu::adapter(&instance, Some(&surface))?;
+        if !any && is_slower(adapter.get_info().device_type) {
+            bail!(NoneFaster);
+        }
+        let mut gpu = Gpu::on(adapter, failed)?;
         gpu.direct = system::direct(&gpu.device);
         Ok((instance, surface, gpu))
     }
@@ -382,6 +435,27 @@ mod tests {
     use std::ptr::NonNull;
     use wgpu::{AdapterInfo, Backend, CompositeAlphaMode, DeviceType};
     use winit::raw_window_handle::WaylandWindowHandle;
+
+    #[test]
+    fn a_picture_that_fails_is_told_once_and_tried_again_but_not_for_ever() {
+        let mut tries = Tries::default();
+        let all: Vec<_> = (0..MOST_REFUSED + 3).map(|_| tries.failed()).collect();
+        assert_eq!(all.iter().filter(|t| t.0).count(), 1, "it is told each time");
+        assert!(all[0].0);
+        let waits: Vec<_> = all.iter().map_while(|t| t.1).collect();
+        assert_eq!(waits.len(), MOST_REFUSED as usize);
+        assert!(waits[0] == AGAIN && waits.windows(2).all(|w| w[1] == w[0] * 2));
+        assert!(all[waits.len()..].iter().all(|t| t.1.is_none()), "it never rests");
+        tries = Tries::default();
+        assert_eq!(tries.failed(), (true, Some(AGAIN)), "one after a picture that was shown is another failure");
+    }
+
+    #[test]
+    fn only_a_driver_that_is_known_to_draw_on_the_processor_is_slower() {
+        let kinds = [DeviceType::Other, DeviceType::IntegratedGpu, DeviceType::DiscreteGpu, DeviceType::VirtualGpu, DeviceType::Cpu];
+        assert_eq!(kinds.map(is_slower), [false, false, false, false, true]);
+        assert!(anyhow!(NoneFaster).is::<NoneFaster>(), "whoever hears of it can tell it from a failure");
+    }
 
     #[test]
     fn a_window_is_see_through_only_where_that_is_known() {

@@ -2,9 +2,11 @@
 //! windows, and telling each frame where the cursor is and how late it is.
 
 use crate::app::{App, Signal};
+use crate::backdrop::under_panes;
 use crate::choice::words;
 use crate::console::Consoles;
 use crate::graphics::Layer;
+use crate::pace::sooner;
 use crate::room::quad_rect;
 use crate::window::Window;
 use ori_mux::Session;
@@ -195,7 +197,7 @@ impl Window {
             return;
         };
         let now = Instant::now();
-        let area = self.under_panes();
+        let area = under_panes(&self.layout);
         let solid = self.ground() == u8::MAX;
         let motion = self.motion.get_or_insert_with(|| Motion::new(now));
         let tab = session.window(self.id).map(|w| w.active());
@@ -234,8 +236,8 @@ impl Window {
         motion.step(now, self.focused, cursor);
         if let Some(due) = motion.next(now, effects.moves(), wanted) {
             // It is drawn anew then, whether or not a program has printed.
-            self.moving = true;
-            self.deadline = self.deadline.into_iter().chain([due]).min();
+            self.picture.moving = true;
+            sooner(&mut self.deadline, due);
         }
     }
 }

@@ -1,5 +1,6 @@
 //! Attributes that a program puts aside for a while, as xterm has it (XTPUSHSGR, XTPOPSGR).
 
+use super::again::Out;
 use crate::cell::Pen;
 use crate::parser::Params;
 use crate::sgr;
@@ -57,7 +58,7 @@ impl Styles {
     }
 
     /// The bytes that bring another terminal here. They change its attributes.
-    pub fn again(&self, out: &mut String) {
+    pub fn again(&self, out: &mut dyn Write) {
         for (which, pen) in &self.kept {
             let numbers = (0..32).filter(|n| *which != ALL && which >> n & 1 == 1).map(|n| format!(";{n}")).collect::<String>();
             let none = if *which == ALL { "" } else { "0" };

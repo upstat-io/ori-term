@@ -6,7 +6,7 @@
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, Window as Id};
+use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, Window as Id, WindowClass};
 
 /// What stands before the time in a name by the rules for startup notification.
 const TIME: &str = "_TIME";
@@ -49,6 +49,31 @@ fn ask(window: Id, token: Option<&str>) -> Option<()> {
     connection.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, message).ok()?.check().ok()
 }
 
+/// Tells the desktop that a start is over, by the name it gave it. The window library does that
+/// for a start that gets a window. For any other it would look as if it still went on.
+pub fn end_startup(name: &str) -> Option<()> {
+    let (connection, screen) = x11rb::connect(None).ok()?;
+    let root = connection.setup().roots[screen].root;
+    let atom = |name: &str| Some(connection.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom);
+    let (first, further) = (atom("_NET_STARTUP_INFO_BEGIN")?, atom("_NET_STARTUP_INFO")?);
+    // Nobody sees it. By it the pieces of a message are known to belong together.
+    let sender = connection.generate_id().ok()?;
+    connection.create_window(0, sender, root, -1, -1, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new().override_redirect(1)).ok()?;
+    for (at, piece) in over(name).chunks(20).enumerate() {
+        let mut data = [0; 20];
+        data[..piece.len()].copy_from_slice(piece);
+        let message = ClientMessageEvent::new(8, sender, if at == 0 { first } else { further }, data);
+        connection.send_event(false, root, EventMask::PROPERTY_CHANGE, message).ok()?;
+    }
+    // An answer means that all before it has arrived.
+    connection.get_input_focus().ok()?.reply().ok().map(drop)
+}
+
+/// The message by the rules for startup notification, with the zero that ends it.
+fn over(name: &str) -> Vec<u8> {
+    format!("remove: ID=\"{}\"\0", name.replace('\\', r"\\").replace('"', "\\\"")).into_bytes()
+}
+
 /// Whether keys go to the window under X11. While a key that is taken from every program is held,
 /// the window is told that it lost the keyboard, which is not so.
 pub fn has_keyboard(window: &Window) -> bool {
@@ -73,6 +98,12 @@ pub fn free() -> Option<[u32; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_cannot_end_the_message_that_it_is_in() {
+        assert_eq!(over("marco-1_TIME5"), b"remove: ID=\"marco-1_TIME5\"\0");
+        assert_eq!(over(r#"a "b\"#), b"remove: ID=\"a \\\"b\\\\\"\0");
+    }
 
     #[test]
     fn the_time_of_a_key_goes_along_in_the_name() {

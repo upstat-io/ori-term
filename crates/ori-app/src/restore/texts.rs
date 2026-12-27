@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use crate::settings::Restore;
-use ori_config::file::{How, replace};
+use ori_config::file::{self, How, replace};
 use ori_mux::ContentId;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -41,7 +41,7 @@ impl Texts {
     /// Takes over the text of a pane that ran elsewhere, or under another number.
     pub fn take(&mut self, from: &Path, own: &Path, content: ContentId) -> Option<PathBuf> {
         let to = folder(own).join(name(content));
-        std::fs::create_dir_all(folder(own)).and_then(|()| std::fs::rename(from, &to)).ok()?;
+        file::folder(&folder(own)).and_then(|_| std::fs::rename(from, &to)).ok()?;
         self.known.insert(content, None);
         Some(to)
     }
@@ -51,7 +51,7 @@ impl Texts {
 pub fn write(own: &Path, fresh: &[(OsString, Vec<u8>)], named: &[PathBuf]) -> std::io::Result<()> {
     let folder = folder(own);
     if !fresh.is_empty() {
-        std::fs::create_dir_all(&folder)?;
+        file::folder(&folder)?;
     }
     for (name, text) in fresh {
         replace(&folder.join(name), text, How { private: true, ..How::default() })?;

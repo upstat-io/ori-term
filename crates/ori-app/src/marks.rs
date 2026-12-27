@@ -415,9 +415,9 @@ fn left_there(everywhere: bool, host: Option<&str>, connected: bool) -> Option<S
 }
 
 pub fn commands() -> [Declared; 6] {
-    let by = Schema::default().with_default("by", Kind::Integer { min: -10_000, max: 10_000 }, -1, "Number of prompts to jump. Negative values move up; positive values move down.");
+    let by = Schema::default().with_default("by", Kind::Integer { min: -10_000, max: 10_000 }, -1, "Number of prompts to jump. Negative values move up; positive values move down.").named_for([("Scroll to previous command", json!(-1)), ("Scroll to next command", json!(1))]);
     let part = || Schema::default().with_default("what", Kind::choice(&WHATS.map(|w| w.0)), "output", "What to include: `output` for what the command printed, `command` for the typed line, or `both` for everything including the prompt.");
-    let all = Schema::default().with_default("all", Kind::Bool, false, "Applies to every command in the pane instead of only the latest visible one.");
+    let all = Schema::default().with_default("all", Kind::Bool, false, "Apply to every command in the pane instead of only the last visible one.");
     let count = Schema::default().with_default("count", Kind::Integer { min: 1, max: 10_000 }, 10, "Maximum number of commands to return, starting with the most recent.").with_default("pane", Kind::Integer { min: 0, max: i64::MAX }.optional(), Value::Null, "ID of the pane to act on. Defaults to the current pane.");
     let clear = crate::workspace::naming_pane(Schema::default()).with_default("what", Kind::choice(&["all", "history"]), "all", "Use `all` for everything above the prompt, or `history` for scrollback only. In programs that fill the pane, both clear only scrollback. This cannot be undone.");
     [
@@ -440,10 +440,10 @@ pub fn commands() -> [Declared; 6] {
             app.windows.iter().for_each(|w| w.handle.request_redraw());
             Ok(Outcome::DONE)
         }),
-        act("prompt.go", "Scroll to previous command", "View", Effect::Arranges, by, |app, _, at, given| go(app, at, given["by"].as_i64().unwrap_or(-1))),
-        act("prompt.select", "Select from previous command", "Edit", Effect::Arranges, part().called(&["Select command output", "Select typed command", "Select command and output"]), |app, _, at, given| select(app, at, what(given))),
+        act("prompt.go", "Scroll to previous or next command", "View", Effect::Arranges, by, |app, _, at, given| go(app, at, given["by"].as_i64().unwrap_or(-1))),
+        act("prompt.select", "Select last command output", "Edit", Effect::Arranges, part().called(&["Select command output", "Select typed command", "Select command and output"]), |app, _, at, given| select(app, at, what(given))),
         act("prompt.copy", "Copy from last command", "Edit", Effect::Arranges, part().called(&["Copy last command output", "Copy last typed command", "Copy last command and output"]), |app, _, at, given| copy(app, at, what(given))).needs(&[Right::Clipboard]),
-        act("prompt.fold", "Collapse or open latest command output", "View", Effect::Arranges, all, |app, _, at, given| fold(app, at, given["all"] == true)),
+        act("prompt.fold", "Collapse or open last command output", "View", Effect::Arranges, all, |app, _, at, given| fold(app, at, given["all"] == true)),
         act("prompt.list", "Returns the latest commands in a pane with their exit codes", "Scripting", Effect::Reads, count, |app, _, at, given| {
             let count = given["count"].as_u64().unwrap_or(10) as usize;
             let list: Vec<Value> = app.console(at, given)?.pane.with(|t| {

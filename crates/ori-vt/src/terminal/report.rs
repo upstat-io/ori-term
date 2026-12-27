@@ -1,7 +1,8 @@
 //! Replies to queries.
 
 use super::sixel::{LARGEST, REGISTERS};
-use super::{CursorShape, Machine, Terminal};
+use super::words::hexadecimal;
+use super::{Machine, Terminal};
 use crate::cell::Flags;
 use crate::palette::Slot;
 use crate::parser::Params;
@@ -228,15 +229,7 @@ impl Machine {
             b"$~" => format!("{}$~", if self.has_status_line() { 2 } else { 0 }),
             b"t" | b"*|" => format!("{}{}", self.view().grid.size().rows, String::from_utf8_lossy(name)),
             b"$|" => format!("{}$|", self.size().columns),
-            b" q" => {
-                let steady = !self.cursor_blinks() as u8;
-                let shape = match self.cursor_shape.unwrap_or(self.usual.shape) {
-                    CursorShape::Block => 1,
-                    CursorShape::Underline => 3,
-                    CursorShape::Bar => 5,
-                };
-                format!("{} q", shape + steady)
-            }
+            b" q" => format!("{} q", self.cursor_shape.unwrap_or(self.usual.shape).number(!self.cursor_blinks())),
             b"*x" => format!("{}*x", 1 + self.exact as u8),
             _ => match self.key_setting(name) {
                 Some(value) => value,
@@ -286,11 +279,7 @@ fn asked(names: &[u8]) -> impl Iterator<Item = (&str, Vec<u8>)> {
 }
 
 fn unhex(text: &[u8]) -> Option<Vec<u8>> {
-    if text.is_empty() || !text.len().is_multiple_of(2) {
-        return None;
-    }
-    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-    text.chunks(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect()
+    if text.is_empty() { None } else { text.chunks(2).map(hexadecimal).collect() }
 }
 
 fn hex(bytes: &[u8]) -> String {

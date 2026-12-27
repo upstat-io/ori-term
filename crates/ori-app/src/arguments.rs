@@ -29,6 +29,7 @@ pub struct Start {
     pub directory: Option<PathBuf>,
     pub dropdown: bool,
     pub hidden: bool,
+    pub new_window: bool,
     pub command: Vec<String>,
 }
 
@@ -50,9 +51,11 @@ struct Word {
 }
 
 const WORDS: &[Word] = &[
-    Word { names: &["-e", "--"], then: Then::Rest("command", |s, all| s.command = all), help: "Run a program, not the shell. Everything after goes to that program." },
+    // MATE puts `-x` before a command, whatever terminal was chosen there.
+    Word { names: &["-e", "-x", "--"], then: Then::Rest("command", |s, all| s.command = all), help: "Run a program, not the shell. Everything after goes to that program." },
     Word { names: &["-d", "--directory", "--working-directory"], then: Then::Take("folder", |s, v| s.directory = Some(v.into())), help: "Start the shell in this folder instead of the current one" },
     Word { names: &["--workspace"], then: Then::Take("name", |s, v| s.workspace = Some(v)), help: "Open this saved workspace instead of the windows from last time" },
+    Word { names: &["--new-window"], then: Then::Set(|s| s.new_window = true), help: "Open a new window this time instead of a tab if the app is running" },
     Word { names: &["--dropdown"], then: Then::Set(|s| s.dropdown = true), help: "Show or hide the quick terminal, starting the app if needed" },
     Word { names: &["--hidden"], then: Then::Set(|s| s.hidden = true), help: "Start in the background; use only with --dropdown, such as at login" },
     Word { names: &["--settings"], then: Then::Take("file", |s, v| s.settings = Some(v.into())), help: "Read from this settings file instead of the default" },
@@ -159,8 +162,11 @@ mod tests {
         for line in ["-d /srv", "--directory /srv", "--directory=/srv", "--working-directory /srv"] {
             assert_eq!(of(line), window(Start { directory: Some("/srv".into()), ..Start::default() }), "{line}");
         }
+        assert_eq!(of("--new-window -e top"), window(Start { new_window: true, command: words("top"), ..Start::default() }));
         assert_eq!(of("--dropdown --hidden"), of("--hidden --dropdown"));
-        assert_eq!(of("-- top"), of("-e top"));
+        for word in ["--", "-x"] {
+            assert_eq!(of(&format!("{word} top -x -d 2")), window(Start { command: words("top -x -d 2"), ..Start::default() }), "{word}");
+        }
     }
 
     #[test]

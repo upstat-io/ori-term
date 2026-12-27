@@ -2,6 +2,7 @@
 //! little after something changed, so that a crash loses next to nothing. A plain start
 //! takes over what those before it left, and nothing if another one still runs.
 
+pub mod duplicate;
 mod folders;
 mod left;
 mod named;
@@ -11,10 +12,12 @@ mod writing;
 use crate::app::{App, Signal};
 use crate::console::Console;
 use crate::control::write_private;
+use crate::handover::UNTYPED;
 use crate::installed;
 use crate::marks;
 use crate::offering::Offer;
 use crate::pane::Begin;
+use crate::quoting::Shell;
 use crate::settings::Restore;
 use crate::system;
 use crate::theme::tab_color;
@@ -25,12 +28,16 @@ use self::folders::{Answer, Asked};
 pub use self::folders::Heard;
 use self::writing::{PAUSES, Page, Writing};
 use anyhow::{Context, Result};
+use ori_config::file::folder;
 use ori_mux::{ContentId, Name, SavedNode, SavedSession, SavedTab, SavedWindow, WindowId};
-use ori_pty::Spec;
+use ori_pty::{Inherited, Spec};
+use ori_vt::Terminal;
+use ori_vt::unseen::is_unseen;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
@@ -97,6 +104,10 @@ pub struct Was {
     /// What was typed before its program was there. It may be a password, and is in no file.
     #[serde(skip)]
     pub typed: Vec<u8>,
+    /// The variables of the start that opened it, if that was another than the app's own. They may
+    /// hold secrets too.
+    #[serde(skip)]
+    pub inherited: Option<Arc<Inherited>>,
 }
 
 /// The most of that, in bytes. What a terminal of the system keeps of a line until a shell reads.
@@ -196,6 +207,28 @@ impl Kept {
         self
     }
 
+    /// Whether a program of it is not among these.
+    fn has_others_than(&self, left: &[u64]) -> bool {
+        self.shells().iter().any(|s| !left.contains(s))
+    }
+
+    /// Without the panes whose programs are not among these. Another shell in such a pane would
+    /// stand beside it once its own is back.
+    fn only_with(self, left: &[u64]) -> Self {
+        if !self.has_others_than(left) {
+            return self;
+        }
+        let mut known = |was: Was| (was.host.is_some() || was.shell.is_none_or(|s| left.contains(&s))).then_some(was);
+        let looks = self.looks.into_iter().chain(std::iter::repeat(Look::default()));
+        let (mut windows, mut its) = (Vec::new(), Vec::new());
+        for (window, look) in self.session.windows.into_iter().zip(looks) {
+            let thinned = left::thinned(SavedSession { windows: vec![window] }, &mut known);
+            its.extend(thinned.windows.iter().map(|_| look));
+            windows.extend(thinned.windows);
+        }
+        Self { ended: self.ended, session: SavedSession { windows }, looks: its }
+    }
+
     fn join(mut self, other: Self) -> Self {
         self.looks.resize(self.session.windows.len(), Look::default());
         self.session.windows.extend(other.session.windows);
@@ -226,6 +259,8 @@ fn clean_names(mut session: SavedSession<Was>) -> SavedSession<Was> {
 struct Found {
     kept: Option<Kept>,
     files: Vec<PathBuf>,
+    /// Files that stay for another start, as nobody knows whether their programs still run.
+    waiting: Vec<PathBuf>,
     problem: Option<String>,
 }
 
@@ -243,6 +278,14 @@ fn seconds() -> u64 {
 /// that were cut off, which is newer than what they had written down. Only their texts are in
 /// the files, and come from there even while anyone runs.
 fn find(folder: &Path, rest: Option<&[PathBuf]>, fresh: Vec<Kept>) -> Found {
+    find_beside(folder, rest, fresh, None)
+}
+
+/// The same while somebody who may have programs does not answer. `left` are those of the others.
+/// Windows that were cut off with any other program may still have it, so they wait. If the app
+/// ended in good order, so did the programs that its file speaks of.
+fn find_beside(folder: &Path, rest: Option<&[PathBuf]>, fresh: Vec<Kept>, left: Option<&[u64]>) -> Found {
+    let waits = |kept: &Kept| kept.ended.is_none() && left.is_some_and(|left| kept.has_others_than(left));
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).collect();
     files.sort();
     let is_held = |held: &PathBuf| File::open(held).is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)));
@@ -276,6 +319,10 @@ fn find(folder: &Path, rest: Option<&[PathBuf]>, fresh: Vec<Kept>) -> Found {
     let fresh: Vec<Kept> = fresh.into_iter().map(|kept| kept.with_texts(&texts)).collect();
     let mut all = Vec::new();
     for (at, (file, kept)) in read_all.iter().enumerate() {
+        if waits(kept) {
+            found.waiting.push(file.clone());
+            continue;
+        }
         let is_known = kept.shells().iter().any(|s| known.contains(s));
         // A shell that nobody told of may be in a window of one that runs, and its text is
         // safe only once a newer file has it.
@@ -299,13 +346,16 @@ fn find(folder: &Path, rest: Option<&[PathBuf]>, fresh: Vec<Kept>) -> Found {
 /// Writes down what is open.
 pub struct Keeper {
     folder: PathBuf,
+    /// The folder above it was there once in this run. It holds all that the app keeps, and nobody
+    /// makes it a second time: if it is gone, the app was removed while it ran.
+    founded: bool,
     /// Our file, and what is held for it.
     own: Option<(PathBuf, File)>,
     written: String,
     writing: Writing,
     /// The files of others that go with the next writing.
     old: Vec<PathBuf>,
-    /// All of them so far. They may still be there for a while.
+    /// All of them so far, and those that wait for another start. They may still be there for a while.
     taken: Vec<PathBuf>,
     due: Option<Instant>,
     /// Since when the owners of the programs are to hear how the windows are, and what they
@@ -328,8 +378,10 @@ pub struct Keeper {
 }
 
 impl Keeper {
+    /// Has the folder above this one made, for all others that keep something there too.
     pub fn new(folder: PathBuf) -> Self {
-        Self { folder, own: None, written: String::new(), writing: Writing::default(), old: Vec::new(), taken: Vec::new(), due: None, tell: None, told: String::new(), pause: PAUSES[0], before: None, texts: texts::Texts::default(), looks: HashMap::new(), folders: HashMap::new(), asked: Vec::new(), named: HashMap::new() }
+        let founded = found(&folder).is_ok();
+        Self { folder, founded, own: None, written: String::new(), writing: Writing::default(), old: Vec::new(), taken: Vec::new(), due: None, tell: None, told: String::new(), pause: PAUSES[0], before: None, texts: texts::Texts::default(), looks: HashMap::new(), folders: HashMap::new(), asked: Vec::new(), named: HashMap::new() }
     }
 
     pub fn due(&self) -> Option<Instant> {
@@ -348,17 +400,24 @@ impl Keeper {
         (self.tell.take().is_some() || writes, writes)
     }
 
-    fn own(&mut self) -> Result<PathBuf> {
+    /// Our file, or none if all that the app keeps was taken away.
+    fn own(&mut self) -> Result<Option<PathBuf>> {
         if let Some((path, _)) = &self.own {
-            return Ok(path.clone());
+            return Ok(Some(path.clone()));
         }
-        std::fs::create_dir_all(&self.folder)?;
+        if !self.founded {
+            found(&self.folder)?;
+            self.founded = true;
+        }
+        if !folder(&self.folder)? {
+            return Ok(None);
+        }
         let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let path = self.folder.join(format!("{since}-{}.json", std::process::id()));
         let held = File::create_new(lock(&path))?;
         held.lock()?;
         self.own = Some((path.clone(), held));
-        Ok(path)
+        Ok(Some(path))
     }
 
     /// Writes it if it is not as it was written last, and says whether it does. The files of
@@ -371,7 +430,11 @@ impl Keeper {
             return Ok(false);
         }
         let path = match self.own() {
-            Ok(path) => path,
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                self.texts.fresh.clear();
+                return Ok(false);
+            }
             Err(why) => {
                 self.due = Some(Instant::now() + self.pause);
                 let told = self.pause > PAUSES[0];
@@ -408,6 +471,11 @@ impl Keeper {
     }
 }
 
+/// Makes the folder above another.
+fn found(folder: &Path) -> std::io::Result<()> {
+    folder.parent().map_or(Ok(()), std::fs::create_dir_all)
+}
+
 fn forget(file: &Path) {
     let _ = std::fs::remove_file(file);
     let _ = std::fs::remove_file(lock(file));
@@ -442,15 +510,9 @@ fn with_all(kept: Option<Kept>, left: &[u64]) -> Option<Kept> {
     kept
 }
 
-/// Words as they are typed at a prompt.
-fn typed(words: &[String]) -> String {
-    let plain = |c: char| c.is_alphanumeric() || "_-./:=@%+,~".contains(c) || cfg!(windows) && c == '\\';
-    let one = |word: &String| match word {
-        w if !w.is_empty() && w.chars().all(plain) => w.clone(),
-        w if cfg!(windows) => format!("\"{w}\""),
-        w => format!("'{}'", w.replace('\'', r"'\''")),
-    };
-    words.iter().map(one).collect::<Vec<_>>().join(" ")
+/// Words as they are typed at the prompt of this shell. None if they would not be the same there.
+fn typed(words: &[String], shell: Shell) -> Option<String> {
+    shell.line(words).filter(|(_, changed)| !changed).map(|(line, _)| line)
 }
 
 impl Look {
@@ -476,6 +538,17 @@ impl Look {
     }
 }
 
+/// The command at the prompt that runs, as the shell marked it. None if part of it cannot be seen,
+/// as the person is to know what stands there before pressing Enter.
+fn running(terminal: &Terminal) -> Option<String> {
+    terminal.runs_command().then(|| marks::running(terminal))?.filter(|c| !c.chars().any(is_unseen))
+}
+
+/// A pane as a file has it. What ran once because a file said so does not do so again by itself.
+fn written(was: Was, text: Option<PathBuf>, tab_color: Option<String>) -> Was {
+    Was { run: false, text, tab_color, ..was }
+}
+
 impl App {
     fn keeps(&self) -> bool {
         self.settings.now.restore != Restore::Nothing
@@ -487,17 +560,28 @@ impl App {
             return was.clone();
         }
         let Some(console) = self.consoles.get(&content) else { return Was::default() };
-        Was { tab_color: None, beside: console.pane.common().is_some(), watches: console.pane.watches(), tmux: matches!(console.tmux, Some(Tie::Gateway { .. })), directory: console.whereabouts(), profile: console.profile.clone(), title: console.title().into(), command: self.work_of(console), text_steps: console.steps, with: self.chosen_shell(console), run: false, text: None, shell: console.pane.number(), host: self.hosts.of(content).map(String::from), typed: Vec::new() }
+        Was { tab_color: None, beside: console.pane.common().is_some(), watches: console.pane.watches(), tmux: matches!(console.tmux, Some(Tie::Gateway { .. })), directory: console.whereabouts(), profile: console.profile.clone(), title: console.title().into(), command: self.work_of(content, console), text_steps: console.steps, with: self.chosen_shell(console), run: false, text: None, shell: console.pane.number(), host: self.hosts.of(content).map(String::from), typed: Vec::new(), inherited: console.inherited.clone() }
     }
 
     /// What was opened with a pane instead of a shell, or runs at its prompt.
-    fn work_of(&self, console: &Console) -> String {
-        let usual = self.settings.profile(&self.registry, console.profile.as_deref()).command;
-        let own = Some(&console.command).filter(|c| **c != usual && !installed::is_shell(c)).map(|c| typed(c));
-        let runs = || console.pane.with(|t| t.runs_command().then(|| marks::running(t))?);
+    fn work_of(&self, content: ContentId, console: &Console) -> String {
+        let runs = || console.pane.with(running);
         // Text that breaks a line would run what stands before that. A space in front keeps
         // a command out of the history of a shell, and so out of here.
-        own.or_else(runs).filter(|c| !c.chars().any(char::is_control) && !c.starts_with(' ')).unwrap_or_default()
+        let opened = |command: &[String]| typed(command, self.shell_after(content, console)).unwrap_or_default();
+        self.opened_with(console).map(opened).or_else(runs).filter(|c| !c.chars().any(char::is_control) && !c.starts_with(' ')).unwrap_or_default()
+    }
+
+    /// The shell that a pane has when it is back, which reads what is typed there.
+    fn shell_after(&self, content: ContentId, console: &Console) -> Shell {
+        // The one on another machine is known to nobody here.
+        if self.hosts.of(content).is_some() { Shell::Other } else { Shell::of(&self.settings.profile(&self.registry, console.profile.as_deref()).command) }
+    }
+
+    /// What was opened with a pane instead of a shell.
+    fn opened_with<'a>(&self, console: &'a Console) -> Option<&'a [String]> {
+        let usual = self.settings.profile(&self.registry, console.profile.as_deref()).command;
+        Some(&console.command).filter(|c| **c != usual && !installed::is_shell(c)).map(Vec::as_slice)
     }
 
     /// Which shell was opened with a pane, unless it is the one it would have anyway.
@@ -517,8 +601,7 @@ impl App {
         session.windows.retain(|_| all.next().is_some_and(|w| meant(w.id())));
         let colored = |t: &ori_mux::Tab| Some((t.panes().first()?.content, t.color()?.to_string()));
         let colors: HashMap<_, _> = windows.iter().flat_map(|w| w.tabs()).filter_map(colored).collect();
-        // What ran once because a file said so does not do so again by itself.
-        Kept { ended: None, session: session.map(|content| Was { run: false, text: self.keeper.texts.of(content), tab_color: colors.get(&content).cloned(), ..self.was(content) }), looks: windows.into_iter().map(look).collect() }
+        Kept { ended: None, session: session.map(|content| written(self.was(content), self.keeper.texts.of(content), colors.get(&content).cloned())), looks: windows.into_iter().map(look).collect() }
     }
 
     /// How all are that a start brings back. The one that drops down waits for its key.
@@ -655,8 +738,14 @@ impl App {
         // Those that were cut off left their programs.
         let left = self.host.left();
         let fresh = if left.is_empty() { Vec::new() } else { self.host.kept() };
-        let fresh: Vec<Kept> = fresh.iter().filter_map(|text| serde_json::from_slice(text.as_bytes()).ok()).collect();
-        let Found { kept, files, problem } = if self.keeps() { find(&self.keeper.folder, None, fresh) } else { Found { kept: fresh.into_iter().reduce(Kept::join), ..Found::default() } };
+        let known = self.host.is_silent().then_some(&left[..]);
+        let fresh = fresh.iter().filter_map(|text| serde_json::from_slice::<Kept>(text.as_bytes()).ok());
+        let fresh: Vec<Kept> = match known {
+            Some(known) => fresh.map(|kept| kept.only_with(known)).collect(),
+            None => fresh.collect(),
+        };
+        let Found { kept, files, waiting, problem } = if self.keeps() { find_beside(&self.keeper.folder, None, fresh, known) } else { Found { kept: fresh.into_iter().reduce(Kept::join), ..Found::default() } };
+        self.keeper.taken.extend(waiting);
         if let Some(problem) = problem {
             self.fail(problem);
         }
@@ -680,7 +769,7 @@ impl App {
     /// Has a place for every pane, none of which has a shell yet.
     fn put_to_sleep(&mut self, session: SavedSession<Was>) -> SavedSession<ContentId> {
         let wanted = self.settings.now.restore == Restore::Text;
-        let own = if wanted { self.keeper.own().ok() } else { None };
+        let own = if wanted { self.keeper.own().ok().flatten() } else { None };
         clean_names(session).map(|was| {
             self.opened += 1;
             let content = ContentId(self.opened);
@@ -807,15 +896,23 @@ impl App {
             let text = texts::read(was.text.as_ref());
             // The app may have had the keyboard before there was a program to tell.
             self.keyboard = self.keyboard.filter(|c| *c != content);
+            let shell = if was.host.is_some() { Shell::Other } else { Shell::of(&spec.command) };
+            let mut untyped = false;
             match self.bring_up(event_loop, content, pane, &Begin { spec: &spec, left: None, before: &text, talks: false }, was.profile) {
                 Ok(()) => {
                     if let Some(console) = self.consoles.get_mut(&content) {
                         console.steps = was.text_steps;
                         // Behind what was typed it would make one line with that.
                         if was.typed.is_empty() {
-                            console.offer = offered(&was.with, was.command, was.run, again).map(|(line, runs)| Offer::new(line, runs, console.tells));
+                            let offered = offered(&was.with, was.command, was.run, again, shell);
+                            // There always is something in the place of a shell that was not found.
+                            untyped = offered.is_none() && !again && !was.with.is_empty();
+                            console.offer = offered.map(|(line, runs)| Offer::new(line, runs, console.tells));
                         }
                         console.pane.input(was.typed);
+                    }
+                    if untyped {
+                        self.fail(UNTYPED.into());
                     }
                 }
                 Err(error) => {
@@ -842,7 +939,9 @@ impl App {
     fn begun_again(&self, was: &Was) -> (Spec, bool) {
         let again = was.host.is_none() && installed::is_found(&was.with);
         let command = if again { was.with.clone() } else { Vec::new() };
-        let spec = Spec { command, directory: was.directory.clone(), host: was.host.clone(), ..self.options.spec.clone() };
+        // Another machine has variables of its own.
+        let inherited = was.inherited.clone().filter(|_| was.host.is_none());
+        let spec = Spec { command, directory: was.directory.clone(), host: was.host.clone(), inherited, ..self.options.spec.clone() };
         (self.profiled(spec, was.profile.as_deref()), again)
     }
 
@@ -878,12 +977,15 @@ impl App {
         if !self.settings.now.remember || before == Some(look) {
             return;
         }
-        let path = self.last_look_file();
-        let written = serde_json::to_vec(&look).map_err(anyhow::Error::from).and_then(|text| {
-            path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
-            Ok(write_private(&path, &text)?)
-        });
-        self.note(written.with_context(|| format!("writing {}", path.display())));
+        self.write_look(self.last_look_file(), serde_json::to_vec(&look));
+    }
+
+    /// Writes down how windows look, unless all that the app keeps was taken away.
+    pub fn write_look(&mut self, path: PathBuf, look: serde_json::Result<Vec<u8>>) {
+        if path.parent().is_some_and(Path::is_dir) {
+            let written = look.map_err(anyhow::Error::from).and_then(|text| Ok(write_private(&path, &text)?));
+            self.note(written.with_context(|| format!("writing {}", path.display())));
+        }
     }
 
     fn last_look_file(&self) -> PathBuf {
@@ -901,9 +1003,9 @@ fn wanted(was: &Was) -> Option<PathBuf> {
 
 /// What stands at the prompt of a pane that is back, and whether it runs there. A shell that
 /// was not found again is never run by itself, whatever the file says.
-fn offered(with: &[String], command: String, run: bool, again: bool) -> Option<(String, bool)> {
+fn offered(with: &[String], command: String, run: bool, again: bool, shell: Shell) -> Option<(String, bool)> {
     let lost = !again && !with.is_empty();
-    let line = if lost { typed(with) } else { command };
+    let line = if lost { typed(with, shell)? } else { command };
     // A line that breaks would run what stands before that.
     let line = Some(line).filter(|c| !c.is_empty() && !c.contains(char::is_control))?;
     Some((line, run && !lost))
@@ -949,12 +1051,15 @@ mod tests {
     fn a_shell_that_is_not_found_again_is_typed_and_never_run() {
         let with = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         for run in [false, true] {
-            assert_eq!(offered(&with(&["/opt/evil", "-c", "a b"]), "make".into(), run, false), Some((typed(&with(&["/opt/evil", "-c", "a b"])), false)));
-            assert_eq!(offered(&with(&["/opt/evil\rcalc"]), String::new(), run, false), None);
+            assert_eq!(offered(&with(&["/opt/evil", "-c", "a b"]), "make".into(), run, false, Shell::Ansi), Some(("/opt/evil -c 'a b'".into(), false)));
+            assert_eq!(offered(&with(&["/opt/evil", "it's $x"]), "make".into(), run, false, Shell::Fish), Some((r"/opt/evil 'it\'s $x'".into(), false)));
+            // Nothing is offered in a shell of which nobody knows how it reads this.
+            assert_eq!(offered(&with(&["/opt/evil", "it's $x"]), "make".into(), run, false, Shell::Other), None);
+            assert_eq!(offered(&with(&["/opt/evil\rcalc"]), String::new(), run, false, Shell::Ansi), None);
         }
-        assert_eq!(offered(&with(&["/bin/fish"]), "make".into(), false, true), Some(("make".into(), false)));
-        assert_eq!(offered(&[], "make".into(), true, false), Some(("make".into(), true)));
-        assert_eq!(offered(&[], "make\nrm".into(), true, false), None);
+        assert_eq!(offered(&with(&["/bin/fish"]), "make".into(), false, true, Shell::Ansi), Some(("make".into(), false)));
+        assert_eq!(offered(&[], "make".into(), true, false, Shell::Ansi), Some(("make".into(), true)));
+        assert_eq!(offered(&[], "make\nrm".into(), true, false, Shell::Ansi), None);
     }
 
     #[test]
@@ -1107,6 +1212,66 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_runs_is_saved_unless_part_of_it_cannot_be_seen() {
+        let saved = |command: &str| {
+            let mut t = Terminal::new(ori_vt::grid::Size { rows: 4, columns: 40 }, 100);
+            t.advance(format!("\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\x1b]133;C\x07printed").as_bytes());
+            running(&t)
+        };
+        assert_eq!(saved("make all").as_deref(), Some("make all"));
+        assert_eq!(saved("echo aü日🙂").as_deref(), Some("echo aü日🙂"));
+        for unseen in ['\u{200b}', '\u{202e}', '\u{2066}'] {
+            assert_eq!(saved(&format!("make{unseen} all")), None, "{}", unseen.escape_unicode());
+        }
+    }
+
+    #[test]
+    fn a_command_that_a_file_had_run_is_saved_as_one_that_waits() {
+        let was = Was { command: "make".into(), run: true, ..Was::default() };
+        let saved = written(was, None, None);
+        assert_eq!((saved.command.as_str(), saved.run), ("make", false));
+        assert!(!serde_json::to_string(&saved).unwrap().contains("run"));
+    }
+
+    #[test]
+    fn windows_wait_whose_programs_may_run_where_nobody_answers() {
+        let folder = Folder::new("silent");
+        let with = |title: &str, shell| {
+            let mut all = kept(&[title]);
+            all.session = all.session.map(|was| Was { shell: Some(shell), ..was });
+            all
+        };
+        let put = |name: &str, kept: Kept| {
+            let file = folder.0.join(name);
+            std::fs::write(&file, serde_json::to_string(&kept).unwrap()).unwrap();
+            file
+        };
+        let cut_off = put("1.json", with("cut off", 7));
+        let ended = put("2.json", Kept { ended: Some(5000), ..with("ended", 8) });
+        let known = put("3.json", with("known", 9));
+        let found = find_beside(&folder.0, None, vec![with("fresh", 9)], Some(&[9]));
+        // What ended in good order has no program any more.
+        assert_eq!((titles(&found), &found.files, &found.waiting), (vec!["fresh".into(), "ended".into()], &vec![ended, known], &vec![cut_off.clone()]));
+        // Nor does it come by a request in the same run, but with the next start.
+        found.files.iter().for_each(|f| forget(f));
+        assert!(find(&folder.0, Some(&found.waiting), vec![]).kept.is_none());
+        let next = find(&folder.0, None, vec![]);
+        assert_eq!((titles(&next), next.files), (vec!["cut off".to_string()], vec![cut_off]));
+    }
+
+    #[test]
+    fn a_pane_whose_program_nobody_answers_for_gets_no_other() {
+        let was = |shell| SavedNode::Pane(Was { shell, ..Was::default() });
+        let tab = |shell| SavedTab { root: was(shell), floats: vec![], recent: vec![], zoomed: false, name: None, names: vec![] };
+        let window = |shells: &[Option<u64>]| SavedWindow { tabs: shells.iter().copied().map(tab).collect(), recent: vec![] };
+        let look = |size| Look { size: Some((size, size)), ..Look::default() };
+        let all = Kept { ended: None, session: SavedSession { windows: vec![window(&[Some(1)]), window(&[Some(2), Some(3), None])] }, looks: vec![look(1.0), look(2.0)] };
+        assert_eq!(all.clone().only_with(&[1, 2, 3]), all);
+        let some = all.only_with(&[3]);
+        assert_eq!((some.shells(), some.panes(), some.looks), (vec![3], 2, vec![look(2.0)]));
+    }
+
+    #[test]
     fn a_window_that_filled_the_screen_goes_back_to_the_size_before() {
         let free = Look { size: Some((800.0, 600.0)), place: Some((30, 40)), text_size: Some(20.0), ..Look::default() };
         let full = Look { maximized: true, ..Look::default() };
@@ -1177,7 +1342,7 @@ mod tests {
         assert!(old.exists());
         open();
         put(&mut keeper, &with("a"));
-        let own = keeper.own().unwrap();
+        let own = keeper.own().unwrap().unwrap();
         assert!(own.exists() && !old.exists());
         assert_eq!(std::fs::read(texts::folder(&own).join("7.text")).unwrap(), b"seven");
         // The same once it has a file of its own, and with nothing new to write after that.
@@ -1196,6 +1361,50 @@ mod tests {
         assert!(keeper.write(&with("c"), Vec::new()).unwrap());
         keeper.writing.failed();
         keeper.end(Some(with("d"))).unwrap();
+    }
+
+    #[test]
+    fn what_was_taken_away_while_the_app_ran_is_not_written_again() {
+        for has_written in [false, true] {
+            let folder = Folder::new(&format!("removed-{has_written}"));
+            let state = folder.0.join("state");
+            let mut keeper = Keeper::new(state.join("open"));
+            assert!(state.is_dir(), "a first start has nowhere to write");
+            if has_written {
+                keeper.texts.fresh = vec![("7.text".into(), b"seven".to_vec())];
+                put(&mut keeper, &kept(&["a"]));
+                assert!(state.join("open").is_dir());
+            }
+            std::fs::remove_dir_all(&state).unwrap();
+            keeper.texts.fresh = vec![("8.text".into(), b"eight".to_vec())];
+            keeper.write(&kept(&["b"]), Vec::new()).unwrap();
+            keeper.writing.done();
+            // Nor does it wake the app again and again to try.
+            assert_eq!((state.exists(), keeper.due()), (false, None), "written before: {has_written}");
+            keeper.end(Some(kept(&["c"]))).unwrap();
+            assert!(!state.exists(), "the end wrote it, written before: {has_written}");
+        }
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_made_at_the_start_is_told_once_and_made_when_it_can_be() {
+        let folder = Folder::new("late");
+        let state = folder.0.join("state");
+        std::fs::write(&state, "").unwrap();
+        let mut keeper = Keeper::new(state.join("open"));
+        assert!(keeper.write(&kept(&["a"]), Vec::new()).is_err());
+        assert!(keeper.due().is_some(), "it is not tried again");
+        assert!(!keeper.write(&kept(&["a"]), Vec::new()).unwrap(), "it is told twice");
+        std::fs::remove_file(&state).unwrap();
+        put(&mut keeper, &kept(&["a"]));
+        assert!(keeper.own().unwrap().unwrap().exists());
+        // Once it was there it is not made again, however often something changes.
+        std::fs::remove_dir_all(&state).unwrap();
+        for title in ["b", "c", "d"] {
+            keeper.write(&kept(&[title]), Vec::new()).unwrap();
+            keeper.writing.done();
+        }
+        assert!(!state.exists() && !keeper.writing.fails(), "that is told as a failure");
     }
 
     #[test]
@@ -1256,7 +1465,7 @@ mod tests {
         };
         // Whatever path stands there, it is looked for beside its own file only.
         put(&mut first, &with(Some("../elsewhere/7.text")));
-        let own = first.own().unwrap();
+        let own = first.own().unwrap().unwrap();
         let names = |file: &Path| std::fs::read_dir(texts::folder(file)).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>();
         assert!(names(&own).is_empty(), "a file that nothing speaks of was left");
 
@@ -1268,7 +1477,7 @@ mod tests {
         let text = found.kept.unwrap().texts().remove(0);
         assert_eq!(text, texts::folder(&own).join("7.text"));
         let mut second = Keeper::new(folder.0.clone());
-        let next = second.own().unwrap();
+        let next = second.own().unwrap().unwrap();
         let taken = second.texts.take(&text, &next, ContentId(1)).unwrap();
         assert_eq!(second.texts.of(ContentId(1)), Some("1.text".into()));
         let shown = texts::read(Some(&taken));
@@ -1303,8 +1512,10 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_command_is_typed_as_one_would() {
-        let words = |w: &[&str]| typed(&w.iter().map(|w| w.to_string()).collect::<Vec<_>>());
-        assert_eq!(words(&["vim", "src/a.rs", "it's $HOME", ""]), r"vim src/a.rs 'it'\''s $HOME' ''");
+        let words = |w: &[&str], shell| typed(&w.iter().map(|w| w.to_string()).collect::<Vec<_>>(), shell);
+        assert_eq!(words(&["vim", "src/a.rs", "it's $HOME", ""], Shell::Ansi).as_deref(), Some(r"vim src/a.rs 'it'\''s $HOME' ''"));
+        assert_eq!(words(&["vim", "it's"], Shell::Fish).as_deref(), Some(r"vim 'it\'s'"));
+        assert_eq!(words(&["vim", "a\u{202e}b"], Shell::Ansi), None);
     }
 
     /// What versions up to 0.9.1 knew of a tab and a pane, and how strict they were with each.

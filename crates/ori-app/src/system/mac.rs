@@ -2,6 +2,7 @@
 
 mod board;
 mod composing;
+mod defaults;
 mod dropdown;
 mod font;
 mod frame;
@@ -14,8 +15,11 @@ mod play;
 mod secure;
 mod services;
 mod shared;
+mod sshlink;
 
 pub use board::Board;
+pub use defaults::{Handed, USUAL, handed, in_place, open_with, openers, was_handed};
+pub use sshlink::read as ssh_link;
 pub use composing::{left_over, was_given};
 pub use gift::Gift;
 pub use dropdown::{Hung, beginning, hung, list};
@@ -31,10 +35,9 @@ pub use super::without::{Adapter, Carrier, READERS_ASK, SHOWN_AT_ONCE, SurfaceId
 pub use super::unix::{Folder, containers, drawable, free, is_local, is_minimized, keep_private, leave, let_through, permissions, read_same, settle_file, shells, silence};
 
 use super::{Area, without};
-use crate::app::Signal;
+use crate::system::Tell;
 use crate::buttons::Controls;
-use crate::chrome::Buttons;
-use crate::opening;
+use crate::system::Buttons;
 use anyhow::Result;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -47,7 +50,7 @@ use ori_render::quad::{Rect, Rgba};
 use std::path::Path;
 use std::sync::Arc;
 use winit::dpi::PhysicalPosition;
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowLevel};
 
@@ -64,8 +67,8 @@ pub const FINGERS_STOP: bool = false;
 pub const DRAWS_ANYWHERE: bool = false;
 
 /// The system starts what is to be hidden like all else, and hides it.
-pub fn asked_for() -> crate::workspace::Shown {
-    crate::workspace::Shown::default()
+pub fn asked_for() -> crate::system::Shown {
+    crate::system::Shown::default()
 }
 
 /// Shows a window for the first time.
@@ -84,7 +87,7 @@ pub const FILLS_LATER: bool = true;
 pub struct Desktop;
 
 impl Desktop {
-    pub fn watch(proxy: &EventLoopProxy<Signal>) -> Self {
+    pub fn watch(proxy: &Tell) -> Self {
         frame::watch_shade(proxy);
         frame::watch_quitting(proxy);
         services::offer(proxy);
@@ -105,7 +108,7 @@ impl Desktop {
 pub struct Native(Option<frame::Frame>);
 
 impl Native {
-    pub fn new(window: &Window, id: WindowId, proxy: &EventLoopProxy<Signal>, ground: Rgba) -> Self {
+    pub fn new(window: &Window, id: WindowId, proxy: &Tell, ground: Rgba) -> Self {
         Self(frame::Frame::new(window, id, proxy, ground))
     }
 
@@ -220,13 +223,13 @@ impl Pointer {
     }
 }
 
-pub fn hand_over(what: &str, _: opening::Token, failed: impl FnOnce(String) + Send + 'static) -> Result<()> {
-    opening::start(vec!["/usr/bin/open".into(), what.into()], None, failed)
+pub fn hand_over(what: &str, _: crate::system::Token, failed: impl FnOnce(String) + Send + 'static) -> Result<()> {
+    crate::system::set_off(vec!["/usr/bin/open".into(), what.into()], None, failed)
 }
 
 /// Many programs are folders, and opening one starts it, so what is found is only shown.
-pub fn reveal(path: &Path, _: bool, _: opening::Token, failed: impl FnOnce(String) + Send + 'static) -> Result<()> {
-    opening::start(vec!["/usr/bin/open".into(), "-R".into(), path.display().to_string()], None, failed)
+pub fn reveal(path: &Path, _: bool, _: crate::system::Token, failed: impl FnOnce(String) + Send + 'static) -> Result<()> {
+    crate::system::set_off(vec!["/usr/bin/open".into(), "-R".into(), path.display().to_string()], None, failed)
 }
 
 /// What tells this computer from others, as programs know it.
@@ -244,5 +247,5 @@ pub fn machine() -> Option<String> {
 
 /// Where the person keeps files that came from elsewhere.
 pub fn downloads() -> Option<std::path::PathBuf> {
-    crate::settings::home().map(|home| home.join("Downloads"))
+    crate::system::home().map(|home| home.join("Downloads"))
 }

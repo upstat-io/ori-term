@@ -35,7 +35,7 @@ const ALLOWED_IF: [&str; 3] = ["XDG_CONFIG_", "XDG_DATA_", "FONTCONFIG_"];
 /// None if there is no good answer, and else what was found, which may be nothing.
 pub fn look(kind: Option<Font>, families: &[String], (weight, bold): (f32, f32)) -> Option<Option<Found>> {
     // The very file that runs here, also when an update has put another in its place.
-    let mut command = Command::new("/proc/self/exe");
+    let mut command = ori_pty::program("/proc/self/exe");
     let word = KINDS.iter().find(|k| k.1 == kind)?.0;
     command.args([WORD, word, &weight.to_string(), &bold.to_string()]).args(families);
     heard(kind, &answer(bare(command, std::env::vars_os()), LONGEST)?)
@@ -80,7 +80,6 @@ fn heard(kind: Option<Font>, text: &str) -> Option<Option<Found>> {
 fn bare(mut command: Command, variables: impl Iterator<Item = (OsString, OsString)>) -> Command {
     let allowed = |name: &str| ALLOWED.contains(&name) || ALLOWED_IF.iter().any(|a| name.starts_with(a));
     command.env_clear().envs(variables.filter(|(name, _)| name.to_str().is_some_and(allowed))).current_dir("/");
-    ori_pty::as_before(&mut command);
     let ours = std::process::id();
     let begin = move || {
         // SAFETY: these take numbers and need neither memory nor a lock. The files are closed as

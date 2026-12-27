@@ -215,8 +215,15 @@ fn sweep(folder: &Path, open: impl Fn(&Path) -> bool) {
 impl Edited {
     /// A new file, which nobody else can read.
     fn make(&mut self, folder: &Path) -> io::Result<(PathBuf, File)> {
-        folder.parent().map_or(Ok(()), ori_api::private)?;
-        ori_api::private(folder)?;
+        if cfg!(windows) {
+            // It lies where the app keeps things, which nobody makes again.
+            if !ori_config::file::folder(folder)? {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+        } else {
+            folder.parent().map_or(Ok(()), ori_api::private)?;
+            ori_api::private(folder)?;
+        }
         let own = std::process::id().to_string();
         if self.held.is_none() {
             self.held = Some(locked(&lock(folder, &own))?);
@@ -399,7 +406,8 @@ mod tests {
     impl Folder {
         fn new(name: &str) -> Self {
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/test").join(format!("scrolledit-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&path).unwrap();
+            // Elsewhere the one above is made with it, for the person alone.
+            std::fs::create_dir_all(if cfg!(windows) { path.join("own") } else { path.clone() }).unwrap();
             Self(path.join("own/scrollback"))
         }
     }
@@ -489,6 +497,15 @@ mod tests {
         // Nor is a folder used that is open to others.
         std::fs::set_permissions(&folder.0, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(edited.make(&folder.0).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_was_taken_away_is_not_made_again() {
+        let folder = Folder::new("removed");
+        let state = folder.0.parent().unwrap();
+        std::fs::remove_dir_all(state).unwrap();
+        assert!(Edited::default().make(&folder.0).is_err() && !state.exists());
     }
 
     #[test]

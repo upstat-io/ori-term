@@ -1,7 +1,7 @@
 //! What a plugin keeps from one start of the app to the next: named values in a file of
 //! its own. It is read and written on the plugin's thread, so nobody else waits.
 
-use ori_config::file::{How, replace};
+use ori_config::file::{How, folder, replace};
 use ori_core::Values;
 use serde_json::Value;
 use std::io::ErrorKind;
@@ -10,12 +10,15 @@ use std::path::{Path, PathBuf};
 /// More belongs in files, which need a right.
 const MOST: usize = 1 << 20;
 
-/// The file, which may not be there yet, or none if nothing can be kept.
-pub struct Storage(pub Option<PathBuf>);
+pub struct Storage {
+    /// It may not be there yet, and there is none if nothing can be kept.
+    pub file: Option<PathBuf>,
+    pub own: super::Own,
+}
 
 impl Storage {
     fn path(&self) -> Result<&Path, String> {
-        self.0.as_deref().ok_or("The plugin has no folder to store data. Check that the app data folder exists and is writable.".into())
+        self.file.as_deref().ok_or("The plugin has no folder to store data. Check that the app data folder exists and is writable.".into())
     }
 
     /// All of it, read anew each time: another window's app may have changed it.
@@ -41,7 +44,12 @@ impl Storage {
         if text.len() > MOST {
             return Err(format!("The plugin cannot store more than {MOST} bytes of data. Reduce the data size and try again."));
         }
-        let folder = path.parent().map_or(Ok(()), std::fs::create_dir_all);
-        folder.and_then(|()| replace(path, &text, How::default())).map_err(|e| format!("{}: {e}", path.display()))
+        // What takes its place may have written since.
+        super::there(&self.own)?;
+        match path.parent().map_or(Ok(true), folder) {
+            // All that the app keeps was taken away, and the plugin can do nothing about it.
+            Ok(false) => Ok(()),
+            there => there.and_then(|_| replace(path, &text, How::default())).map_err(|e| format!("{}: {e}", path.display())),
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! The font that Windows has for messages, which a person can set to another.
 
-use crate::fonts::found::Wish;
+use crate::system::Wish;
 use std::path::PathBuf;
 use windows_sys::Win32::UI::WindowsAndMessaging::{NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW};
 

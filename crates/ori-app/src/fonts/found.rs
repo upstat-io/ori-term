@@ -2,19 +2,12 @@
 //! without looking for any. It is a memory and no setting: without it, or if a font is another
 //! by now, they are looked for again.
 
+pub use crate::system::Wish;
 use ori_config::file::{How, replace};
 use ori_render::ori_font::Found;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-
-/// A font as a desktop names it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Wish {
-    pub family: String,
-    /// From 1 to 1000, where 400 is regular.
-    pub weight: f32,
-}
 
 /// When each folder of fonts, and each place where one is preferred to others, was last changed:
 /// if any was, the fonts may be others than before.
@@ -79,15 +72,15 @@ pub(super) fn parse(text: &str, name: &str) -> Option<Known> {
     Some(Known { wish, weights, found: Found { family: family.into(), files } })
 }
 
-/// Keeps them all. A full disk costs the next start a search and is no problem to tell.
+/// Keeps them all, if the folder is there. A full disk costs the next start a search and is no
+/// problem to tell.
 pub fn write(path: &Path, installed: &str, fonts: &[Option<Known>]) {
     let mut text = format!("installed\t{installed}\n");
     for (name, known) in NAMES.into_iter().zip(fonts) {
         let lines = known.as_ref().and_then(|k| lines(name, k));
         text.push_str(&lines.unwrap_or_default());
     }
-    let folder = path.parent().map_or(Ok(()), std::fs::create_dir_all);
-    let _ = folder.and_then(|()| replace(path, text.as_bytes(), How::default()));
+    let _ = replace(path, text.as_bytes(), How::default());
 }
 
 pub(super) fn lines(name: &str, known: &Known) -> Option<String> {
@@ -143,6 +136,9 @@ mod tests {
         let memory = folder.0.join("state/fonts");
         assert_eq!(read(&memory, "1"), (false, [None, None]));
         let both = [folder.font("Some Mono", ""), folder.font("Some Sans", "Some Sans")];
+        write(&memory, "1", &both);
+        assert!(!folder.0.join("state").exists(), "what was taken away is back");
+        std::fs::create_dir(folder.0.join("state")).unwrap();
         write(&memory, "1", &both);
         assert_eq!(read(&memory, "1"), (true, both.clone()));
         assert_eq!(read(&memory, "2"), (false, both.clone()), "they are in use until others are found");

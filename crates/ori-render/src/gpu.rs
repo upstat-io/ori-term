@@ -56,8 +56,17 @@ impl Gpu {
     /// A device that can present to `surface`, if one is given. `failed` is told
     /// once, on any thread, when it can be used no longer.
     pub fn new(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, failed: impl Fn() + Send + Sync + 'static) -> Result<Self, Error> {
+        Self::on(Self::adapter(instance, surface)?, failed)
+    }
+
+    /// The driver that [`Self::new`] takes, for one who looks at it first.
+    pub fn adapter(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<wgpu::Adapter, Error> {
         let options = wgpu::RequestAdapterOptions { compatible_surface: surface, ..Default::default() };
-        let adapter = pollster::block_on(instance.request_adapter(&options))?;
+        Ok(pollster::block_on(instance.request_adapter(&options))?)
+    }
+
+    /// The same as [`Self::new`] with that driver.
+    pub fn on(adapter: wgpu::Adapter, failed: impl Fn() + Send + Sync + 'static) -> Result<Self, Error> {
         let mut wanted = adapter.features() & wgpu::Features::DUAL_SOURCE_BLENDING;
         let subpixel = !wanted.is_empty();
         if cfg!(target_os = "macos") {

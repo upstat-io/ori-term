@@ -2,11 +2,12 @@
 //! whatever was in the buffer.
 
 use ori_render::folds::Folds;
-use ori_render::quad::{Quad, Rect};
+use ori_render::quad::{Fill, Quad, Rect};
 use ori_render::screen::{Cursor, CursorLook, Mark, Screen, View};
 use ori_render::software::{self, Bands, Past};
 use ori_render::text::{Text, TextOptions};
 use ori_vt::Terminal;
+use ori_vt::graphics::Frame;
 use ori_vt::grid::Size;
 
 const COLUMNS: usize = 30;
@@ -232,6 +233,57 @@ fn random_edits_scrolls_and_sizes_are_drawn_in_buffers_of_any_age() {
             desk.show(&what.join(", "), &mut scene, random.below(5));
             if desk.buffers.len() > 5 {
                 desk.buffers.remove(0);
+            }
+        }
+    }
+}
+
+/// Each kind of fill has a loop of its own. All of them follow the one rule that is written out
+/// here for a single pixel, whatever is in the sheets.
+#[test]
+fn every_kind_of_fill_puts_each_pixel_over_what_is_there() {
+    let mut scene = Scene::new();
+    scene.size = (90, 40);
+    let texels: Vec<u8> = (0..64 * 40 * 4u32).map(|i| (i * 37 % 256) as u8).collect();
+    let (masks, colors) = scene.text.atlases();
+    let mask = masks.insert(64, 40, &texels[..64 * 40], true).unwrap();
+    let color = colors.insert(64, 40, &texels, true).unwrap();
+    let held = scene.text.pictures_mut().sheet(&Frame::new(texels), (64, 40));
+    let id = held[0].1.id.to_le_bytes();
+    let ground = [40, 90, 200, 255];
+    let under = Quad::solid(Rect { x: 0, y: 0, width: 90, height: 40 }, ground);
+    let place = Rect { x: 13, y: 5, width: 60, height: 30 };
+    let (masks, colors) = scene.text.sheets();
+    for (fill, at) in [(Fill::Solid, (0, 0)), (Fill::Mask, mask), (Fill::Subpixel, color), (Fill::Image, color), (Fill::Picture, (0, 0))] {
+        // Not from the corner, so that a wrong start is seen.
+        let (left, top) = (at.0 + 2, at.1 + 1);
+        for alpha in [255, 130, 1, 0] {
+            let pixels = scene.whole(&[under, Quad::textured(place, (left, top), fill, [250, 120, 3, alpha], id)]);
+            for (i, pixel) in pixels.iter().enumerate() {
+                let (x, y) = ((i % 90) as i32 - place.x, (i / 90) as i32 - place.y);
+                let inside = (0..place.width).contains(&x) && (0..place.height).contains(&y);
+                let (u, v) = (x.max(0) as usize + left as usize, y.max(0) as usize + top as usize);
+                let four = |at: &[u8]| *at.first_chunk::<4>().unwrap();
+                let ([r, g, b], shares) = match fill {
+                    _ if !inside => ([0; 3], [0; 3]),
+                    Fill::Solid => ([250, 120, 3], [255; 3]),
+                    Fill::Mask => ([250, 120, 3], [masks.at(u, v)[0]; 3]),
+                    Fill::Subpixel => ([250, 120, 3], [0, 1, 2].map(|i| colors.at(u, v)[i])),
+                    Fill::Image | Fill::Picture => {
+                        let picture = &held[0].1;
+                        let [r, g, b, a] = if fill == Fill::Image { four(colors.at(u, v)) } else { four(&picture.pixels[picture.at(u as u32, v as u32)..]) };
+                        ([r, g, b], [a; 3])
+                    }
+                };
+                let over = |own: u8, under: u8, share: u8| {
+                    let share = (share as u32 * alpha as u32 + 127) / 255;
+                    (own as u32 * share + under as u32 * (255 - share) + 127) / 255
+                };
+                let wanted = over(r, ground[0], shares[0]) << 16 | over(g, ground[1], shares[1]) << 8 | over(b, ground[2], shares[2]);
+                assert_eq!(*pixel, wanted, "{fill:?} with {alpha} at {x} {y}");
+            }
+            if alpha == 255 {
+                assert!(pixels.iter().any(|p| *p != pixels[0]), "{fill:?}: nothing is there to be seen");
             }
         }
     }

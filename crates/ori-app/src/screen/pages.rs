@@ -51,6 +51,13 @@ pub fn headings(setting: &Setting) -> (&str, &str) {
     (known.name, known.groups.iter().find(|g| g.0.eq_ignore_ascii_case(group)).map_or(group, |g| g.1))
 }
 
+/// What a setting is called where its group does not stand over it. Its title is short, as
+/// "Light" is, and says little without the group.
+pub fn alone(setting: &Setting) -> String {
+    let (group, title) = (headings(setting).1, &setting.title);
+    if group.is_empty() || same(title).contains(&same(group)) { title.clone() } else { format!("{group}: {title}") }
+}
+
 /// On which systems a setting does something, if it does nothing on this one.
 pub fn elsewhere(setting: &Setting) -> Option<String> {
     let names: Vec<_> = setting.systems.iter().map(|s| s.name()).collect();
@@ -86,32 +93,54 @@ pub fn listed(entries: &[Entry], profile: bool, kept: Vec<String>) -> Vec<Listed
 }
 
 /// Half of the world writes some words otherwise, plugins too.
-fn same(text: &str) -> String {
+pub fn same(text: &str) -> String {
     text.to_lowercase().replace("colou", "colo").replace("centre", "center").replace("imise", "imize")
 }
 
-/// How far down a setting stands among what was searched for: nowhere if a word is not in
-/// it, and first if all are in its title.
-pub fn place(setting: &Setting, words: &[String]) -> Option<usize> {
-    let options = setting.options.iter().map(|o| o.title.as_str()).collect::<Vec<_>>().join(" ");
-    let (page, group) = headings(setting);
-    let texts = [setting.title.clone(), format!("{} {}", setting.id, setting.also), format!("{page} {group} {options}"), setting.about()].map(|t| same(&t));
-    words.iter().map(|w| same(w)).map(|w| texts.iter().position(|t| t.contains(&w))).sum()
+/// The texts of a setting as they are searched, what counts most first. To make them takes far
+/// longer than to look through them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Folded([String; 4]);
+
+impl Folded {
+    /// Whether two settings have the same texts here.
+    pub fn is_shared(a: &Setting, b: &Setting) -> bool {
+        let short = a.id == b.id && a.title == b.title && a.also == b.also && a.page == b.page;
+        short && a.help == b.help && a.docs == b.docs && a.options == b.options
+    }
+
+    pub fn of(setting: &Setting) -> Self {
+        let options = setting.options.iter().map(|o| o.title.as_str()).collect::<Vec<_>>().join(" ");
+        let (page, group) = headings(setting);
+        Self([setting.title.clone(), format!("{} {}", setting.id, setting.also), format!("{page} {group} {options}"), setting.about()].map(|t| same(&t)))
+    }
+
+    /// How far down a setting stands among what was searched for: nowhere if a word is not in
+    /// it, and first if all are in its title. The words have to be the [`same`] too.
+    pub fn place(&self, words: &[String]) -> Option<usize> {
+        words.iter().map(|w| self.0.iter().position(|t| t.contains(w))).sum()
+    }
+
+    /// Whether a word stands where it is on show, and not only in the long texts.
+    fn shows(&self, word: &str) -> bool {
+        self.0[..3].iter().any(|t| t.contains(word))
+    }
 }
 
 /// The most characters of a phrase that tells why a setting was found.
 const PHRASE: usize = 60;
 
 /// Where a setting has a word that nothing shown of it has: the phrase around that word in
-/// its long texts. Without it nobody could tell why the search found it.
-pub fn why(entry: &Entry, words: &[String]) -> Option<String> {
+/// its long texts. Without it nobody could tell why the search found it. The words have to be
+/// the [`same`].
+pub fn why(entry: &Entry, folded: &Folded, words: &[String]) -> Option<String> {
     let setting = &entry.setting;
-    let (page, group) = headings(setting);
-    let names = setting.options.iter().map(|o| o.title.as_str()).collect::<Vec<_>>().join(" ");
-    let seen = same(&format!("{} {} {} {page} {group} {names} {}", setting.title, setting.id, setting.also, told(entry)));
-    let word = words.iter().map(|w| same(w)).find(|w| !seen.contains(w))?;
+    let mut hidden = words.iter().filter(|w| !folded.shows(w)).peekable();
+    hidden.peek()?;
+    let told = same(&told(entry));
+    let word = hidden.find(|w| !told.contains(*w))?;
     let texts = std::iter::once(&setting.docs).chain(setting.options.iter().map(|o| &o.docs));
-    texts.flat_map(|t| t.split_inclusive(". ")).find(|s| same(s).contains(&word)).map(|s| around(s.trim(), &word))
+    texts.flat_map(|t| t.split_inclusive(". ")).find(|s| same(s).contains(word)).map(|s| around(s.trim(), word))
 }
 
 /// As much of a sentence around a word as is read at a glance.

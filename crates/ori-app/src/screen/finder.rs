@@ -3,7 +3,7 @@
 
 use super::keys::{Row, plain};
 use super::look::{HIGH, NARROW, Pen, SMALL, border, middle};
-use super::{Awaited, Part, Screen, Spot};
+use super::{Awaited, Part, Screen, Spot, pages};
 use crate::chrome::Area;
 use crate::keys::Chord;
 use ori_ui::{Field, Icon, Length, Ruler, View};
@@ -64,12 +64,11 @@ impl Screen {
     }
 
     /// What this key does if the desktop hands it to us, where it is a setting and no shortcut.
-    pub(super) fn taken(&self, key: Chord) -> Option<&str> {
+    pub(super) fn taken(&self, key: Chord) -> Option<String> {
         let entry = self.facts.entries.iter().find(|e| e.setting.id == "dropdown.key")?;
         entry.value.as_str().filter(|v| plain(v) == key.written())?;
-        // The setting is only called what it is on its own page, which says nothing here.
-        let does = self.facts.keys.iter().find(|r| r.id == "dropdown.toggle").map(|r| &r.title);
-        Some(does.unwrap_or(&entry.setting.title))
+        let does = self.facts.keys.iter().find(|r| r.id == "dropdown.toggle").map(|r| r.title.clone());
+        Some(does.unwrap_or_else(|| pages::alone(&entry.setting)))
     }
 
     /// What is said between the search and the list, if anything has to be.

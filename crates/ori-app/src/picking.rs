@@ -100,6 +100,8 @@ fn found(terminal: &Terminal, runs: &[Range<u64>], addresses: Option<&Regex>, ow
     let mut all: Vec<Found> = Vec::new();
     let shows = |place: &Match| runs.iter().any(|r| place.start.line < r.end && place.end.line >= r.start);
     let mut done = 0;
+    // The last link that a program marked, which can go on over many lines.
+    let mut over: Option<Match> = None;
     for line in runs.iter().cloned().flatten() {
         // A line that takes several rows is read once.
         if line < done {
@@ -111,16 +113,21 @@ fn found(terminal: &Terminal, runs: &[Range<u64>], addresses: Option<&Regex>, ow
         let mut here: Vec<Found> = Vec::new();
         let mut row = line;
         while row < done {
-            let cells = grid.line(row).map_or(0, |r| r.len());
+            let shown = grid.line(row);
+            let cells = shown.as_ref().map_or(0, |r| r.len());
             let mut column = 0;
             while column < cells {
-                let Some(link) = links::marked(grid, Place { line: row, column }) else {
+                if let Some(end) = over.map(|o| o.end).filter(|end| Place { line: row, column } < *end) {
+                    column = if end.line > row { cells } else { end.column };
+                    continue;
+                }
+                let is_marked = shown.as_ref().and_then(|r| r.extra(column)).is_some_and(|e| e.link.is_some());
+                let Some(link) = is_marked.then(|| links::marked(grid, Place { line: row, column })).flatten() else {
                     column += 1;
                     continue;
                 };
-                column = if link.place.end.line > row { cells } else { link.place.end.column };
-                if !here.iter().any(|f| f.place == link.place) {
-                    let Target::Address(address) = &link.target else { continue };
+                over = Some(link.place);
+                if let Target::Address(address) = &link.target {
                     here.push(Found { kind: "link".into(), text: address.clone(), place: link.place, target: Some(link.target) });
                 }
             }
@@ -128,7 +135,7 @@ fn found(terminal: &Terminal, runs: &[Range<u64>], addresses: Option<&Regex>, ow
         }
         let add = |kind: &str, bytes: Range<usize>, target: Option<Target>, here: &mut Vec<Found>| {
             let place = text.span(grid, bytes.clone());
-            let free = here.iter().all(|f| place.end <= f.place.start || f.place.end <= place.start);
+            let free = here.iter().map(|f| f.place).chain(over).all(|f| place.end <= f.start || f.end <= place.start);
             if free && !bytes.is_empty() && shows(&place) {
                 here.push(Found { kind: kind.into(), text: text.all[bytes].into(), place, target });
             }
@@ -273,7 +280,7 @@ impl App {
         let addresses = self.links.addresses(&self.settings.now.links.kinds);
         let pane = &mut self.console(at, &Values::new())?.pane;
         let found = pane.with(|t| found(t, &pane.folds(t).runs(pane.first_line(t), t.grid().size().rows as u64), addresses.as_ref(), &own));
-        let Some(picking) = Picking::new(does, found, &letters) else { bail!("No links, paths, or words were found on screen for jump labels") };
+        let Some(picking) = Picking::new(does, found, &letters) else { bail!("The screen shows no links, file names, IP addresses, or other items that get a jump label") };
         pane.start_picking(picking);
         self.heed_keys(does != Does::Insert);
         self.windows[at].refresh();
@@ -339,6 +346,8 @@ mod tests {
         // One cut by the width is whole; what a program marked is where it leads.
         assert_eq!(all(10, "see src/a/long/way.rs now", &[]), is(&[("path", "src/a/long/way.rs")]));
         assert_eq!(all(40, "\x1b]8;;https://b.example\x1b\\src/a.rs\x1b]8;;\x1b\\", &[]), is(&[("link", "https://b.example")]));
+        // One over several lines is one, and no word of it is anything else.
+        assert_eq!(all(6, "\x1b]8;;https://b.example\x1b\\a/b/cd\r\ne/f/gh\x1b]8;;\x1b\\ /usr", &[]), is(&[("link", "https://b.example"), ("path", "/usr")]));
         // The person's own come first, and may name a part.
         assert_eq!(all(60, "JIRA-123 id=a/b", &[("ticket", r"[A-Z]+-\d+"), ("id", r"id=(\S+)")]), is(&[("ticket", "JIRA-123"), ("id", "a/b")]));
     }

@@ -186,7 +186,7 @@ fn table() -> Vec<Row> {
         ("shift+page_down".into(), "view.scroll_pages", json!({ "pages": 1 }), When::Always),
         ("shift+home".into(), "view.scroll_top", json!({}), When::Always),
         ("shift+end".into(), "view.scroll_bottom", json!({}), When::Always),
-        (PROMPT[0].into(), "prompt.go", json!({}), When::Always),
+        (PROMPT[0].into(), "prompt.go", json!({ "by": -1 }), When::Always),
         (PROMPT[1].into(), "prompt.go", json!({ "by": 1 }), When::Always),
         (PROMPT[2].into(), "prompt.copy", json!({}), When::Always),
         (format!("{APP}+s"), "prompt.select", json!({}), When::Always),
@@ -210,11 +210,11 @@ fn table() -> Vec<Row> {
         (format!("{APP}+w"), "pane.close", json!({}), When::Always),
         (format!("{APP}+b"), "pane.broadcast", json!({}), When::Always),
         (format!("{APP}+z"), "tab.reopen", json!({}), When::Always),
-        ("ctrl+tab".into(), "tab.go", json!({}), When::Always),
+        ("ctrl+tab".into(), "tab.go", json!({ "by": 1 }), When::Always),
         ("ctrl+shift+tab".into(), "tab.go", json!({ "by": -1 }), When::Always),
-        ("ctrl+page_down".into(), "tab.go", json!({}), When::Always),
+        ("ctrl+page_down".into(), "tab.go", json!({ "by": 1 }), When::Always),
         ("ctrl+page_up".into(), "tab.go", json!({ "by": -1 }), When::Always),
-        ("ctrl+shift+page_down".into(), "tab.move", json!({}), When::Always),
+        ("ctrl+shift+page_down".into(), "tab.move", json!({ "by": 1 }), When::Always),
         ("ctrl+shift+page_up".into(), "tab.move", json!({ "by": -1 }), When::Always),
         (format!("{APP}+o"), "pane.split", json!({ "side": "right" }), When::Always),
         (format!("{APP}+e"), "pane.split", json!({ "side": "down" }), When::Always),
@@ -231,7 +231,7 @@ fn table() -> Vec<Row> {
         for (keys, command, arguments) in [
             ("super+d", "pane.split", json!({ "side": "right" })),
             ("super+shift+d", "pane.split", json!({ "side": "down" })),
-            ("super+shift+]", "tab.go", json!({})),
+            ("super+shift+]", "tab.go", json!({ "by": 1 })),
             ("super+shift+[", "tab.go", json!({ "by": -1 })),
             ("super+ctrl+f", "window.fullscreen", json!({})),
             ("super+k", "scrollback.clear", json!({})),
@@ -354,6 +354,29 @@ mod tests {
         }
         for mut binding in bindings {
             registry.prepare(binding.command.as_ref().unwrap(), &mut binding.arguments).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_key_reads_the_same_however_its_argument_is_written() {
+        let registry = registry();
+        let own = json!({ "ctrl+tab": "tab.go", "f1": { "run": "tab.go", "by": 1 }, "f2": { "run": "tab.go", "by": -1 }, "f3": { "run": "tab.go", "by": 3 }, "f4": { "run": "view.font_size", "by": 1 }, "ctrl+page_down": false });
+        let (all, problems) = made(own, true, &[]);
+        assert_eq!(problems, Vec::<String>::new());
+        let row = |key: &str| {
+            let chord = Chord::parse(key).unwrap();
+            let with: Vec<_> = all.iter().filter(|b| b.chords == [chord]).collect();
+            // One of theirs stands in the place of ours, and is not beside it.
+            assert_eq!(with.len(), 1, "{key}");
+            with[0].command.as_ref().and_then(|c| crate::overlay::row_of(&registry, c, &with[0].arguments)).map(|r| r.0)
+        };
+        let told = ["ctrl+tab", "f1", "f2", "f3", "f4", "ctrl+page_down", "ctrl+shift+tab"].map(row);
+        assert_eq!(told.each_ref().map(Option::as_deref), [Some("Switch to next tab"), Some("Switch to next tab"), Some("Switch to previous tab"), None, Some("Increase font size"), None, Some("Switch to previous tab")]);
+        // Where a command has names for some values, ours use no other.
+        for ours in defaults() {
+            let id = ours.command.as_ref().unwrap();
+            let named = registry.command(id).unwrap().arguments.0.iter().any(|f| !f.values.is_empty());
+            assert!(!named || crate::overlay::row_of(&registry, id, &ours.arguments).is_some(), "{}", ours.keys());
         }
     }
 

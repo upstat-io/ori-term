@@ -187,6 +187,52 @@ fn which_screen_is_on_show_can_be_saved() {
     }
 }
 
+/// Each number with whether it clears the other screen, and whether it brings the cursor back.
+#[test]
+fn numbers_that_switch_screens_are_set_told_saved_and_restored_alike() {
+    for (number, clears, brings_back) in [(47, false, false), (1047, true, false), (1049, true, true)] {
+        let mut t = after("ab\x1b[2;3H");
+        let does = |t: &mut Terminal, what: &str| {
+            t.advance(format!("\x1b[?{number}{what}").as_bytes());
+            let told = [47, 1047, 1049].map(|n| state(t, Space::Dec, n));
+            assert_eq!(told, [if t.is_alternate() { 1 } else { 2 }; 3], "{number}{what}");
+            t.is_alternate()
+        };
+        assert!(!does(&mut t, "s") && does(&mut t, "h"));
+        t.advance(b"X\x1b[3;5H");
+        // One that is there already is not gone to again, and its cursor not saved.
+        assert!(does(&mut t, "h") && screen(&t)[1] == "  X");
+        assert!(!does(&mut t, "r") && screen(&t)[0] == "ab", "{number}");
+        let place = (t.cursor().row, t.cursor().column);
+        assert_eq!(place, if brings_back { (1, 2) } else { (2, 4) }, "{number}");
+        t.advance(b"\x1b[H");
+        assert!(!does(&mut t, "l") && (t.cursor().row, t.cursor().column) == (0, 0), "{number}");
+        t.advance(b"\x1b[?47h");
+        assert_eq!(screen(&t)[1].is_empty(), clears, "{number}");
+        assert!(does(&mut t, "s") && !does(&mut t, "l") && does(&mut t, "r"));
+        // Where nothing is to be restored nothing is touched, on the status line neither.
+        let page = screen(&after(&format!("e\x1b[?{number}r\u{301}")))[0].clone();
+        let t = after(&format!("\x1b[2$~\x1b[1$}}e\x1b[?{number}r\u{301}"));
+        assert_eq!(t.status_line().unwrap().row(0).text(0..usize::MAX), page, "{number}");
+    }
+}
+
+/// Neither is one of the modes that are saved.
+#[test]
+fn the_cursor_and_what_the_view_follows_are_set_and_told_but_not_saved() {
+    let mut t = after("\x1b[2;3H\x1b[?1048h\x1b[?1048s\x1b[H\x1b[?1048r");
+    assert_eq!((t.cursor().row, t.cursor().column), (0, 0));
+    t.advance(b"\x1b[?1046l\x1b[?1048l");
+    assert_eq!((t.cursor().row, t.cursor().column), (1, 2));
+    let mut t = after("");
+    for (sent, told) in [("", 1), ("\x1b[?64l", 2), ("\x1b[?64s\x1b[?64h", 1), ("\x1b[?64r", 1)] {
+        t.advance(sent.as_bytes());
+        assert_eq!(state(&mut t, Space::Dec, 64), told, "{sent:?}");
+    }
+    // The same numbers without a mark are others.
+    assert!([47, 64, 1047, 1048, 1049].iter().all(|n| state(&mut t, Space::Ansi, *n) == 0));
+}
+
 #[test]
 fn whether_the_cursor_was_saved_is_told() {
     let mut t = after("");

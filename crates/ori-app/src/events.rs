@@ -13,15 +13,15 @@ use std::time::Instant;
 pub const COMMAND_FINISHED: &str = "pane.command_finished";
 pub const DOING: &str = "pane.doing";
 
-fn id(schema: Schema, name: &str) -> Schema {
-    schema.required(name, Kind::Integer { min: 0, max: i64::MAX }, "")
+fn id(schema: Schema, name: &str, help: &str) -> Schema {
+    schema.required(name, Kind::Integer { min: 0, max: i64::MAX }, help)
 }
 
 /// Every event with its payload, which begins with where it happened.
 pub fn declared() -> Vec<Event> {
-    let window = || id(Schema::default(), "window");
-    let tab = || id(window(), "tab");
-    let pane = || id(tab(), "pane");
+    let window = || id(Schema::default(), "window", "Unique ID of the window.");
+    let tab = || id(window(), "tab", "Unique ID of the tab.");
+    let pane = || id(tab(), "pane", "Unique ID of the pane.");
     let text = |s: Schema, name: &str, help: &str| s.required(name, Kind::Text, help);
     let event = |id: &str, help: &str, payload| Event { id: id.into(), help: help.into(), payload };
     vec![
@@ -34,34 +34,34 @@ pub fn declared() -> Vec<Event> {
             "tab.renamed",
             "Sent when a tab's name is set or removed.",
             tab()
-                .required("name", Kind::Text.optional(), "Custom name. Null when the title comes from programs again.")
+                .required("name", Kind::Text.optional(), "Custom tab name. No value if the tab uses the title of its program again.")
                 .required("auto", Kind::Bool, "Whether it was found automatically instead of typed by the user."),
         ),
         event("pane.opened", "Sent when a pane opens or arrives from another tab.", pane()),
         event("pane.closed", "Sent when a pane closes or moves to another tab.", pane()),
         event("pane.focused", "Sent when keyboard input moves to a different pane.", pane()),
         event("pane.selected", "Sent when a window's current tab or pane changes, even if the window is not active.", pane()),
-        event("pane.titled", "Sent when a program sets the title of its pane.", text(pane(), "title", "")),
+        event("pane.titled", "Sent when a program sets the title of its pane.", text(pane(), "title", "Title set by the program.")),
         event("pane.moved", "Sent when the shell changes its folder.", text(pane(), "directory", "New folder, as a plain location or an address starting with `file://`, depending on the shell.")),
         event(
             crate::watching::EVENT,
             "Sent when a pane's foreground program changes. Checked shortly after output.",
-            pane().required("program", Kind::Text.optional(), "Name of the running program. Null while the shell is idle."),
+            pane().required("program", Kind::Text.optional(), "Program running in the pane. No value if the shell is waiting at its prompt."),
         ),
         event(
             crate::watching::ASKED,
             "Sent when a program prints text without a line break and pauses, usually waiting for input. Sent once per question. Not sent at the prompt.",
             pane()
-                .required("text", Kind::Text.optional(), "Text of the question. Null if the plugin lacks the `screens` permission.")
-                .required("hidden", Kind::Bool.optional(), "Whether typed characters are hidden, as with passwords. Null if unknown, for example on Windows or over ssh."),
+                .required("text", Kind::Text.optional(), "What the program asks. No value if the plugin does not have the `screens` permission.")
+                .required("hidden", Kind::Bool.optional(), "True if typed text is not shown, as with passwords. No value if the app cannot tell, such as on Windows or over ssh."),
         ),
         event(
             "pane.variable_changed",
             "Sent when a named value stored with a pane is set or removed.",
-            text(pane(), "name", "").required("value", Kind::Text.optional(), "New content. Null when removed. Any program can set it, so do not trust it."),
+            text(pane(), "name", "Name of the value.").required("value", Kind::Text.optional(), "Current value of the variable. No value if it was removed. Any program can set it, so do not trust it."),
         ),
         event("pane.rang", "Sent when a program uses the bell.", pane()),
-        event("pane.notified", "Sent when a program requests a notification.", text(text(pane(), "title", ""), "body", "")),
+        event("pane.notified", "Sent when a program requests a notification.", text(text(pane(), "title", "Headline given by the program."), "body", "Body text given by the program.")),
         event(
             crate::printed::EVENT,
             "Sent when a program prints full lines. Needs the `screens` permission. The next batch waits until this one is handled. Skips full-screen programs like editors.",
@@ -75,12 +75,12 @@ pub fn declared() -> Vec<Event> {
             DOING,
             "Sent when a program reports a new status, such as busy or waiting for input. Includes the most urgent if several apply; the pane's state lists all.",
             text(pane(), "id", "Part of the program reporting, such as `tests/unit`. Empty for the whole program.")
-                .required("state", Kind::Text.optional(), "Program state: `working`, `blocked`, `done`, `error`, or `idle`. Null when the program clears it.")
+                .required("state", Kind::Text.optional(), "One of `working`, `blocked`, `done`, `error`, or `idle`. No value if the program has cleared its state.")
                 .required("kind", Kind::Text.optional(), "What the program needs when `blocked`: `question`, `permission`, or `auth` for a login.")
                 .required("progress", Kind::Integer { min: 0, max: 100 }.optional(), "Progress, from 0 to 100.")
                 .required("app", Kind::Text.optional(), "Name the program gives itself. It is not checked, so do not rely on it.")
-                .required("title", Kind::Text.optional(), "")
-                .required("message", Kind::Text.optional(), ""),
+                .required("title", Kind::Text.optional(), "Short text from the program describing the topic.")
+                .required("message", Kind::Text.optional(), "Longer text from the program for the user."),
         ),
         event("pane.contexts", "Sent when a program reports entering or leaving an environment, such as a Docker container. Details are in the pane's state.", pane()),
         event(
@@ -88,7 +88,7 @@ pub fn declared() -> Vec<Event> {
             "Sent when a command finishes. Needs shell integration.",
             pane()
                 .required("exit", Kind::Integer { min: i64::MIN, max: i64::MAX }.optional(), "Exit code of the command, if known.")
-                .required("seconds", Kind::Number { min: 0.0, max: f64::MAX }.optional(), "Duration of the command, in seconds. Null if Enter was pressed with nothing typed.")
+                .required("seconds", Kind::Number { min: 0.0, max: f64::MAX }.optional(), "Seconds the command took. No value if only Enter was pressed on an empty line.")
                 .required("command", Kind::Text.optional(), "Command text read from the screen, which may be incomplete."),
         ),
     ]

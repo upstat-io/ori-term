@@ -92,7 +92,7 @@ impl App {
         if let (Some(picker), Under::Area(Area::Row(row))) = (window.overlay.as_mut().and_then(|o| o.picker_mut()), under)
             && picker.select(row)
         {
-            window.refresh();
+            window.refresh_overlay();
             self.try_on(at);
         }
         if held.is_some() {
@@ -123,10 +123,7 @@ impl App {
         let window = &mut self.windows[at];
         // Not while something is held: a selection may end at the edge of the screen.
         window.reveal(Some((to.0 as i32, to.1 as i32)));
-        let before = std::mem::replace(&mut window.under, under);
-        if before != under && [before, under].iter().any(|u| matches!(u, Under::Area(_) | Under::Divider(_) | Under::ListEdge | Under::Handle(_) | Under::Scrollbar(_))) {
-            window.refresh();
-        }
+        let before = window.point(under);
         if self.settings.now.keyboard_follows {
             self.keyboard_follows(event_loop, at, before, from, under);
         }
@@ -398,7 +395,7 @@ impl App {
                     Area::Setting(spot) => self.click_setting(event_loop, at, spot),
                     Area::Theme(spot) => self.click_theme(at, spot),
                     Area::Piece(view, piece) => self.click_view(event_loop, at, view, piece),
-                    Area::Tab(_) | Area::Bar | Area::Panel | Area::Side(_) => {}
+                    Area::Tab(_) | Area::Bar | Area::Panel | Area::Pages | Area::Side(_) => {}
                 }
             }
             Some(Hold::List(_)) => {
@@ -465,10 +462,10 @@ impl App {
         if let Some(overlay) = &mut window.overlay {
             match &mut overlay.open {
                 Open::List(picker) => picker.scroll(rows),
-                Open::Settings(screen) => screen.wheel(rows),
+                Open::Settings(screen) => screen.wheel(rows, matches!(window.under, Under::Area(Area::Pages | Area::Setting(Spot::Page(_))))),
                 Open::Theme(making) => making.wheel(rows),
             }
-            window.refresh();
+            window.refresh_overlay();
             return self.try_on(at);
         }
         if let Under::Area(Area::Side(view) | Area::Piece(view, _)) = window.under {

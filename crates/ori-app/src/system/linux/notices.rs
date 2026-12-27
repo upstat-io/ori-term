@@ -3,7 +3,7 @@
 //! window never waits for one.
 
 use super::bus::{self, Body, Heard};
-use crate::notices::News;
+use crate::system::Notified as News;
 use anyhow::{Context, Result, bail};
 use ori_vt::picture;
 use ori_vt::terminal::{Notice, Urgency};

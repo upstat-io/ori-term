@@ -1,5 +1,6 @@
 //! Colours that programs set, ask for and take back.
 
+use super::super::again::Out;
 use super::super::{Event, Machine};
 use crate::palette::{self, Own, Palette, Rgb, Slot, Style};
 use base64::Engine;
@@ -8,6 +9,9 @@ use std::fmt::Write;
 
 /// Longer than any name of a colour that some terminal has.
 const MAX_KEY: usize = 128;
+
+/// How far above the number that sets a colour the one is that takes it back.
+const BACK: u16 = 100;
 
 /// The names that kitty has for colours other than those with a number.
 const KEYS: [(&str, Slot); 21] = [
@@ -55,7 +59,7 @@ fn styled(index: u16) -> Option<Slot> {
 }
 
 /// What brings the colours of a new terminal to these, with those that were saved if wanted.
-pub(in crate::terminal) fn again(palette: &Palette, saved: bool, out: &mut String) {
+pub(in crate::terminal) fn again(palette: &Palette, saved: bool, out: &mut dyn Write) {
     let (own, kept, pushed) = palette.state();
     let nothing = Own::default();
     let mut now = &nothing;
@@ -75,12 +79,12 @@ pub(in crate::terminal) fn again(palette: &Palette, saved: bool, out: &mut Strin
     }
 }
 
-fn change(from: &Own, to: &Own, out: &mut String) {
+fn change(from: &Own, to: &Own, out: &mut dyn Write) {
     for slot in from.colors.keys().filter(|slot| !to.colors.contains_key(slot)) {
         let _ = match *slot {
             Slot::Style(style) => write!(out, "\x1b]105;{}\x07", style as u8),
             slot => match number_of(slot) {
-                Some(number) => write!(out, "\x1b]{}\x07", number + 100),
+                Some(number) => write!(out, "\x1b]{}\x07", number + BACK),
                 None => write!(out, "\x1b]21;{}\x07", key_of(slot)),
             },
         };
@@ -161,14 +165,22 @@ impl Machine {
         }
     }
 
-    /// Further values set the slots that follow.
-    pub(super) fn set_named(&mut self, first: &str, rest: &str, bell: bool) {
-        let first: u16 = first.parse().unwrap_or(0);
-        for (number, spec) in (first..=19).zip(rest.split(';')) {
-            if let Some(slot) = Slot::from_osc(number) {
-                self.color(slot, spec, &number.to_string(), bell);
-            }
+    /// The colours that have a command each to set them, and one to take them back. Says whether
+    /// it is one of those.
+    pub(super) fn named_color(&mut self, number: &str, rest: &str, bell: bool) -> bool {
+        // Integer parsing would accept a sign, and zeros before it.
+        let Some(first) = number.parse::<u16>().ok().filter(|_| !number.starts_with(['+', '0'])) else { return false };
+        if let Some(slot) = first.checked_sub(BACK).and_then(Slot::from_osc) {
+            self.palette.reset(slot);
+            self.events.push(Event::PaletteChanged);
+            return true;
         }
+        // Further values set the slots that follow.
+        for (number, spec) in (first..=u16::MAX).zip(rest.split(';')) {
+            let Some(slot) = Slot::from_osc(number) else { return number > first };
+            self.color(slot, spec, &number.to_string(), bell);
+        }
+        true
     }
 
     pub(super) fn reset_indexed(&mut self, rest: &str) {
@@ -185,13 +197,6 @@ impl Machine {
         }
         rest.split(';').filter_map(|i| styled(i.parse().ok()?)).for_each(|slot| self.palette.reset(slot));
         self.events.push(Event::PaletteChanged);
-    }
-
-    pub(super) fn reset_named(&mut self, number: &str) {
-        if let Some(slot) = number.parse::<u16>().ok().and_then(|n| Slot::from_osc(n.checked_sub(100)?)) {
-            self.palette.reset(slot);
-            self.events.push(Event::PaletteChanged);
-        }
     }
 
     /// OSC 6, which xterm has for the colours of styles, and iTerm2 for that of the tab.
@@ -307,4 +312,30 @@ impl Machine {
 /// An answer ends as the question did.
 fn end(bell: bool) -> &'static str {
     if bell { "\x07" } else { "\x1b\\" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Terminal;
+    use crate::grid::Size;
+
+    #[test]
+    fn each_colour_with_a_number_is_set_by_it_and_taken_back_by_its_other() {
+        let mut t = Terminal::new(Size { rows: 2, columns: 8 }, 0);
+        for (number, slot) in Slot::NUMBERED {
+            t.take_events();
+            t.advance(format!("\x1b]{number};#010203\x07").as_bytes());
+            assert_eq!((t.palette().get(slot), t.take_events()), (Some([1, 2, 3]), vec![Event::PaletteChanged]), "{number}");
+            t.advance(format!("\x1b]{}\x07", number + 100).as_bytes());
+            assert_eq!((t.palette().tint(slot), t.take_events()), (Terminal::new(Size { rows: 2, columns: 8 }, 0).palette().tint(slot), vec![Event::PaletteChanged]), "{number}");
+        }
+        // More values than there are slots after it do no harm.
+        t.advance(b"\x1b]19;#010203;#040506;#070809\x07");
+        assert_eq!((t.palette().get(Slot::SelectionForeground), t.take_events().len()), (Some([1, 2, 3]), 1));
+        for other in ["010", "+10", "20", "120", "0110", "65535", "99999"] {
+            t.advance(format!("\x1b]{other};#010203;#040506\x07").as_bytes());
+            assert!(matches!(t.take_events()[..], [Event::Unhandled { .. }]), "{other}");
+        }
+    }
 }

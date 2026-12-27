@@ -12,7 +12,7 @@ pub const BUSY: &str = "Another copy of the installer is already running. Wait f
 pub const NOT_INSTALLED: &str = "No installation from this installer was found. If you installed the app another way, remove it there.";
 #[cfg(not(target_os = "macos"))]
 pub const REMOVED: &str = "Removed. Nothing of the app is left except what you chose to keep.";
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub const STILL_RUNS: &str = "Any open windows and their shells will keep running until you close them.";
 
 pub const NO_KEY: &str = "This copy was built without the public key to verify updates, so it cannot check for them. Update it the way you installed it.";
@@ -54,7 +54,7 @@ pub const UPDATES: &str = "Check for and install updates automatically?";
 pub const UPDATES_TEXT: &str = "Each check requests a file from the GitHub releases page, so GitHub sees your IP address, as with any web page. No information about you or your version is sent.";
 
 #[cfg(target_os = "linux")]
-const MORE: &str = "  --replace    Overwrite an existing file from another source instead of stopping";
+const MORE: &str = "  --replace    Overwrite an existing file from another source instead of stopping\n  --default    Set Ori Term as the default terminal for the current desktop\n  --no-default Restore the previous default terminal for the current desktop";
 #[cfg(windows)]
 const MORE: &str = "  --no-menu    Do not add Ori Term to the right-click menu for folders\n  --no-path    Do not add the Ori Term folder to PATH";
 
@@ -125,6 +125,10 @@ mod windows {
         format!("Ori Term is in the Start menu. To start it from a shell, run {command}.")
     }
 
+    pub fn removed_open(folder: &str) -> String {
+        format!("Open windows and shells keep working until you close them. Windows cannot delete files in use, so the folder {folder} stays on disk until Windows deletes it automatically the next time you sign in.")
+    }
+
     pub fn removes(folder: &str) -> String {
         format!("This will remove Ori Term from {folder}, along with its entries in the Start menu, the folder right-click menu, and PATH.")
     }
@@ -157,6 +161,24 @@ mod linux {
     pub const STOPPED: &str = "Canceled. Nothing was changed.";
     pub const GO_ON: &str = "Continue?";
     pub const REMOVE_SETTINGS: &str = "Delete all your settings, plugins, and saved data too? This cannot be undone.";
+
+    pub const DEFAULT: &str = "Make Ori Term your desktop's default terminal?";
+    pub const DEFAULT_TEXT: &str = "If yes, command-line programs from the menu open in Ori Term, as do terminals from file managers where supported. Switch later in desktop settings or with this installer; saying no still installs Ori Term.";
+    pub const DEFAULT_BACK: &str = "Restored your desktop's previous default terminal.";
+    pub const DEFAULT_NOT_OURS: &str = "Nothing to restore: Ori Term is not your desktop's default terminal, so your current choice stays as it is.";
+    pub const NO_DESKTOP: &str = "Could not make Ori Term the default terminal: no desktop is running, or your desktop does not let programs set it. Nothing changed.";
+
+    pub fn default_set(setup: &str) -> String {
+        format!("Ori Term is now your desktop's default terminal. Run `{setup} --no-default` to restore the previous one.")
+    }
+
+    pub fn not_set(place: &str) -> String {
+        format!("could not update {place}")
+    }
+
+    pub fn default_failed(why: &str) -> String {
+        format!("Could not change your desktop's default terminal, though everything else succeeded. You can set it in desktop settings. Reason: {why}")
+    }
 
     pub fn program(path: &str) -> String {
         format!("  App files: {path}")

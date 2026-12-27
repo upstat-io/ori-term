@@ -1,4 +1,4 @@
-// Changed for Ori Term: a call to an input method has a limit; see README.md.
+// Changed for Ori Term: a call to an input method has a limit, and the time of a press is kept; see README.md.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -167,6 +167,10 @@ impl EventProcessor {
         let filtered = if event_type == xlib::KeyPress || event_type == xlib::KeyRelease {
             let wt = Self::window_target(&self.target);
             let ime = wt.ime.as_ref();
+            // It may be the first of a sequence that is to be composed.
+            if let Some(ime) = ime {
+                ime.borrow_mut().open();
+            }
             let window = self.active_window.map(|window| window as XWindow);
             let forward_to_ime = ime
                 .and_then(|ime| window.map(|window| ime.borrow().is_ime_allowed(window)))
@@ -932,6 +936,10 @@ impl EventProcessor {
             None => return,
         };
 
+        if state == ElementState::Pressed {
+            wt.xconn.set_pressed(xev.time as xproto::Timestamp);
+        }
+
         let window_id = mkwid(window);
         let device_id = mkdid(util::VIRTUAL_CORE_KEYBOARD);
 
@@ -1079,6 +1087,9 @@ impl EventProcessor {
 
         // Set the timestamp.
         wt.xconn.set_timestamp(event.time as xproto::Timestamp);
+        if state == ElementState::Pressed {
+            wt.xconn.set_pressed(event.time as xproto::Timestamp);
+        }
 
         // Deliver multi-touch events instead of emulated mouse events.
         if (event.flags & xinput2::XIPointerEmulated) != 0 {

@@ -1,6 +1,6 @@
 //! What there is to set, as data, and the pages it is on.
 
-use super::now::{Ask, At, Bar, Bell, Blinks, Bold, Columns, Edge, Full, Half, Keypad, LEAST_LIST, MOST_LIST, Motion, OnClose, Restore, Shape, Stays, Where, Whose};
+use super::now::{Ask, At, Bar, Bell, Blinks, Bold, Columns, Edge, Full, Half, Keypad, LEAST_LIST, MOST_LIST, Motion, NewStart, Numbers, OnClose, Restore, Shape, Stays, Where, Whose};
 use crate::clipboard::reading::Leave;
 use crate::features;
 use crate::find::Case;
@@ -62,15 +62,17 @@ impl Row {
 
     /// The name of each choice, and what it does.
     fn means(mut self, options: &[(&str, &str, &str)]) -> Self {
-        self.0.options = options.iter().map(|(word, title, help)| Meaning { word: (*word).into(), title: (*title).into(), help: (*help).into(), docs: String::new() }).collect();
+        self.0.options = options.iter().map(|(word, title, help)| Meaning { word: (*word).into(), title: (*title).into(), help: (*help).into(), docs: String::new(), earlier: None }).collect();
         self
     }
 
     /// What it is for and what its choices do at length, which the settings screen leaves out.
+    /// `{app}` stands for what is typed to run the app.
     fn docs(mut self, docs: &str, options: &[(&str, &str)]) -> Self {
-        self.0.docs = docs.into();
+        let named = |text: &str| text.replace("{app}", "ori-term");
+        self.0.docs = named(docs);
         for (word, docs) in options {
-            self.0.options.iter_mut().find(|o| o.word == *word).expect("a choice it has").docs = (*docs).into();
+            self.0.options.iter_mut().find(|o| o.word == *word).expect("a choice it has").docs = named(docs);
         }
         self
     }
@@ -89,6 +91,12 @@ impl Row {
 
     fn also(mut self, words: &str) -> Self {
         self.0.also = words.into();
+        self
+    }
+
+    /// The word that one of its choices had before.
+    fn earlier(mut self, word: &str, earlier: &str) -> Self {
+        self.0.options.iter_mut().find(|o| o.word == word).expect("a choice it has").earlier = Some(earlier.into());
         self
     }
 }
@@ -153,12 +161,12 @@ fn colors() -> Groups {
                 ("system", "System", ""),
                 ("dark", "Dark", ""),
                 ("light", "Light", ""),
-            ]).docs("", &[("system", "Switches with the desktop; uses dark if the desktop does not specify."), ("dark", "Always uses the main color scheme."), ("light", "Always uses the light color scheme.")]),
+            ]).docs("Sets which of your two color schemes is used: the main one (usually dark) or the one for light mode.", &[("system", "Switches with the desktop; uses dark if the desktop does not specify."), ("dark", "Always uses the main color scheme."), ("light", "Always uses the light color scheme.")]),
             own("colors.light_scheme", "Light", "Uses the main scheme's light version when empty", Kind::Text.optional(), Value::Null).also("theme color day").docs("Used in light mode. When empty, uses the light version of the main color scheme if available, or keeps the main one.", &[]),
         ]),
         ("reading", vec![
             row("colors.contrast", "Minimum contrast", "1 for no change, 21 for black and white only", number(1.0, 21.0), json!(1)).unit(": 1").also("color readable accessibility wcag minimum least").docs("Strengthens faint text against its background. 1 changes nothing, 4.5 is readable for most people, and 21 allows only black and white.", &[]),
-            row("colors.bold", "Bold text brightness", "Affects only the eight basic colors, such as red and blue", choice(Bold::WORDS), json!("same")).also("color intense brighten bright ansi palette").means(&[("same", "Normal", ""), ("bright", "Bright", "")]).docs("Older programs expect bold text to look brighter. When set to Bright, bold text in one of the eight basic colors uses its bright version from the color scheme and stays bold. All other colors and text without a color stay as they are.", &[]),
+            row("colors.bold", "Bold text brightness", "Affects only the eight basic colors, such as red and blue", choice(Bold::WORDS), json!("same")).also("color intense brighten bright ansi palette").means(&[("same", "Normal", ""), ("bright", "Bright", "")]).docs("Older programs expect bold text to look brighter. When set to Bright, bold text in one of the eight basic colors uses its bright version from the color scheme and stays bold. All other colors and text without a color stay as they are.", &[("same", "Bold text keeps the exact color a program sets and is only drawn thicker. This is the default."), ("bright", "Bold text in one of the eight basic colors uses the lighter version of that color and stays bold.")]),
             row("colors.bold_text", "Bold text color", "Leave empty to use the regular text color", Kind::Color.optional(), Value::Null).also("color intense bright foreground").docs("Sets the color for bold text with no color of its own. Bold text colored by a program is not changed. Applies to every color scheme, including light ones. A bold color set by a program for its pane takes priority. Empty by default, so bold text uses the regular text color.", &[]),
             row("text.highlights", "Word coloring", "Example: `errors = { pattern = 'error', text = \"red\" }`", map(Kind::Any), json!({})).also("color highlight triggers regex output rules").docs("Use a name, regular expression and `text`, `back` or both: `{ pattern = 'error', text = \"red\" }`. Does not apply in full-screen programs.", &[]),
         ]),
@@ -184,7 +192,7 @@ fn text() -> Groups {
             row("text.ranges", "Per-character fonts", "Write each entry like `U+E0A0-U+E0D4 = \"Hack\"`.", map(Kind::Text), json!({})).also("typeface face unicode code points symbols icons nerd powerline emoji chinese japanese korean cjk").docs("Put hexadecimal code points, ranges with a hyphen, or single characters on the left. Separate parts with commas, like `U+E0A0-U+E0D4, U+2665`. Those characters use the font on the right even if the main font has them. When entries overlap, the narrower one wins. Character width in columns does not change. Any character the font lacks is drawn as usual. The table allows up to 256 parts. This applies to panes only.", &[]),
             row("text.ligatures", "Ligatures", "Example: `->` drawn as a single arrow", Kind::Bool, json!(true)).docs("Joins characters such as `->` and `!=` into one shape if the font includes them.", &[]),
             row("text.features", "OpenType features", "Example: `ss01 = 1`", map(whole(0, 65_535)), json!({})).also("opentype stylistic zero").docs("Use a four-character code and number, such as `ss01 = 1` (on) or `ss01 = 0` (off). The font's maker lists the codes.", &[]),
-            row("text.ambiguous_width", "Ambiguous width", "Use 2 only if programs do, or cursor and text misalign", choice(Columns::WORDS), json!("one")).also("ambiguous width unicode cjk east asian double").means(&[("one", "1 column", ""), ("two", "2 columns", "")]).docs("Characters like Greek and Cyrillic letters and symbols have no fixed Unicode width; old Chinese, Japanese, and Korean fonts drew them twice as wide. They take one column by default, or two. If programs count differently, the cursor and text will not line up.", &[]),
+            row("text.ambiguous_width", "Ambiguous width", "Use 2 only if programs do, or cursor and text misalign", choice(Columns::WORDS), json!("one")).also("ambiguous width unicode cjk east asian double").means(&[("one", "1 column", ""), ("two", "2 columns", "")]).docs("Characters like Greek and Cyrillic letters and symbols have no fixed Unicode width; old Chinese, Japanese, and Korean fonts drew them twice as wide. They take one column by default, or two. If programs count differently, the cursor and text will not line up.", &[("one", "Characters with no fixed Unicode width take one column, matching how most modern programs count them. This is the default."), ("two", "Characters with no fixed width take two columns, matching programs set up for languages that use wide characters.")]),
         ]),
         ("cursor", vec![
             row("cursor.shape", "Shape", "", choice(Shape::WORDS), json!("block")).also("caret style beam").means(&[("block", "Block", ""), ("bar", "Bar", ""), ("underline", "Underline", "")]).docs("Editors and some shells may change it temporarily while they run.", &[]),
@@ -213,9 +221,9 @@ fn background() -> Groups {
                 ("cover", "Fill", ""),
                 ("contain", "Fit", ""),
                 ("stretch", "Stretch", ""),
-                ("centre", "Center", ""),
+                ("center", "Center", ""),
                 ("tile", "Tile", ""),
-            ]).docs("", &[("cover", "Fills the window with no empty space; edges may be cut off."), ("contain", "Shows the whole image with nothing cut off; empty bands may appear at the sides."), ("stretch", "Fills the window with nothing cut off, but the image may look distorted."), ("centre", "Shows the image at its original size without resizing."), ("tile", "Repeats the image at its original size side by side to fill the window.")]),
+            ]).earlier("center", "centre").docs("Sets how the background image fits the window when its size or shape does not match.", &[("cover", "Fills the window with no empty space; edges may be cut off."), ("contain", "Shows the whole image with nothing cut off; empty bands may appear at the sides."), ("stretch", "Fills the window with nothing cut off, but the image may look distorted."), ("center", "Shows the image at its original size without resizing."), ("tile", "Repeats the image at its original size side by side to fill the window.")]),
             row("window.picture_dim", "Fade", "Hides the image completely at 100%", whole(0, 100), json!(75)).unit("%").also("background image opacity").docs("Higher values blend the image into the background color, making text easier to read. 0% is full strength; 100% hides it.", &[]),
         ]),
         ("effects", vec![
@@ -224,7 +232,7 @@ fn background() -> Groups {
                 ("changes", "On change", ""),
                 ("focused", "Active window", "Drains battery: draws nonstop while the window is in use"),
                 ("always", "Always", "Highest battery drain: draws nonstop in inactive windows too"),
-            ]).docs("", &[("changes", "Redraws on text or cursor changes, plus one second for cursor trails. Saves battery."), ("focused", "Redraws continuously while this window is in use. Uses GPU and battery."), ("always", "Redraws continuously, even in windows not in use. Uses the most battery.")]),
+            ]).docs("Sets how often animated shaders are redrawn, which affects battery life and GPU use.", &[("changes", "Redraws on text or cursor changes, plus one second for cursor trails. Saves battery."), ("focused", "Redraws continuously while this window is in use. Uses GPU and battery."), ("always", "Redraws continuously, even in windows not in use. Uses the most battery.")]),
         ]),
     ]
 }
@@ -232,8 +240,8 @@ fn background() -> Groups {
 fn window() -> Groups {
     vec![
         ("frame", vec![
-            row("window.interface_font", "Interface font", "System font when empty", Kind::Text.list(), json!([])).also("ui typeface family tabs menus desktop").docs("Uses the first installed font for tabs, menus, bars and the settings window, not panes. The rest are fallbacks. Empty means the system font.", &[]),
-            row("window.interface_size", "Scale", "", whole(80, 200), json!(100)).unit("%").also("ui scale zoom interface font bigger").docs("Scales tabs, menus, bars and the settings window from 80% to 200%. Pane text has its own font size setting.", &[]),
+            row("window.interface_font", "Interface font", "System font when empty", Kind::Text.list(), json!([])).also("ui typeface family tabs menus desktop").docs("For tabs, menus, bars, and the settings screen, not pane text. Uses the first installed font; others fill in. Empty by default: system font.", &[]),
+            row("window.interface_size", "Scale", "", whole(80, 200), json!(100)).unit("%").also("ui scale zoom interface font bigger").docs("Makes tabs, menus, bars, and the settings screen smaller or larger, from 80% to 200%. Pane text has its own font size setting.", &[]),
             row("window.frame", "Title bar", "", choice(Edge::WORDS), json!("ours")).on(system::FRAME).also("decorations titlebar title bar border desktop").means(&[
                 ("ours", "With tabs", ""),
                 ("system", "System", ""),
@@ -248,7 +256,7 @@ fn window() -> Groups {
                 ("same", "Show", ""),
                 ("hidden", "Hide", ""),
                 ("edge", "Auto-hide", ""),
-            ]).docs("Shortcuts still switch tabs. The status bar still appears when there is an error, a key mode is active, or the pointer is over a link.", &[("edge", "Move the pointer to the screen edge where a bar sits to reveal it. The bar stays visible until the pointer leaves it.")]),
+            ]).docs("Choose whether the tab bar and status bar stay visible in full screen. Even when hidden, the status bar appears when there is an error, a key mode is active, or the pointer is over a link.", &[("same", "The tab bar and status bar stay visible in full screen, just as in a normal window."), ("hidden", "The tab bar and status bar are hidden in full screen, giving panes all the space. Tab shortcuts still work."), ("edge", "Move the pointer to the screen edge where a bar sits to reveal it. The bar stays visible until the pointer leaves it.")]),
         ]),
         ("opening", vec![
             row("window.columns", "Width", "In characters", whole(20, 1000), json!(100)).later(Later::Windows).also("launch size width initial").docs("In characters, 20 to 1000. Open windows keep their size.", &[]),
@@ -289,6 +297,7 @@ fn tabs() -> Groups {
                 ("magenta", "Magenta", ""),
             ]).docs("Adds a colored stripe to each tab. Set this in a profile so its tabs are easy to find. Colors come from the color scheme and change with it. A color set by a program overrides this, and the Set tab color action overrides both. Changes apply to open tabs right away.", &[]),
             row("tabs.progress", "Progress", "", Kind::Bool, json!(true)).also("percent osc 9").docs("Shown only for programs that report it.", &[]),
+            row("tabs.numbers", "Shortcut numbers", "", choice(Numbers::WORDS), json!("never")).also("digit index badge keys position").means(&[("never", "Never", ""), ("always", "Always", "")]).docs("Tabs 1 to 8 show their shortcut number; with nine or more, the last shows 9. Tabs in between have no shortcut. Narrow tabs show no number.", &[]),
             row("tabs.tear_off", "Drag to detach", "", Kind::Bool, json!(true)).also("detach drag window").docs("When off, dragging only reorders tabs.", &[]),
         ]),
         ("panes", vec![
@@ -323,10 +332,10 @@ fn tabs() -> Groups {
 fn shell() -> Groups {
     vec![
         ("program", vec![
-            own("shell.command", "Program", "Program, then arguments, one per row; empty uses default", Kind::Text.list(), json!([])).later(Later::Shells).also("command line program bash zsh fish powershell cmd wsl").docs("Put the program and each argument on its own line. Leave empty for the system shell. Runs in new tabs and panes. Profiles can set their own.", &[]),
+            own("shell.command", "Program", "Program, then arguments, one per row; empty uses default", Kind::Text.list(), json!([])).later(Later::Shells).also("command line program bash zsh fish powershell cmd wsl").docs("List the program and each argument separately, like `[\"bash\", \"-l\"]`. Leave empty for the system default shell. Profiles can set their own.", &[]),
             own("shell.directory", "Starting folder", "Empty uses your home folder", Kind::Path.optional(), Value::Null).later(Later::Shells).also("folder cwd working home").docs("Leave empty to use your home folder.", &[]),
-            own("shell.environment", "Environment variables", "Example: `EDITOR = vim`", map(Kind::Text), json!({})).later(Later::Shells).also("env variables path").docs("Add entries such as `EDITOR = vim`. They apply to panes opened afterwards.", &[]),
-            own("shell.marks", "Integration", "Jump between prompts and get notified when commands finish", Kind::Bool, json!(true)).later(Later::Shells).also("shell integration osc 133").docs("Move between prompts, get a notification when a command finishes, and copy its output to the clipboard or collapse it. It works in bash, fish, zsh, cmd, and PowerShell. In sh, dash, ash, ksh, and mksh, only prompts are tracked, not when commands start, so running commands are not restored on restart. Your files are not changed.", &[]),
+            own("shell.environment", "Environment variables", "Example: `EDITOR = vim`", map(Kind::Text), json!({})).later(Later::Shells).also("env variables path").docs("In the settings file, write entries like `EDITOR = \"vim\"`. Quotes around the value are required. Changes apply only to new panes.", &[]),
+            own("shell.marks", "Integration", "Jump between prompts and get notified when commands finish", Kind::Bool, json!(true)).later(Later::Shells).also("shell integration osc 133").docs("Lets you jump between prompts, get notified when a command ends, and copy or collapse its output. Works with bash, fish, zsh, cmd and PowerShell. On macOS, bash 3.2 is too old, so it starts without these features. A newer bash works if it comes first in `PATH`. In sh, dash, ash, ksh and mksh, only prompts are tracked, not command starts, so running commands are not restored on restart. Your files are not changed.", &[]),
             row("shell.console", "Windows console", "Images, tmux, and faster output; applies to new shells", choice(system::Console::WORDS), json!("newer")).also("conpty openconsole conhost terminal sixel").on(system::CONSOLES).means(&[
                 ("newer", "Bundled (default)", ""),
                 ("system", "System", ""),
@@ -334,16 +343,16 @@ fn shell() -> Groups {
             row("shell.own_scope", "Isolate panes", "Keeps other tabs open if memory runs out", Kind::Bool, json!(true)).later(Later::Shells).also("oom out of memory systemd scope cgroup crash").on(system::SCOPES).docs("When memory runs out, Linux stops only the program using too much, not the whole app. Applies to new panes on a desktop started by systemd.", &[]),
         ]),
         ("places", vec![
-            row("shell.new_tab", "New tab", "", choice(Where::WORDS), json!("here")).also("cwd directory folder").means(&[("here", "Current folder", ""), ("start", "Starting folder", "")]).docs("", &[("here", "Opens in the same folder as the current pane."), ("start", "Always opens in the starting folder from settings.")]),
-            row("shell.new_split", "New split", "", choice(Where::WORDS), json!("here")).also("cwd directory folder pane").means(&[("here", "Current folder", ""), ("start", "Starting folder", "")]).docs("", &[("here", "Opens in the same folder as the pane you split."), ("start", "Always opens in the starting folder from settings.")]),
-            row("shell.new_window", "New window", "", choice(Where::WORDS), json!("here")).also("cwd directory folder").means(&[("here", "Current folder", ""), ("start", "Starting folder", "")]).docs("", &[("here", "Opens in the same folder as the current pane."), ("start", "Always opens in the starting folder from settings.")]),
+            row("shell.new_tab", "New tab", "", choice(Where::WORDS), json!("here")).also("cwd directory folder").means(&[("here", "Current folder", ""), ("start", "Starting folder", "")]).docs("Sets which folder the shell starts in when you open a new tab.", &[("here", "Opens in the same folder as the current pane."), ("start", "Always opens in the starting folder from settings.")]),
+            row("shell.new_split", "New split", "", choice(Where::WORDS), json!("here")).also("cwd directory folder pane").means(&[("here", "Current folder", ""), ("start", "Starting folder", "")]).docs("Sets which folder the shell starts in when you split a pane.", &[("here", "Opens in the same folder as the pane you split."), ("start", "Always opens in the starting folder from settings.")]),
+            row("shell.new_window", "New window", "", choice(Where::WORDS), json!("here")).also("cwd directory folder").means(&[("here", "Current folder", ""), ("start", "Starting folder", "")]).docs("Sets which folder the shell starts in when you open a new window.", &[("here", "Opens in the same folder as the current pane."), ("start", "Always opens in the starting folder from settings.")]),
         ]),
         ("profiles", vec![
             row("app.profile", "Default", "", Kind::Text, json!("")).later(Later::Shells).also("default").docs("Used for new tabs and windows unless you pick another. Leave empty to use the general settings without a profile.", &[]),
-            row("shell.hidden", "Hidden", "Shell name as shown in the new tab menu", Kind::Text.list(), json!([])).also("hide profiles dropdown menu leave out").docs("Right-click the plus button to see the shells found on this computer. Enter names exactly as shown, such as PowerShell.", &[]),
+            row("shell.hidden", "Hidden", "Shell name as shown in the new tab menu", Kind::Text.list(), json!([])).also("hide profiles dropdown menu leave out").docs("Hides shells from the plus button's right-click menu. They stay installed and can still be run. Match the menu names, like Command Prompt.", &[]),
         ]),
         ("machines", vec![
-            own("shell.host", "Default remote host", "Name used with `ssh`; this app must be installed there", Kind::Text.optional(), Value::Null).later(Later::Shells).also("remote ssh server host machine default").docs("Enter the name you pass to `ssh`. New panes run there; leave empty for this computer. Useful in a profile. The app must be installed there.", &[]),
+            own("shell.host", "Default remote host", "Name you use with `ssh`", Kind::Text.optional(), Value::Null).later(Later::Shells).also("remote ssh server host machine default").docs("Remote host for `ssh`, or empty for this computer. Install this app there, or let it copy itself if OS and CPU match. Useful in a profile.", &[]),
             row("app.ssh", "SSH program", "Program, then first arguments, one per row", Kind::Text.list(), json!(["ssh"])).also("remote server machines").docs("Program, then arguments that go first. Uses your ssh keys and settings. Reaches macOS and Linux remote hosts. On Windows, Git's ssh works.", &[]),
         ]),
     ]
@@ -357,18 +366,23 @@ fn start() -> Groups {
                 ("text", "With output", "Writes pane output to disk, including sensitive text"),
                 ("nothing", "Nothing", ""),
             ]).docs("Applies when opened without a command or folder.", &[("layout", "Keeps folders and names. Any running command is typed at the prompt; press Enter to run."), ("text", "Also saves up to 2,000 lines per pane in files only you can read."), ("nothing", "Opens a single empty window.")]),
-            row("app.outlive", "Shells survive crashes", "Applies after restarting the app", Kind::Bool, json!(true)).also("daemon background persistent session keep running startup sessions restore closing").docs("A helper process holds shells and programs until you reopen the app. Closing a pane still stops them. Takes effect after a restart.", &[]),
+            row("app.default_terminal", "Default terminal", "Opens .command and .tool files, and ssh links", Kind::Bool, json!(false)).on(system::HANDS).also("default terminal macos command tool ssh link double click handler").docs("On macOS, turning this off restores the previous app for these files and links, except where another app has been chosen since.", &[]),
+            row("app.new_start", "When already running", "", choice(NewStart::WORDS), json!("window")).also("instance single one reuse launch open tab window startup").means(&[
+                ("window", "New window", ""),
+                ("tab", "New tab", "Any program under your account can run commands in new tabs"),
+            ]).docs("Applies only if the app is already running when started. Using `--new-window` opens a new window for that start, no matter what is set.", &[("window", "Opens a separate window. The running app is not involved."), ("tab", "Opens a tab in the last-used window and brings it to the front. The tab gets the starting folder, command, and environment variables. Starting with a command waits until that command ends and returns its exit code. Git editors need this. Starting as administrator or with different permissions still opens a new window. While this is chosen, any program under the same user account can open tabs and run commands.")]),
+            row("app.outlive", "Shells survive crashes", "", Kind::Bool, json!(true)).later(Later::Start).also("daemon background persistent session keep running startup sessions restore closing").docs("A helper process holds shells and programs until you reopen the app. Closing a pane still stops them. Takes effect after a restart.", &[]),
         ]),
         ("close", vec![
             row("app.ask_before_closing", "Confirm", "", choice(Ask::WORDS), json!("running")).also("confirm quit exit warning window tab pane running program startup sessions restore closing").means(&[
                 ("running", "When busy", ""),
                 ("always", "Always", ""),
                 ("never", "Never", ""),
-            ]).docs("", &[("running", "An idle shell at its prompt closes without asking.")]),
+            ]).docs("Controls when to ask before closing a window, tab, or pane, and before quitting the app.", &[("running", "An idle shell at its prompt closes without asking."), ("always", "Asks before closing or quitting, even when nothing is running."), ("never", "Does not ask before closing or quitting, even though busy programs may be stopped.")]),
             row("app.on_close", "Running programs", "", choice(OnClose::WORDS), json!("end")).also("detach background quit exit closed end startup sessions restore closing").means(&[
                 ("end", "Stop", ""),
                 ("leave", "Keep running", ""),
-            ]).docs("Whole windows only. Closing a tab or pane never starts a background session. Programs stop seconds later; you can reopen a tab until then.", &[("end", "Programs stop when the window closes."), ("leave", "Programs keep running; open the app or command palette to show them. Idle shells close.")]),
+            ]).docs("Applies only when closing a whole window or quitting the app. Closing a tab or pane never keeps programs running in a background session.", &[("end", "Stops programs at once when quitting or closing the last window, or after the reopen time (10 seconds by default) if another window is open."), ("leave", "Programs keep running; open the app or command palette to show them. Idle shells close.")]),
             row("tabs.keep_closed", "Tab reopen time", "Programs stopped permanently afterward", whole(0, 600), json!(10)).unit("s").also("undo reopen seconds startup sessions restore closing").docs("Keeps programs running in closed tabs, panes and windows. Reopen in time to resume; later, they start fresh. At 0, they stop at once.", &[]),
         ]),
         ("updates", vec![
@@ -384,7 +398,7 @@ fn start() -> Groups {
 fn scrolling() -> Groups {
     vec![
         ("history", vec![
-            own("scrollback.lines", "Lines", "More memory per pane at higher values", whole(0, 10_000_000), json!(10_000)).unit("lines").also("scrollback history buffer scrolling search").docs("Each pane can keep from 0 to 10 million lines of scrollback. Memory is used only as lines arrive. A background session keeps at most 256 MB of its newest lines when opened again. Higher numbers do not raise this limit. A million colorful lines take about half that space.", &[]),
+            own("scrollback.lines", "Lines", "More memory per pane at higher values", whole(0, 10_000_000), json!(ori_daemon::LINES)).unit("lines").also("scrollback history buffer scrolling search").docs("Each pane can keep from 0 to 10 million lines of scrollback. Memory is used only as lines arrive. A background session keeps at most 256 MB of its newest lines when opened again. Higher numbers do not raise this limit. A million colorful lines take about half that space.", &[]),
             row("panes.picture_memory", "Image memory limit", "Per pane. At 0, programs cannot show images", whole(0, 4096), json!(ori_vt::graphics::MOST_HELD >> 20)).unit("MB").also("pictures sixel kitty graphics storage ram").docs("Each pane can use 0 to 4096 MB (default 160), taking memory only when it has images. Older images are removed to make room, off-screen first, and an image over the limit is not shown. A lower limit applies to open panes at once; GPU memory and window backgrounds are unaffected.", &[]),
         ]),
         ("wheel", vec![
@@ -394,7 +408,7 @@ fn scrolling() -> Groups {
                 ("nothing", "Off", ""),
                 ("wheel", "Wheel only", ""),
                 ("everything", "With momentum", ""),
-            ]).docs("By default, scrolling jumps straight to the new position. One value makes each mouse wheel step slide smoothly instead of jumping by whole lines. The last value also lets text coast briefly after your fingers leave the touchpad on Linux; macOS already does this. Extra redraws happen only while text moves, and stop once it rests.", &[]),
+            ]).docs("Choose whether scrolling glides smoothly to the new position or jumps at once. Extra drawing happens only while the text is moving.", &[("nothing", "Text jumps to the new position at once. On macOS, the system still lets it coast after your fingers leave the touchpad."), ("wheel", "Each mouse wheel step glides smoothly instead of jumping by whole lines."), ("everything", "Each mouse wheel step glides smoothly, and on Linux, text also coasts briefly after your fingers leave the touchpad.")]),
         ]),
         ("scrollbar", vec![
             row("panes.scrollbar", "Show", "", choice(crate::scrollbar::Shows::WORDS), json!("scrolling")).also("hide visibility hidden visible scrolling search").means(&[
@@ -419,8 +433,8 @@ fn bell() -> Groups {
                 ("none", "None", ""),
                 ("desktop", "System", ""),
                 ("file", "Custom", ""),
-            ]).docs("The tab is always marked. Short melodies from programs also play unless set to silent.", &[("none", "Plays no sound, but still marks the tab."), ("desktop", "Plays the sound chosen in desktop settings."), ("file", "Plays the audio from the bell sound file setting.")]),
-            row("bell.file", "Sound file", "WAV works on all systems", Kind::Path.optional(), Value::Null).also("bell audio wav notifications attention alerts").docs("Used only when custom sound is chosen. WAV works everywhere and is the only format on Windows. Uses the system sound if empty.", &[]),
+            ]).docs("Sound for a program's bell, like when a job ends. Its tab is always marked. Short melodies from programs play with any non-silent choice.", &[("none", "Plays no sound, but still marks the tab."), ("desktop", "Plays the sound chosen in desktop settings."), ("file", "Plays the audio from the bell sound file setting.")]),
+            row("bell.file", "Sound file", "WAV works on all systems", Kind::Path.optional(), Value::Null).also("bell audio wav notifications attention alerts").docs("Sound file path, used only when `bell.sound` is `file`. WAV works everywhere; only WAV works on Windows. Leave empty for the system sound.", &[]),
             row("bell.flash", "Flash pane", "", Kind::Bool, json!(false)).also("bell visual flash light rings notifications attention alerts").docs("Shows one soft flash, at most twice a second.", &[]),
         ]),
         ("notifications", vec![
@@ -473,7 +487,7 @@ fn mouse() -> Groups {
             row("mouse.focus", "Focus on hover", "", Kind::Bool, json!(false)).also("focus follows mouse hover keyboard pane").docs("Type without clicking. Only happens when the mouse moves.", &[]),
             row("mouse.hide_while_typing", "Hide while typing", "", Kind::Bool, json!(false)).also("cursor").docs("Moving the mouse shows it again.", &[]),
         ]),
-        ("right-button", vec![row("mouse.menu", "Menu items", "Action IDs, such as `edit.copy`", Kind::Text.list(), json!(["edit.copy", "edit.paste", "select.all", "find.open", "pane.split right", "pane.split down", "pane.zoom", "pane.close", "palette.open"])).also("context menu click button").docs("One action ID per line (`edit.copy`, or `pane.split right` with a direction). Use Shift+right-click in programs that use the mouse.", &[])]),
+        ("right-button", vec![row("mouse.menu", "Menu items", "Action IDs, such as `edit.copy`", Kind::Text.list(), json!(["edit.copy", "edit.paste", "select.all", "find.open", "pane.split right", "pane.split down", "pane.zoom", "pane.close", "palette.open"])).also("context menu click button").docs("List action IDs in menu order (`edit.copy`, or with a direction, `pane.split right`). Use Shift+right-click when a program uses the mouse.", &[])]),
     ]
 }
 
@@ -481,7 +495,7 @@ fn copying() -> Groups {
     vec![
         ("copy", vec![
             row("mouse.select_copies", "Copy automatically", "", Kind::Bool, json!(false)).also("clipboard select copy on").docs("Sends text to the clipboard when you release the mouse button. On Linux, middle-click pastes selected text even when off.", &[]),
-            row("mouse.word_signs", "Word characters", "", Kind::Text, json!(crate::select::SIGNS)).also("word delimiters separators double click characters").docs("Counted along with letters and digits. Adding `/` and `.` selects a whole file path.", &[]),
+            row("mouse.word_signs", "Word characters", "", Kind::Text, json!(crate::select::SIGNS)).also("word delimiters separators double click characters").docs("Letters and digits always count. The default has `/` and `.`, so double-clicking selects a whole path. Remove `/` to select only one part.", &[]),
         ]),
         ("paste", vec![row("app.ask_before_pasting", "Confirm multiple lines", "", Kind::Bool, json!(true)).also("clipboard multiline warning").docs("Warns only where pasted lines would run right away. Most shells wait for Enter, so nothing is asked.", &[])]),
     ]
@@ -493,17 +507,17 @@ fn links() -> Groups {
             row("links.click", "Open on", "", choice(Click::WORDS), json!("key")).also("url hyperlink ctrl").means(&[
                 ("key", "Ctrl/Cmd+click", ""),
                 ("plain", "Click", ""),
-            ]).docs("Ctrl is Command on macOS. Hold it and right-click to copy a link. In programs that use the mouse, file links also need Shift.", &[("key", "A plain click still selects text inside a link."), ("plain", "No key is needed to open a link.")]),
+            ]).docs("Sets which click opens a link in a pane, with or without holding a key. That key is Ctrl (Command on macOS); hold it and right-click to copy the address. When a program takes over the mouse, file links also need Shift.", &[("key", "A plain click still selects text inside a link."), ("plain", "No key is needed to open a link.")]),
             row("links.kinds", "Allowed protocols", "Example: `https`; some other links can start programs", Kind::Text.list(), json!(["http", "https", "mailto"])).also("url hyperlink scheme types address").docs("Enter how links begin, like https or mailto. Others never open because some start programs. File links are set separately.", &[]),
             row("links.files", "Clickable files", "", Kind::Bool, json!(true)).also("path hyperlink output").docs("Click existing file names to open them. When a line number follows, as compilers print it, the file opens at that line.", &[]),
         ]),
         ("openers", vec![
             row("links.opener", "Browser", "Program, then arguments; empty uses the system browser", Kind::Text.list(), json!([])).also("url open web").docs("Program and arguments; the link is added at the end. Leave empty to use the system default.", &[]),
-            row("links.editor", "Editor", "Program and arguments using `{file}` and `{line}`", Kind::Text.list(), json!([])).also("open file vscode vim text").docs("Program and arguments, one per line. {file}, {line}, and {column} are filled in. Leave empty to run `$VISUAL` or `$EDITOR` in a new tab.", &[]),
+            row("links.editor", "Editor", "Program and arguments using `{file}` and `{line}`", Kind::Text.list(), json!([])).also("open file vscode vim text").docs("List the program and each argument separately. {file}, {line}, {column} are filled in. Leave empty for `$VISUAL` or `$EDITOR` in a new tab.", &[]),
         ]),
         ("picking", vec![
             row("pick.letters", "Letters", "", Kind::Text, json!("asdfqwerzxcvjklmiuopghtybn")).also("hints alphabet quick select").docs("These appear over text so you can pick it without the mouse. Put the quickest ones to type first.", &[]),
-            row("pick.patterns", "Extra patterns", "Example: `ticket = #[0-9]+`", map(Kind::Text), json!({})).also("hints regex quick select letters").docs("Name and regular expression. Use single quotes in the settings file: `ticket = '#[0-9]+'`. With parentheses, only the group inside is used.", &[]),
+            row("pick.patterns", "Extra patterns", "Example: `ticket = #[0-9]+`", map(Kind::Text), json!({})).also("hints regex quick select letters").docs("Links, email and IP addresses, file paths, colors (`#a0b0c0`), commits, and 4+ digit numbers always get jump labels; plain words do not. Add named regular expressions, single-quoted in the settings file: `ticket = '#[0-9]+'`. Parentheses pick only the group.", &[]),
         ]),
     ]
 }
@@ -511,14 +525,14 @@ fn links() -> Groups {
 fn permissions() -> Groups {
     vec![
         ("clipboard", vec![
-            row("clipboard.read", "Read", "", choice(Leave::WORDS), json!("ask")).also("osc 52 paste security reading always never").means(&[("ask", "Ask", ""), ("always", "Allow", "Any program can see copied passwords"), ("never", "Deny", "")]).docs("Editors on remote hosts need this to paste. Any output can request it, and the clipboard may hold a password.", &[("ask", "A request appears in the status bar. Click it to answer.")]),
-            row("clipboard.write", "Write", "", choice(Leave::WORDS), json!("always")).also("osc 52 copy security writing always never replace").means(&[("ask", "Ask", ""), ("always", "Allow", "Any program can replace what you copied"), ("never", "Deny", "")]).docs("Editors on remote hosts need this to copy. What was in the clipboard is replaced and cannot be recovered.", &[("ask", "A request appears in the status bar. Click it to answer.")]),
+            row("clipboard.read", "Read", "", choice(Leave::WORDS), json!("ask")).also("osc 52 paste security reading always never").means(&[("ask", "Ask", ""), ("always", "Allow", "Any program can see copied passwords"), ("never", "Deny", "")]).docs("Editors on remote hosts need this to paste. Any output can request it, and the clipboard may hold a password.", &[("ask", "A request appears in the status bar. Click it to answer."), ("never", "Programs cannot read the clipboard, and no request is shown.")]),
+            row("clipboard.write", "Write", "", choice(Leave::WORDS), json!("always")).also("osc 52 copy security writing always never replace").means(&[("ask", "Ask", ""), ("always", "Allow", "Any program can replace what you copied"), ("never", "Deny", "")]).docs("Editors on remote hosts need this to copy. What was in the clipboard is replaced and cannot be recovered.", &[("ask", "A request appears in the status bar. Click it to answer."), ("never", "Programs cannot change the clipboard, and no request is shown. Copying text yourself still works.")]),
         ]),
         ("files", vec![
-            row("transfer.receive", "Incoming", "", choice(Leave::WORDS), json!("ask")).also("download security programs send computer always never").means(&[("ask", "Ask", ""), ("always", "Allow", "Any program can save files on this computer without asking"), ("never", "Deny", "")]).docs("Lets tools like `kitten transfer` save files, including from a remote host, only in the chosen folder. On Windows, kitty protocol files arrive with the app's newer default console. If it cannot start or `shell.console` is `system`, the system console loses them. The iTerm2 protocol works with both.", &[("ask", "A request appears in the status bar. Click it to answer."), ("always", "Risky: any output can save files in the received files folder.")]),
-            row("transfer.send", "Outgoing", "", choice(Leave::WORDS), json!("ask")).also("upload security computer always never").means(&[("ask", "Ask", ""), ("always", "Allow", "Programs on any computer can take your files without asking"), ("never", "Deny", "")]).docs("Lets tools like `kitten transfer` copy files from this computer to a remote host. On Windows, sending over the kitty protocol works with the app's newer default console. If it cannot start or `shell.console` is `system`, the system console is used and sending does not work.", &[("ask", "A request appears in the status bar. Click it to answer."), ("always", "Risky: any program, even on remote hosts, can read any file you can open.")]),
+            row("transfer.receive", "Incoming", "", choice(Leave::WORDS), json!("ask")).also("download security programs send computer always never").means(&[("ask", "Ask", ""), ("always", "Allow", "Any program can save files on this computer without asking"), ("never", "Deny", "")]).docs("Lets tools like `kitten transfer` save files, including from a remote host, only in the chosen folder. On Windows, kitty protocol files arrive with the app's newer default console. If it cannot start or `shell.console` is `system`, the system console loses them. The iTerm2 protocol works with both.", &[("ask", "A request appears in the status bar. Click it to answer."), ("always", "Risky: any output can save files in the received files folder."), ("never", "Programs cannot save files on this computer through file transfer, and no request is shown.")]),
+            row("transfer.send", "Outgoing", "", choice(Leave::WORDS), json!("ask")).also("upload security computer always never").means(&[("ask", "Ask", ""), ("always", "Allow", "Programs on any computer can take your files without asking"), ("never", "Deny", "")]).docs("Lets tools like `kitten transfer` copy files from this computer to a remote host. On Windows, sending over the kitty protocol works with the app's newer default console. If it cannot start or `shell.console` is `system`, the system console is used and sending does not work.", &[("ask", "A request appears in the status bar. Click it to answer."), ("always", "Risky: any program, even on remote hosts, can read any file you can open."), ("never", "Programs cannot read files from this computer through file transfer, and no request is shown.")]),
             row("transfer.folder", "Save folder", "Uses Downloads when empty", Kind::Path.optional(), Value::Null).also("download directory received").docs("Leave empty to use the Downloads folder. Programs cannot save files outside this folder.", &[]),
-            row("transfer.same_name", "Existing files", "", choice(crate::transfer::rules::Same::WORDS), json!("number")).also("download overwrite received replace taken already").means(&[("number", "Keep both", ""), ("replace", "Overwrite", "Old file is lost and cannot be recovered")]).docs("", &[("number", "Saves the new file with a number, such as `photo (2).png`, so both stay."), ("replace", "Overwrites the existing file and deletes its old content. This cannot be undone.")]),
+            row("transfer.same_name", "Existing files", "", choice(crate::transfer::rules::Same::WORDS), json!("number")).also("download overwrite received replace taken already").means(&[("number", "Keep both", ""), ("replace", "Overwrite", "Old file is lost and cannot be recovered")]).docs("Sets what happens when a program sends a file and the folder for received files already has one with that name.", &[("number", "Saves the new file with a number, such as `photo (2).png`, so both stay."), ("replace", "Overwrites the existing file and deletes its old content. This cannot be undone.")]),
         ]),
         ("outside", vec![{
             let mut row = row(outside::SETTING, "Access", "Resets to none when you quit", choice(&outside::LEVELS), json!("nothing")).also("api automation remote control mcp ai agent security outside everything").means(&[
@@ -526,11 +540,11 @@ fn permissions() -> Groups {
                 ("reading", "Read only", ""),
                 ("arranging", "Rearrange", ""),
                 ("everything", "Full", "Scripts can run commands as you"),
-            ]).docs("Lets scripts, test tools, and AI assistants use the app. The window shows when it is in use. Resets on quit and must be set here by hand.", &[("nothing", "Refuses all access from outside tools."), ("reading", "Outside tools can read pane text and the list of tabs, but change nothing."), ("arranging", "Can also move, resize, or switch tabs and panes. No typing, opening, closing, or starting."), ("everything", "Outside tools can also type and run commands as if they were you.")]);
+            ]).docs("Lets scripts, test tools, and AI assistants use the app. The window shows when it is in use. Resets on quit and must be set here by hand.", &[("nothing", "Refuses all access from outside tools."), ("reading", "Programs can only see window text, screenshots, tabs, panes, recent commands, and settings, not files, environment variables, or shortcuts."), ("arranging", "Programs can also move, resize, and switch tabs and panes. They see the same things and cannot type, open, close, start, or add anything."), ("everything", "Programs can also type, run commands and read files as if they were you.")]);
             row.0.scope = SettingScope::Hand;
             row
         },
-            row("window.control", "Window control", "", choice(Allowed::WORDS), json!("size")).also("resize move minimize maximize position geometry xtwinops").means(&[("nothing", "None", ""), ("size", "Size only", ""), ("everything", "Full", "")]).docs("By default, a program can only resize the window; other values block changes or also allow moving, minimizing, maximizing, and making it fill the screen. This applies only while the pane is alone in its window. A program can never bring the window to the front, only mark it as needing attention.", &[]),
+            row("window.control", "Window control", "", choice(Allowed::WORDS), json!("size")).also("resize move minimize maximize position geometry xtwinops").means(&[("nothing", "None", ""), ("size", "Size only", ""), ("everything", "Full", "")]).docs("Controls which window changes are allowed when programs in a pane send escape sequences. Size, position, and full screen change only if the window has a single pane. Programs can never bring the window to the front.", &[("nothing", "All window requests from programs are ignored."), ("size", "Programs can only change how many rows and columns the window has."), ("everything", "Programs can also move, minimize, and maximize the window, switch it to full screen, and mark it as needing attention.")]),
             row("input.key_overrides", "Function key overrides", "Can type unexpected text when pressed, such as a command", Kind::Bool, json!(false)).also("decudk udk function keys programmable fkeys").docs("When on, programs can assign text to function keys so pressing one types that text into the terminal. It is off by default because a program could make a key type a command you did not choose. Only some older programs need it.", &[]),
             row("panes.checksums", "Screen checksums", "Can expose output from other programs", Kind::Bool, json!(false)).also("checksum decrqcra vttest esctest screen testing").docs("When on, programs can request a checksum of what is on the screen, which terminal test tools need. It is off by default because a checksum can reveal what other programs printed there. Turn it on only while testing.", &[]),
         ]),
@@ -539,7 +553,7 @@ fn permissions() -> Groups {
 
 fn plugins() -> Groups {
     vec![("plugins", vec![
-        row("plugins.enabled", "Enabled", "Set permissions like `weather = [\"network\"]`", map(manifest::rights()), json!({})).also("extensions addons run").docs("Put plugins in the `plugins` folder next to the settings file. Set permissions like `weather = [\"network\"]`. Plugins needing more stay off.", &[]),
+        row("plugins.enabled", "Enabled", "To enable: `notes = [\"files\"]` (plugin name, permissions)", map(manifest::rights()), json!({})).also("extensions addons run").docs("Plugins go in the `plugins` folder next to the settings file. Allow permissions like `notes = [\"files\"]`. A plugin needing more stays off.", &[]),
         row("plugins.features", "Built-in", "", choice(&features::NAMES).list(), json!(features::USUAL)).also("extensions hints projects segments git clock lua").docs("Turn on extra features that come with the app. If you install a plugin with the same name, yours is used instead.", &[]),
     ])]
 }
@@ -565,6 +579,18 @@ mod tests {
             assert!(s.title.chars().count() <= 24, "{}: its title is too long", s.id);
         }
         assert!(PAGES.iter().all(|p| all.iter().any(|s| s.page.split('/').next() == Some(p.id))));
+    }
+
+    /// The surface has every text of the settings, the actions and the events.
+    #[test]
+    fn no_text_has_a_name_in_braces_that_was_to_be_filled_in() {
+        let braced = regex::Regex::new(r"\{[a-z_]+\}").unwrap();
+        // The person writes these themselves, and they are filled in as a file is opened.
+        let theirs = ["{file}", "{line}", "{column}"];
+        let shown = include_str!("../surface.json");
+        let left: Vec<_> = braced.find_iter(shown).map(|m| m.as_str()).filter(|name| !theirs.contains(name)).collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(braced.is_match(shown), "it looks for nothing");
     }
 
     /// People look for one row among many, and do not read. The plugins that come with the app
@@ -611,7 +637,7 @@ mod tests {
         let named = |systems: &[System]| all.iter().filter(|s| s.systems == systems).map(|s| s.id.as_str()).collect::<Vec<_>>();
         for (systems, ids) in [
             (system::FRAME, &["window.frame", "window.buttons"][..]),
-            (system::OPTION, &["input.option", "input.secure"]),
+            (system::OPTION, &["app.default_terminal", "input.option", "input.secure"]),
             (system::SCOPES, &["shell.own_scope"]),
             (system::CTRL_ALT, &["shell.console", "input.ctrl_alt_is_altgr"]),
             (system::CONSOLES, &["shell.console", "input.ctrl_alt_is_altgr"]),

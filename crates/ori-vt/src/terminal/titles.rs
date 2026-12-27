@@ -39,7 +39,7 @@ impl Titles {
     }
 
     /// What brings all of it about in another terminal.
-    pub(super) fn again(&self, out: &mut String) {
+    pub(super) fn again(&self, out: &mut dyn Write) {
         // The window's come first, as each of them ends the name of the tab.
         for title in &self.kept.window {
             let _ = write!(out, "\x1b]2;{title}\x07\x1b[22;2t");

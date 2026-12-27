@@ -2,6 +2,7 @@
 //! when somebody asks and at no other time, and nothing is kept of them: what is gone is
 //! gone from the list, and what came is there.
 
+pub use crate::system::{Found, shown};
 use crate::app::{App, Signal};
 use crate::commands::{act, Declared, Outcome};
 use crate::console::Console;
@@ -14,21 +15,11 @@ use ori_core::{Effect, Kind, Right, Schema, Values};
 use ori_mux::WindowId;
 use ori_pty::Spec;
 use ori_vt::Terminal;
-use ori_vt::unseen::is_unseen;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// A shell of the system, or a system within it that has one.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Found {
-    pub title: String,
-    /// What tells it from others of that name.
-    pub detail: String,
-    pub command: Vec<String>,
-}
 
 /// One to choose: a profile of the person, or something found.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -60,22 +51,6 @@ const PLACES: [(&str, &str, &str, &str); 3] = [("tab", "ctrl+t", "Open in new ta
 
 /// The name of the list while it is open.
 const LIST: &str = "shell.choose";
-/// A name longer than this is there to push something else out of sight.
-const LONGEST: usize = 60;
-/// A path longer than this would leave the name beside it too little room.
-const LONGEST_PATH: usize = 40;
-
-/// A name from outside as it can be shown: with nothing in it that does not show, or that
-/// turns the letters around.
-pub fn shown(name: &str) -> String {
-    name.chars().filter(|c| !is_unseen(*c)).take(LONGEST).collect()
-}
-
-/// A path as it can be shown. The end of a long one tells it from others.
-pub fn shown_path(path: &str) -> String {
-    let long = path.chars().count().saturating_sub(LONGEST_PATH);
-    if long == 0 { shown(path) } else { format!("…{}", shown(&path.chars().skip(long + 1).collect::<String>())) }
-}
 
 /// The name a program is known by, whatever its path and ending.
 fn stem(program: &str) -> String {
@@ -324,7 +299,7 @@ pub fn commands() -> Vec<Declared> {
             app.look_for_shells(app.windows[at].id, place)?;
             Ok(Outcome::DONE)
         }),
-        act("shell.list", "Returns installed shells and all profiles", "Scripting", Effect::Reads, Schema::default(), |app, _, _, _| {
+        act("shell.list", "Returns installed shells and all profiles", "Scripting", Effect::Risks, Schema::default(), |app, _, _, _| {
             let wanted = app.wanted_shells();
             Ok(Outcome::Later(Box::new(move |_, done| {
                 std::thread::Builder::new().name("shells".into()).spawn(move || {
@@ -433,15 +408,6 @@ mod tests {
             assert_eq!(of(bad), None, "{bad:?}");
         }
         assert_eq!(inside(&words("bash"), "/home/me"), None);
-    }
-
-    #[test]
-    fn a_name_from_outside_is_shown_without_what_does_not_show() {
-        assert_eq!(shown("Ub\u{202e}un\ntu\u{1b}[31m\u{200b}"), "Ubuntu[31m");
-        assert_eq!(shown(&"x".repeat(500)).len(), LONGEST);
-        let long = shown_path(&format!("/{}/2022/Tools", "x".repeat(80)));
-        assert!(long.starts_with('…') && long.ends_with("/2022/Tools") && long.chars().count() == LONGEST_PATH, "{long}");
-        assert_eq!(shown_path("/bin/fish"), "/bin/fish");
     }
 
     #[test]

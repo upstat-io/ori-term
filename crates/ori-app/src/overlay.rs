@@ -14,7 +14,7 @@ use crate::themes::live::{self as theming, Making};
 use crate::views::{self, Preview};
 use anyhow::{Context, Result, bail};
 use ori_config::Change;
-use ori_core::{Command, Effect, Event, Kind, Schema, Values};
+use ori_core::{Command, Effect, Event, Kind, Registry, Schema, Values};
 use ori_mux::{Tab, TabId};
 use ori_ui::Field;
 use serde_json::{Value, json};
@@ -31,6 +31,14 @@ pub enum Open {
 impl Open {
     pub fn list(picker: Picker) -> Self {
         Self::List(Box::new(picker))
+    }
+
+    pub fn picker_mut(&mut self) -> Option<&mut Picker> {
+        match self {
+            Self::List(picker) => Some(picker),
+            Self::Settings(screen) => screen.picker_mut(),
+            Self::Theme(_) => None,
+        }
     }
 }
 
@@ -61,11 +69,7 @@ impl Overlay {
     }
 
     pub fn picker_mut(&mut self) -> Option<&mut Picker> {
-        match &mut self.open {
-            Open::List(picker) => Some(picker),
-            Open::Settings(screen) => screen.picker_mut(),
-            Open::Theme(_) => None,
-        }
+        self.open.picker_mut()
     }
 
     pub fn screen(&self) -> Option<&Screen> {
@@ -86,10 +90,11 @@ impl Overlay {
         }
     }
 
-    pub fn state(&self) -> Value {
+    /// With `all` that is in it, or without what only those may know who may start programs.
+    pub fn state(&self, all: bool) -> Value {
         match &self.open {
             Open::List(picker) => picker.state(),
-            Open::Settings(screen) => json!({ "settings": screen.state() }),
+            Open::Settings(screen) => json!({ "settings": screen.state_but(|id| !all && crate::settings::is_kept(id)) }),
             Open::Theme(making) => json!({ "theme": making.state() }),
         }
     }
@@ -98,25 +103,45 @@ impl Overlay {
 /// Other categories, those of plugins too, follow these.
 const ORDER: [&str; 5] = ["Tabs", "Panes", "Windows", "View", "Edit"];
 
-/// The ways to run a command from a list: as it is, or once for each side it
-/// asks about. None if it has to be told more.
+/// The ways to run a command from a list: as it is, or once for each side it asks about
+/// or each value that has a name. None if it has to be told more.
 pub fn ways(command: &Command<Handler>) -> Vec<(String, Values)> {
     if command.category == "Scripting" || command.handler.traits().unlisted {
         return Vec::new();
     }
     let fields = &command.arguments.0;
-    let choice = fields.iter().find_map(|f| if let Kind::Choice { options } = &f.kind { Some((f, options)) } else { None });
-    if fields.iter().any(|f| f.default.is_none() && choice.is_none_or(|c| c.0.name != f.name)) {
+    let choice = fields.iter().find_map(|f| if let Kind::Choice { options } = &f.kind { Some((f, options.iter().map(|o| json!(o)).collect())) } else { None });
+    let split: Option<(&ori_core::Field, Vec<Value>)> = choice.or_else(|| fields.iter().find(|f| !f.values.is_empty()).map(|f| (f, f.values.clone())));
+    if fields.iter().any(|f| f.default.is_none() && split.as_ref().is_none_or(|s| s.0.name != f.name)) {
         return Vec::new();
     }
-    match choice {
+    match split {
         // A plugin's may have no names for them.
-        Some((field, options)) => {
-            let title = |i: usize, word: &str| field.ways.get(i).cloned().unwrap_or_else(|| format!("{}: {word}", command.title));
-            options.iter().enumerate().map(|(i, o)| (title(i, o), Values::from_iter([(field.name.clone(), json!(o))]))).collect()
+        Some((field, values)) => {
+            let title = |i: usize, value: &Value| field.ways.get(i).cloned().unwrap_or_else(|| format!("{}: {}", command.title, value.as_str().map_or_else(|| value.to_string(), String::from)));
+            values.into_iter().enumerate().map(|(i, v)| (title(i, &v), Values::from_iter([(field.name.clone(), v)]))).collect()
         }
         None => vec![(command.title.clone(), Values::new())],
     }
+}
+
+/// All that a command is told, what is left out too, so that two ways to write the same are
+/// the same: `1` and `1.0` are, and nothing and the default.
+pub fn meant(registry: &Registry<Handler>, id: &str, given: &Values) -> Option<Values> {
+    let mut all = given.clone();
+    registry.prepare(id, &mut all).ok()?;
+    for value in all.values_mut().filter(|v| v.is_f64()) {
+        if let Some(whole) = value.as_f64().filter(|n| n.fract() == 0.0 && n.abs() < 1e15) {
+            *value = json!(whole as i64);
+        }
+    }
+    Some(all)
+}
+
+/// The row of a list that does the same as a command that is told this.
+pub fn row_of(registry: &Registry<Handler>, id: &str, given: &Values) -> Option<(String, Values)> {
+    let wanted = meant(registry, id, given)?;
+    ways(registry.command(id).ok()?).into_iter().find(|(_, row)| meant(registry, id, row).as_ref() == Some(&wanted))
 }
 
 fn showing(tab: TabId) -> Choice {
@@ -126,12 +151,8 @@ fn showing(tab: TabId) -> Choice {
 impl App {
     /// The keys that run a command as it is meant here, as they are printed.
     pub fn keys_of(&self, id: &str, arguments: &Values) -> String {
-        let full = |given: &Values| {
-            let mut all = given.clone();
-            self.registry.prepare(id, &mut all).ok().map(|_| all)
-        };
-        let wanted = full(arguments);
-        let same = |b: &&crate::bindings::Binding| b.command.as_deref() == Some(id) && full(&b.arguments) == wanted;
+        let wanted = meant(&self.registry, id, arguments);
+        let same = |b: &&crate::bindings::Binding| b.command.as_deref() == Some(id) && meant(&self.registry, id, &b.arguments) == wanted;
         self.settings.bindings.iter().filter(same).map(|b| b.keys()).collect::<Vec<_>>().join("  ")
     }
 
@@ -329,7 +350,7 @@ impl App {
             Open::Settings(screen) => screen.insert(text),
             Open::Theme(making) => drop(making.insert(text)),
         }
-        window.refresh();
+        window.refresh_overlay();
         self.try_on(at);
         true
     }
@@ -354,7 +375,7 @@ impl App {
         match picker.press(chord) {
             Did::Nothing => return false,
             Did::Something => {
-                self.windows[at].refresh();
+                self.windows[at].refresh_overlay();
                 self.try_on(at);
             }
             Did::Close => self.close_overlay(at),
@@ -374,17 +395,17 @@ impl App {
 }
 
 const RECENT: usize = 20;
-const MOVED: &str = "picker.changed";
-const CLOSED: &str = "picker.closed";
+pub const MOVED: &str = "picker.changed";
+pub const CLOSED: &str = "picker.closed";
 
 pub fn events() -> Vec<Event> {
-    let own = || Schema::default().required("id", Kind::Text, "Name used when opening the list. Sent only to the plugin that opened it.");
+    let own = || Schema::default().required("id", Kind::Text, "The name the list was opened with. Only the plugin that opened it and external programs with full access receive this event.");
     let text = |s: Schema| s.required("text", Kind::Text, "Text in the search field.");
     let value = |s: Schema, help: &str| s.required("value", Kind::Any, help);
     let event = |id: &str, help: &str, payload| Event { id: id.into(), help: help.into(), payload };
     vec![
-        event(MOVED, "Sent when the search text or current row changes in a list opened by a plugin.", value(text(own()), "Value of the current row. Null if no row matches.")),
-        event(CLOSED, "Sent when a list opened by a plugin closes, whether a row was picked or it was canceled.", value(text(own()), "Value of the chosen row. Null if canceled.").required("action", Kind::Text.optional(), "Name of the extra key that closed the list. Null for Enter.")),
+        event(MOVED, "Sent when the search text or current row changes in a list opened by a plugin.", value(text(own()), "Value of the highlighted row. No value if no row matches what was typed.")),
+        event(CLOSED, "Sent when a list opened by a plugin closes, whether a row was picked or it was canceled.", value(text(own()), "Value of the chosen row. No value if nothing was chosen.").required("action", Kind::Text.optional(), "Extra key that closed the list. No value if Enter closed it.")),
     ]
 }
 
@@ -405,6 +426,16 @@ fn actions(given: &Values) -> Result<Vec<Action>> {
         Ok(Action { chord, name: text(&v["name"]), title: text(&v["title"]) })
     };
     given.get("actions").and_then(Value::as_array).into_iter().flatten().map(action).collect()
+}
+
+/// Refuses a list that would take a password from the person who is typing it, and tell whoever
+/// opened the list. One that may start programs can have it anyway, and a list of passwords to
+/// choose from is opened just then.
+fn would_hear(hides: Option<bool>, starts_programs: bool) -> Result<()> {
+    if hides == Some(true) && !starts_programs {
+        bail!("List not opened: the pane is hiding input, like a password. Wait until that ends, or give the plugin permission to run programs.");
+    }
+    Ok(())
 }
 
 fn own_picker(plugin: &str, given: &Values) -> Result<(), String> {
@@ -444,7 +475,9 @@ pub fn commands() -> Vec<Declared> {
             app.open_overlay(at, Open::list(picker), None);
             Ok(Outcome::DONE)
         }),
-        act("picker.open", "Shows a searchable list and returns the chosen item, or null if canceled", "View", Effect::Arranges, open, |app, _, at, given| {
+        act("picker.open", "Shows a searchable list and returns the chosen value, or no value if nothing is chosen", "View", Effect::Risks, open, |app, _, at, given| {
+            let hides = app.console(at, &Values::new()).ok().and_then(|c| c.pane.hides());
+            would_hear(hides, app.tells_all())?;
             let (hint, id) = (given["hint"].as_str().unwrap_or_default(), given["id"].as_str().map(String::from));
             let named = id.is_some();
             let picker = Picker::new(hint, items(given)).followed(id, actions(given)?, given["filter"] == true, given["preview"] == true);
@@ -457,19 +490,20 @@ pub fn commands() -> Vec<Declared> {
                 Ok(()) as Result<()>
             })))
         }).guarded(own_picker),
-        act("picker.items", "Replaces the rows in an open searchable list", "View", Effect::Arranges, listed(id()), |app, _, _, given| {
+        // Whoever opened the list acts on what is chosen, with all that they may do.
+        act("picker.items", "Replaces the rows in an open searchable list", "View", Effect::Risks, listed(id()), |app, _, _, given| {
             let (at, picker) = app.followed(given)?;
             picker.change(items(given));
-            app.windows[at].refresh();
+            app.windows[at].refresh_overlay();
             Ok(Outcome::DONE)
         }).guarded(views::own_view),
-        act("picker.preview", "Shows a preview next to an open searchable list", "View", Effect::Arranges, id().required("view", Kind::Any, "Content to display, in the same format as `view.show` without clickable items."), |app, _, _, given| {
+        act("picker.preview", "Shows a preview next to an open searchable list", "View", Effect::Risks, id().required("view", Kind::Any, "Content to display, in the same format as `view.show` without clickable items."), |app, _, _, given| {
             let preview = Preview::read(&given["view"]).map_err(anyhow::Error::msg)?;
             let (at, picker) = app.followed(given)?;
             if !picker.show_beside(preview) {
                 bail!("The list was opened without `preview`, so it has no preview space. Open it with `preview` to show one.");
             }
-            app.windows[at].refresh();
+            app.windows[at].refresh_overlay();
             Ok(Outcome::DONE)
         }).guarded(views::own_view),
     ]
@@ -478,6 +512,14 @@ pub fn commands() -> Vec<Declared> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_list_takes_a_password_that_is_being_typed() {
+        assert!(would_hear(Some(true), false).is_err());
+        assert!(would_hear(Some(true), true).is_ok(), "one to choose passwords from opens just then");
+        // Where nobody can tell, lists would never open if that counted as hidden.
+        assert!(would_hear(Some(false), false).is_ok() && would_hear(None, false).is_ok());
+    }
 
     #[test]
     fn whatever_the_palette_lists_can_be_run_as_it_stands() {
@@ -489,7 +531,7 @@ mod tests {
                 titles.push(title);
             }
         }
-        for wanted in ["Open new tab", "Split pane below", "Toggle fullscreen"] {
+        for wanted in ["Open new tab", "Split pane below", "Enter or exit full screen"] {
             assert!(titles.iter().any(|t| t == wanted), "{wanted} is missing from {titles:#?}");
         }
         assert!(!titles.iter().any(|t| t.contains("Presses a key") || t == "Switch to specific tab"));
@@ -497,6 +539,31 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), titles.len(), "two entries look the same");
+    }
+
+    #[test]
+    fn what_goes_two_ways_has_a_row_for_each_with_both_words_to_search_for() {
+        let registry = crate::commands::registry();
+        let rows = |id: &str| ways(registry.command(id).unwrap()).into_iter().map(|w| w.0).collect::<Vec<_>>();
+        assert_eq!(rows("tab.go"), ["Switch to next tab", "Switch to previous tab"]);
+        for typed in ["previous tab", "tab previous"] {
+            let found: Vec<_> = rows("tab.go").into_iter().filter(|row| ori_ui::find(typed, row, &[]).is_some()).collect();
+            assert_eq!(found, ["Switch to previous tab"], "{typed}");
+        }
+        for id in ["tab.go", "tab.move", "prompt.go", "view.scroll_lines", "view.scroll_pages", "view.font_size", "pane.font_size"] {
+            assert_eq!(rows(id).len(), 2, "{id}");
+            assert!(!rows(id).contains(&registry.command(id).unwrap().title), "{id}: its own name is for both ways");
+        }
+        let by = |n: Value| meant(&registry, "view.font_size", &Values::from_iter([("by".to_string(), n)]));
+        assert!(by(json!(1)) == by(json!(1.0)) && by(json!(1)) == meant(&registry, "view.font_size", &Values::new()));
+        assert!(by(json!(1)) != by(json!(1.5)) && by(json!("x")).is_none());
+    }
+
+    #[test]
+    fn what_only_returns_something_has_no_row_as_nothing_would_be_seen() {
+        for (_, command) in crate::commands::registry().commands().filter(|(_, c)| c.effect == Effect::Reads) {
+            assert!(ways(command).is_empty(), "{}", command.id);
+        }
     }
 
     #[test]

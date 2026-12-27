@@ -153,7 +153,7 @@ pub fn commands() -> [Declared; 3] {
             app.run_setup(own, &["--update"], true);
             Ok(Outcome::DONE)
         }),
-        act("app.go_back", "Restore previous version", "App", Effect::Risks, none(), |app, _, _, _| {
+        act("app.go_back", "Undo or redo the last app update", "App", Effect::Risks, none(), |app, _, _, _| {
             let own = app.own_copy()?;
             app.run_setup(own, &["--back"], true);
             Ok(Outcome::DONE)

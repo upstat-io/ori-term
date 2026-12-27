@@ -1,6 +1,6 @@
 //! Whether the desktop goes by how much each pixel of a window covers.
 
-use crate::graphics::Shows;
+use crate::system::Shows;
 use winit::raw_window_handle::RawWindowHandle;
 use x11rb::protocol::xproto::ConnectionExt as _;
 

@@ -6,9 +6,11 @@ use crate::app::App;
 use crate::choice::words;
 use crate::console::Consoles;
 use crate::finding::{BITE, Finding};
+use crate::pace::sooner;
 use crate::pane::Pane;
+use crate::picture::{Hand, Hold, Under};
+use crate::room::Room;
 use crate::theme::{Chrome, Theme};
-use crate::window::{Hold, Under, Window};
 use ori_mux::PaneId;
 use ori_render::folds::Folds;
 use ori_render::quad::{Quad, Rect, Rgba};
@@ -382,34 +384,38 @@ pub struct Strip {
     pub bar: Option<Bar>,
 }
 
-impl Window {
-    /// Brings the bars up to date. Says whether one looks different.
-    pub fn follow_bars(&mut self, shown: &[(&ori_mux::Pane, ori_mux::Rect)], consoles: &Consoles, theme: &Theme, now: Instant) -> bool {
-        let (room, mut changed) = (self.room(), false);
-        for strip in &mut self.strips {
-            let Some(console) = shown.iter().find(|(p, _)| p.id == strip.pane).and_then(|(p, _)| consoles.get(&p.content)) else { continue };
-            let (can, stands) = shows(self.style.scrollbar, &console.pane);
-            strip.live = can;
-            let lit = can && match self.hold {
-                Some((_, hold)) => matches!(hold, Hold::Scrollbar(pane, _) if pane == strip.pane),
-                None => self.overlay.is_none() && self.under == Under::Scrollbar(strip.pane),
-            };
-            let Some(track) = room.track(strip.rect).filter(|_| stands || lit) else {
-                changed |= strip.bar.take().is_some();
-                continue;
-            };
-            let (new, due) = strip.bar.get_or_insert_with(Bar::new).update(&console.pane, track, lit, &theme.chrome, now);
-            changed |= new;
-            self.deadline = self.deadline.into_iter().chain(due).min();
-        }
-        changed
+/// The pane whose bar the pointer has hold of or is on.
+pub fn lit(hand: &Hand, covered: bool) -> Option<PaneId> {
+    match (hand.hold, hand.under) {
+        (Some(Hold::Scrollbar(pane, _)), _) => Some(pane),
+        (None, Under::Scrollbar(pane)) if !covered => Some(pane),
+        _ => None,
     }
+}
 
-    /// The bar that a point is on, if there is one to have hold of.
-    pub fn strip_at(&self, layout: &ori_mux::Layout, x: i32, y: i32) -> Option<PaneId> {
-        let strip = self.strips.iter().find(|s| s.live && s.rect.contains(x, y))?;
-        layout.panes.iter().any(|p| p.0 == strip.pane).then_some(strip.pane)
+/// Brings the bars up to date. Says whether one looks different, and when to look again.
+pub fn follow(strips: &mut [Strip], (room, wanted, lit): (&Room, Shows, Option<PaneId>), shown: &[(&ori_mux::Pane, ori_mux::Rect)], consoles: &Consoles, theme: &Theme, now: Instant) -> (bool, Option<Instant>) {
+    let (mut changed, mut again) = (false, None);
+    for strip in strips {
+        let Some(console) = shown.iter().find(|(p, _)| p.id == strip.pane).and_then(|(p, _)| consoles.get(&p.content)) else { continue };
+        let (can, stands) = shows(wanted, &console.pane);
+        strip.live = can;
+        let lit = can && lit == Some(strip.pane);
+        let Some(track) = room.track(strip.rect).filter(|_| stands || lit) else {
+            changed |= strip.bar.take().is_some();
+            continue;
+        };
+        let (new, due) = strip.bar.get_or_insert_with(Bar::new).update(&console.pane, track, lit, &theme.chrome, now);
+        changed |= new;
+        sooner(&mut again, due);
     }
+    (changed, again)
+}
+
+/// The pane whose bar a point is on, if there is one to have hold of.
+pub fn strip_at(strips: &[Strip], layout: &ori_mux::Layout, x: i32, y: i32) -> Option<PaneId> {
+    let strip = strips.iter().find(|s| s.live && s.rect.contains(x, y))?;
+    layout.panes.iter().any(|p| p.0 == strip.pane).then_some(strip.pane)
 }
 
 impl App {

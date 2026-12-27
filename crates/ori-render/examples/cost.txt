@@ -56,6 +56,12 @@ a page of a soft font      copy   1398.9k  5139 build   5779.3k   403 list     7
 the same moved on          copy   3173.0k  9729 build   3287.6k     0 list     72.8k     1  5002 quads, picture 5c665c3f04a4d38e
 a key among those          copy    155.0k   206 build     68.9k     1 list     71.5k     1  4903 quads, picture f611ed0ffd36b830
 -- 1147 bytes remember them
+a page of text             copy   2062.5k    51 build   5440.7k   524 list     49.3k     1  3182 quads, picture a699b986c475700a
+the same with contrast     copy     88.5k     1 build   7552.1k     0 list     49.2k     1  3182 quads, picture 181e86ca482610fa
+-- drawn by the processor: 15856.2k instructions, 0 allocations
+a page of colours          copy    184.4k    52 build   5285.4k   328 list    138.7k     2  10000 quads, picture 299da667e3505cc8
+the same with contrast     copy     88.5k     1 build  17207.4k   407 list    138.8k     2  10000 quads, picture a932849bc677777d
+-- drawn by the processor: 30876.0k instructions, 0 allocations
 
 $ cost 60 200 gpu
 60 x 200 cells of 10 x 21 pixels
@@ -117,3 +123,9 @@ a page of a soft font      copy   3135.4k 12159 build  10407.7k   523 list    16
 the same moved on          copy   7698.4k 23349 build   7834.6k     0 list    165.3k     1 gpu    192.7k    61  12002 quads, picture 0754466584ede378
 a key among those          copy    291.7k   406 build    134.3k     1 list    162.7k     1 gpu    190.4k    61  11803 quads, picture 1f3edf5ffb34dda7
 -- 1147 bytes remember them
+a page of text             copy   4888.8k    61 build   6390.1k   614 list     59.2k     1 gpu    137.0k    67  3831 quads, picture 12a40ca8e93d6083
+the same with contrast     copy     91.7k     1 build   9114.5k     0 list     59.0k     1 gpu    108.9k    61  3831 quads, picture 3e3b7533586c53ad
+-- drawn by the processor: 19889.5k instructions, 0 allocations
+a page of colours          copy    290.8k    62 build  12194.8k   448 list    322.2k     2 gpu    383.7k    67  24000 quads, picture 3fa715f05cccc7ca
+the same with contrast     copy     91.7k     1 build  39052.7k   488 list    322.3k     2 gpu    364.7k    61  24000 quads, picture 3239677b53453266
+-- drawn by the processor: 74098.7k instructions, 0 allocations

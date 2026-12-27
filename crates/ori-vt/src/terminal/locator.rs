@@ -1,6 +1,7 @@
 //! DEC's locator: a program is told of the pointer when it asks, when a button goes down or
 //! up, or when the pointer leaves a rectangle that it gave.
 
+use super::again::Out;
 use super::{Machine, Terminal};
 use crate::input::event::{Button, Mouse, Spot};
 use crate::parser::Params;
@@ -58,7 +59,7 @@ impl Locator {
     }
 
     /// What a program set, for one that goes on with it.
-    pub(super) fn again(&self, out: &mut String) {
+    pub(super) fn again(&self, out: &mut dyn Write) {
         if !self.on {
             return;
         }
@@ -73,13 +74,6 @@ impl Locator {
             let _ = write!(out, "\x1b[{top};{left};{bottom};{right}'w");
         }
     }
-
-    /// Everything but the rectangle, in [`Self::BITS`] bits.
-    pub(super) fn bits(&self) -> u8 {
-        [self.on, self.once, self.pixels, self.downs, self.ups].iter().fold(0, |bits, &on| bits << 1 | on as u8)
-    }
-
-    pub(super) const BITS: usize = 5;
 }
 
 impl Terminal {
@@ -106,6 +100,8 @@ impl Terminal {
         }
         let mut out = String::new();
         if locator.on && told {
+            // A report can turn it off, or end its rectangle.
+            self.state.manner = None;
             if let Some((_, event)) = known.filter(|_| if down { locator.downs } else { locator.ups }) {
                 out += &locator.report(event + !down as u8, spot);
             }

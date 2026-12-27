@@ -3,7 +3,7 @@
 //! file is ever held in memory.
 
 use super::names::{self, inner, numbered, split, top};
-use super::rules::{End, Hears, MOST_FILES, Progress, Same};
+use super::rules::{End, Heard, Hears, MOST_FILES, Progress, Same};
 use crate::system::{Folder, permissions, read_same, settle_file};
 use flate2::Compression;
 use flate2::write::{ZlibDecoder, ZlibEncoder};
@@ -57,7 +57,9 @@ fn part(word: &str) -> String {
 
 impl Mark {
     pub fn new(notes: &Path, folder: &Path) -> io::Result<Self> {
-        std::fs::create_dir_all(notes)?;
+        if !ori_config::file::folder(notes)? {
+            return Err(ErrorKind::NotFound.into());
+        }
         let word = format!("ori-term-{:016x}", RandomState::new().hash_one(std::process::id()));
         let path = notes.join(&word);
         let mut held = File::create_new(&path)?;
@@ -151,6 +153,8 @@ struct Coming {
     /// Where it goes, by names of ours, and how it will be called there.
     inside: Vec<String>,
     name: String,
+    /// What the person said of taken names when they agreed to this one.
+    same: Same,
     into: Option<(String, Output)>,
     /// What its program was last told is there.
     told: u64,
@@ -203,10 +207,22 @@ impl<'a, S: FnMut(String)> Incoming<'a, S> {
     pub fn run(mut self, held: Vec<What>, hears: &Hears, stop: &AtomicBool) -> End {
         self.status("", Status::Done { name: None, size: None });
         let mut held = held.into_iter();
-        while let Some(what) = held.next().or_else(|| hears.next()) {
+        while let Some(heard) = held.next().map(Heard::Said).or_else(|| hears.next()) {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
+            let what = match heard {
+                Heard::Said(what) => what,
+                Heard::Same(same) => {
+                    self.same = same;
+                    continue;
+                }
+                Heard::Refused(file) => {
+                    self.refuse(file);
+                    continue;
+                }
+                Heard::Agreed => continue,
+            };
             match what {
                 What::File(entry) => self.begin(entry),
                 What::Data { file, data, last } => self.data(&file, &data, last),
@@ -248,6 +264,14 @@ impl<'a, S: FnMut(String)> Incoming<'a, S> {
             self.end.fault = Some(name.map_or_else(|| why.into(), |name| format!("{}: {why}", names::shown(&name, 60))));
         }
         self.status(file, Status::Fault(fault, why));
+    }
+
+    /// The person does not want this one, which is no fault that they have to hear of.
+    fn refuse(&mut self, file: String) {
+        if self.files.len() < MOST_FILES {
+            self.files.entry(file.clone()).or_insert(Slot::Over);
+        }
+        self.status(&file, Status::Fault(Fault::Refused, "the file transfer was declined"));
     }
 
     fn put_away(&mut self, coming: Coming) {
@@ -308,7 +332,7 @@ impl<'a, S: FnMut(String)> Incoming<'a, S> {
         self.progress.expect(entry.size);
         self.given.insert((inside.clone(), name.clone()));
         let shown = self.shown(&inside, &name);
-        self.files.insert(file.clone(), Slot::File(Box::new(Coming { entry, inside, name, into: None, told: 0 })));
+        self.files.insert(file.clone(), Slot::File(Box::new(Coming { entry, inside, name, same: self.same, into: None, told: 0 })));
         self.status(&file, Status::Started(&shown));
         Ok(())
     }
@@ -418,10 +442,12 @@ impl<'a, S: FnMut(String)> Incoming<'a, S> {
             if coming.entry.size.is_some_and(|size| size != into.written) {
                 return Err((Fault::Failed, "the program sent less data than it announced"));
             }
+            // Before its time is set, which this would change on Windows.
+            self.folder.mark(&part, &into.file);
             settle_file(&into.file, coming.entry.modified, coming.entry.permissions).map_err(|e| wrong(&e, WHY))?;
             Ok(into.written)
         });
-        let (inside, wanted, entry) = (coming.inside.clone(), coming.name.clone(), coming.entry.name.clone());
+        let (inside, wanted, entry, same) = (coming.inside.clone(), coming.name.clone(), coming.entry.name.clone(), coming.same);
         let put = done.and_then(|written| {
             let there = self.within(&inside).map_err(|e| wrong(&e, WHY))?;
             let there = there.as_ref().unwrap_or(&self.folder);
@@ -431,7 +457,7 @@ impl<'a, S: FnMut(String)> Incoming<'a, S> {
                 if name != wanted && self.given.contains(&(inside.clone(), name.clone())) {
                     continue;
                 }
-                match self.folder.put(&part, there, &name, self.same == Same::Replace) {
+                match self.folder.put(&part, there, &name, same == Same::Replace) {
                     Ok(()) => return Ok((name, written)),
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(wrong(&e, WHY)),
@@ -663,7 +689,7 @@ impl<S: Fn(String) -> bool> Outgoing<'_, S> {
         let mut compared: HashMap<String, Entry> = HashMap::new();
         let mut finished = false;
         while heard && !stop.load(Ordering::Relaxed) {
-            let wanted = match hears.next() {
+            let wanted = match hears.said() {
                 Some(What::File(entry)) if entry.delta && compared.len() < MOST_FILES => {
                     compared.insert(entry.file.clone(), entry);
                     continue;
@@ -755,7 +781,7 @@ impl<S: Fn(String) -> bool> Outgoing<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfer::rules::{Answer, Desk};
+    use crate::transfer::rules::{Answer, Desk, Shown};
     use ori_vt::terminal::transfer::{Quiet, Said};
     use std::cell::RefCell;
 
@@ -821,7 +847,7 @@ mod tests {
         desk.take(Said { id: "".into(), what: What::Send { quiet: Quiet::Nothing, waits: false } });
         desk.take(Said { id: "".into(), what: What::File(entry("", "x")) });
         desk.take(Said { id: "".into(), what: What::Finish });
-        let granted = desk.answer(0, Answer::Once).ok().unwrap();
+        let granted = desk.answer(0, Answer::Once, Shown::All).ok().unwrap();
         let told = RefCell::new(Vec::new());
         if whole {
             said.push(What::Finish);
@@ -898,6 +924,42 @@ mod tests {
         let (_, told) = takes(&place, "s", Same::Replace, vec![What::File(entry("1", "/z/d")), data("1", "f", true), What::File(entry("2", "/y/a.txt")), What::File(entry("3", "/x/a.txt")), data("2", "2", true), data("3", "3", true)], true);
         assert!(place.tree().contains(&"d/k=new".into()) && place.tree().contains(&"d (3)=f".into()), "{told:?}");
         assert!(place.tree().contains(&"a.txt=2".into()) && place.tree().contains(&"a (2).txt=3".into()), "{:?}", place.tree());
+    }
+
+    /// Runs a transfer whose question named the first files, then answers for those named later.
+    fn asked_twice(place: &Place, first: Answer, second: Answer) -> (End, Vec<String>) {
+        let desk = Desk::default();
+        let says = |what| desk.take(Said { id: "s".into(), what });
+        says(What::Send { quiet: Quiet::All, waits: true });
+        says(What::File(entry("1", "/a")));
+        let same = |answer| if answer == Answer::Replace { Same::Replace } else { Same::Number };
+        let granted = desk.answer(0, first, Shown::First(1)).ok().unwrap();
+        [What::File(entry("2", "/b")), What::File(entry("3", "/c")), data("1", "new", true), data("2", "new", true), data("3", "new", true), What::Finish].into_iter().for_each(|what| { says(what); });
+        assert!(desk.answer_later(0, second, Shown::First(2), same(second)));
+        let told = RefCell::new(Vec::new());
+        let mark = Mark::new(&place.0.join("notes"), &place.inbox()).unwrap();
+        let incoming = Incoming::new(Folder::open(&place.inbox()).unwrap(), "~/into".into(), mark, same(first), granted.teller, &granted.progress, |t| told.borrow_mut().push(heard(&t)));
+        let end = incoming.run(granted.held, &granted.hears, &granted.stop);
+        (end, told.into_inner())
+    }
+
+    #[test]
+    fn overwriting_is_for_the_files_that_were_named() {
+        for (first, second, wanted) in [
+            (Answer::Replace, Answer::Once, &["a=new", "b=old", "b (2)=new", "c=new"][..]),
+            (Answer::Once, Answer::Replace, &["a=old", "a (2)=new", "b=new", "c=new"]),
+            (Answer::Replace, Answer::Refused, &["a=new", "b=old"]),
+        ] {
+            let place = Place::new("twice");
+            ["a", "b"].into_iter().for_each(|name| std::fs::write(place.inbox().join(name), "old").unwrap());
+            let (end, told) = asked_twice(&place, first, second);
+            let (mut tree, mut wanted) = (place.tree(), wanted.to_vec());
+            tree.sort();
+            wanted.sort();
+            assert_eq!(tree, wanted, "{told:?}");
+            assert_eq!((end.fault, end.stopped), (None, false));
+            assert_eq!(told.iter().filter(|t| t.contains("EPERM")).count(), if second == Answer::Refused { 2 } else { 0 }, "{told:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -1041,6 +1103,27 @@ mod tests {
         assert_eq!(about("d").mode() & 0o7700, 0o700, "the person can still clear it away");
     }
 
+    /// The system asks before it runs something that came from elsewhere, if it can tell.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn what_comes_bears_the_mark_of_the_system() {
+        let place = Place::new("mark");
+        let named = |file: &str| What::File(Entry { modified: Some(1_500_000_000_000_000_000), permissions: Some(0o444), ..entry(file, &format!("/{file}")) });
+        takes(&place, "s", Same::Number, vec![named("a.exe"), data("a.exe", "x", true), folder("d", "/d"), What::File(entry("in", "/d/in")), data("in", "x", true)], true);
+        for name in ["a.exe", "d/in"] {
+            #[cfg(windows)]
+            assert!(std::fs::read_to_string(place.inbox().join(format!("{name}:Zone.Identifier"))).unwrap().contains("ZoneId=3"), "{name}");
+            #[cfg(target_os = "macos")]
+            {
+                let mut held = [0u8; 64];
+                let count = rustix::fs::getxattr(place.inbox().join(name), "com.apple.quarantine", &mut held[..]).unwrap();
+                assert!(held[..count].starts_with(b"0081;") && held[..count].ends_with(b";ori-term;"), "{name}");
+            }
+        }
+        let modified = std::fs::metadata(place.inbox().join("a.exe")).unwrap().modified().unwrap();
+        assert_eq!(modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_500_000_000);
+    }
+
     #[test]
     fn a_stop_leaves_whole_files_and_no_parts() {
         let place = Place::new("stop");
@@ -1122,7 +1205,7 @@ mod tests {
         desk.take(Said { id: "r".into(), what: What::Receive { quiet: Quiet::All, count: 1 } });
         desk.take(Said { id: "r".into(), what: What::File(entry("", "x")) });
         desk.looked(0);
-        let granted = desk.answer(0, Answer::Once).ok().unwrap();
+        let granted = desk.answer(0, Answer::Once, Shown::All).ok().unwrap();
         said.into_iter().for_each(|what| { desk.take(Said { id: "r".into(), what }); });
         desk.take(Said { id: "r".into(), what: What::Finish });
         let told = RefCell::new(Vec::new());

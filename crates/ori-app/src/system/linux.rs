@@ -33,7 +33,7 @@ pub use font::{GUESSES_FONTS, font_rules, fonts};
 pub use icon::Native;
 pub use keys::Claim;
 pub use mixed::mixes;
-pub use xforward::has_keyboard;
+pub use xforward::{end_startup, has_keyboard};
 pub use notices::Service;
 pub use play::play;
 pub use ring::ring;
@@ -41,20 +41,21 @@ pub use scopes::{has_printed, keep_apart, set_apart};
 pub use tearoff::{SurfaceId, TearOff as Carrier};
 
 use super::News;
-use crate::app::Signal;
+use crate::system::Tell;
 use crate::buttons::{Controls, Order};
 use crate::giving::{Giving, Hears};
-use crate::opening;
 use ori_render::ori_font::Font;
 use accesskit::{ActionHandler, ActivationHandler, DeactivationHandler, TreeUpdate};
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use winit::dpi::PhysicalPosition;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, EventLoopProxy};
-use winit::window::{Fullscreen, Window, WindowAttributes};
+use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial};
+use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+use winit::window::{ActivationToken, Fullscreen, Window, WindowAttributes};
 
 /// What a program gives away, on its way. Letting go of it ends the drag.
 pub enum Gift {
@@ -96,8 +97,8 @@ pub const DRAWS_ANYWHERE: bool = true;
 pub fn taken_over(_: &Window) {}
 
 /// Nobody who starts a program can say it here. Desktops have rules of their own for windows.
-pub fn asked_for() -> crate::workspace::Shown {
-    crate::workspace::Shown::default()
+pub fn asked_for() -> crate::system::Shown {
+    crate::system::Shown::default()
 }
 
 /// Every window is on show from the start.
@@ -116,6 +117,8 @@ const FIRST_LIGHT: Duration = Duration::from_millis(20);
 /// raises its limits for that each time a large piece is freed, until every closed tab leaves
 /// its lines behind. Limits that are set stay as they are.
 pub fn start() {
+    // Each pane takes several files here and in the daemon.
+    ori_pty::open_more();
     loaded::give_back();
     #[cfg(target_env = "gnu")]
     // SAFETY: these change numbers in the allocator, before other threads start.
@@ -133,7 +136,7 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn watch(proxy: &EventLoopProxy<Signal>) -> Self {
+    pub fn watch(proxy: &Tell) -> Self {
         let proxy = proxy.clone();
         let (first, light) = sync_channel(1);
         let order = Arc::new(Mutex::new(None));
@@ -157,7 +160,7 @@ impl Desktop {
                 bus::Desktop::Interface(name) => News::Font(Font::Interface, font::wish(&name)),
                 bus::Desktop::Fixed(name) => News::Font(Font::Mono, font::wish(&name)),
             };
-            proxy.send_event(Signal::System(news)).is_ok()
+            proxy(news)
         });
         Self { light: Some(light), order }
     }
@@ -179,7 +182,22 @@ pub const FILLS_LATER: bool = false;
 pub fn attributes(attributes: WindowAttributes, full_screen: bool) -> WindowAttributes {
     use winit::platform::wayland::WindowAttributesExtWayland;
     // Also the name of the desktop file, which gives the icon where the app is installed.
-    attributes.with_fullscreen(full_screen.then_some(Fullscreen::Borderless(None))).with_name("ori-term", "ori-term")
+    let attributes = attributes.with_fullscreen(full_screen.then_some(Fullscreen::Borderless(None))).with_name("ori-term", "ori-term");
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    let first = !TAKEN.swap(true, Ordering::Relaxed);
+    match start_name(|name| std::env::var(name).ok()).filter(|_| first) {
+        Some(name) => attributes.with_activation_token(ActivationToken::from_raw(name)),
+        None => attributes,
+    }
+}
+
+/// What a menu gave this start, for its first window. It tells the desktop that the person chose
+/// the entry, by which the window gets the keyboard, and ends the sign of waiting. A desktop passes
+/// over one that it does not know, as a shell may still hold that of the terminal it runs in.
+/// Under Wayland the older name counts for nothing: only X11 gives it a meaning.
+fn start_name(variable: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let given = |name| variable(name).filter(|value| !value.is_empty());
+    given(if given("WAYLAND_DISPLAY").is_some() { "XDG_ACTIVATION_TOKEN" } else { "DESKTOP_STARTUP_ID" })
 }
 
 /// Tells where the pointer is on the desktop, where that is told: Wayland does not.
@@ -209,8 +227,8 @@ fn bring(window: &Window, token: Option<String>) -> bool {
     token.is_some_and(|token| forward::bring(window, token))
 }
 
-pub fn hand_over(what: &str, token: opening::Token, failed: impl FnOnce(String) + Send + 'static) -> Result<()> {
-    opening::start(vec!["xdg-open".into(), what.into()], token, failed)
+pub fn hand_over(what: &str, token: crate::system::Token, failed: impl FnOnce(String) + Send + 'static) -> Result<()> {
+    crate::system::set_off(vec!["xdg-open".into(), what.into()], token, failed)
 }
 
 /// Asks the desktop for what lets another program come before this window. It comes as an event.
@@ -245,7 +263,7 @@ pub fn machine() -> Option<String> {
 
 /// Where the person keeps files that came from elsewhere, if the desktop knows.
 pub fn downloads() -> Option<std::path::PathBuf> {
-    let home = crate::settings::home()?;
+    let home = crate::system::home()?;
     let set = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty());
     let file = set.map_or_else(|| home.join(".config"), Into::into).join("user-dirs.dirs");
     let named = std::fs::read_to_string(file).ok().and_then(|dirs| chosen(&dirs, &home));
@@ -266,6 +284,39 @@ fn chosen(dirs: &str, home: &std::path::Path) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One that is made in another way has as many files open as we allowed ourselves.
+    #[test]
+    fn every_program_is_started_in_the_one_way() {
+        fn look(folder: &std::path::Path, bare: &mut Vec<String>) {
+            for file in std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()) {
+                if file.is_dir() {
+                    look(&file, bare);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&file).unwrap();
+                // Tests stand at the end of a file, and what they start is their own.
+                let app = text.split("\nmod tests").next().unwrap_or_default();
+                let lines = app.lines().enumerate().filter(|(_, line)| line.contains("Command::new("));
+                bare.extend(lines.map(|(n, line)| format!("{}:{}: {}", file.display(), n + 1, line.trim())));
+            }
+        }
+        let mut bare = Vec::new();
+        look(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut bare);
+        assert!(bare.is_empty(), "these have to use `ori_pty::program`:\n{}", bare.join("\n"));
+    }
+
+    #[test]
+    fn the_first_window_comes_forward_by_what_its_desktop_gave() {
+        let name = |given: &[(&str, &str)]| start_name(|name| given.iter().find(|(n, _)| *n == name).map(|(_, value)| value.to_string()));
+        let both = [("XDG_ACTIVATION_TOKEN", "token"), ("DESKTOP_STARTUP_ID", "menu_TIME5")];
+        let on = |wayland| name(&[both[0], both[1], ("WAYLAND_DISPLAY", wayland)]);
+        assert_eq!(on("wayland-0").as_deref(), Some("token"));
+        assert_eq!([on(""), name(&both)], ["menu_TIME5"; 2].map(|id| Some(id.into())));
+        assert_eq!(name(&[both[1], ("WAYLAND_DISPLAY", "wayland-0")]), None);
+        assert_eq!(name(&[("XDG_ACTIVATION_TOKEN", ""), ("WAYLAND_DISPLAY", "wayland-0")]), None);
+        assert_eq!(name(&both[..1]), None);
+    }
 
     #[test]
     fn the_desktop_says_where_downloads_go() {

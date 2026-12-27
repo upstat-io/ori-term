@@ -4,6 +4,7 @@
 pub use crate::note::Note;
 
 use anyhow::{Context, Result, bail};
+use ori_pty::peer::Spare;
 use ori_pty::{Size, Terminal, Variables};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, recvmsg, sendmsg};
@@ -65,6 +66,7 @@ pub fn may_ask(_: &Line) -> bool {
 pub struct Listener {
     path: PathBuf,
     listener: UnixListener,
+    spare: Spare,
     woken: UnixStream,
 }
 
@@ -85,7 +87,7 @@ impl Listener {
         let (waker, woken) = UnixStream::pair()?;
         woken.set_nonblocking(true)?;
         listener.set_nonblocking(true)?;
-        Ok((Self { path: path.into(), listener, woken }, Waker(waker)))
+        Ok((Self { path: path.into(), listener, spare: Spare::new(), woken }, Waker(waker)))
     }
 
     /// The next that comes. None if it was woken instead, or if they did not stay.
@@ -93,8 +95,7 @@ impl Listener {
         let mut both = [PollFd::new(&self.listener, PollFlags::IN), PollFd::new(&self.woken, PollFlags::IN)];
         rustix::io::retry_on_intr(|| poll(&mut both, None))?;
         while (&self.woken).read(&mut [0; 64]).is_ok_and(|n| n > 0) {}
-        // With too many files open it is tried again after the next that happens.
-        let Ok((line, _)) = self.listener.accept() else { return Ok(None) };
+        let Ok(line) = self.spare.accept(&self.listener) else { return Ok(None) };
         line.set_nonblocking(false)?;
         Ok(Some(line))
     }

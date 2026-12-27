@@ -2,6 +2,7 @@
 //! them is there before one does. Wherever text goes, it is the screen that all else works
 //! on: what is not written to waits here.
 
+use super::again::Out;
 use super::{Cursor, Event, Machine, Screen, Terminal};
 use crate::grid::{Grid, Point, Size};
 use crate::mode::{Mode, Modes};
@@ -421,7 +422,7 @@ impl Machine {
         std::iter::once(&self.screen).chain(self.hidden.as_deref()).chain(pages).chain(strip)
     }
 
-    pub(super) fn pages_again(&self, out: &mut String) {
+    pub(super) fn pages_again(&self, out: &mut dyn Write) {
         let Some(aside) = &self.aside else { return self.first().saved_again(self.first().saved.as_ref(), out) };
         // The status line comes apart, before the text.
         let Aside { pages: _, active: _, shown: _, apart: _, saved_on: _, strip: _ } = &**aside;
@@ -441,7 +442,7 @@ impl Machine {
             page(aside.saved_on).unwrap_or(&Screen::new(self.size(), 0)).saved_again(Some(saved), out);
         }
         // Where the cursor was left there says which rows a lower screen keeps.
-        let leave = |at: usize, margins: bool, out: &mut String| {
+        let leave = |at: usize, margins: bool, out: &mut dyn Write| {
             let point = page(at).filter(|_| at != aside.active).map_or(Point::default(), |s| s.cursor.point);
             let _ = write!(out, "\x1b[{} P", at + 1);
             // Those of the page that is written to come with the modes.
@@ -460,7 +461,7 @@ impl Machine {
     }
 
     /// The status line, for a terminal that has none.
-    pub(super) fn status_again(&self, out: &mut String) {
+    pub(super) fn status_again(&self, out: &mut dyn Write) {
         // How many rows there are is for whoever gives the next one its size.
         let Some(Strip { page, modes, written_to: _, room: _ }) = self.aside.as_deref().and_then(|a| a.strip.as_deref()) else { return };
         let Page { screen, rows, columns } = page;
@@ -468,16 +469,16 @@ impl Machine {
         screen.again(Some(usize::MAX), out);
         screen.saved_again(screen.saved.as_ref(), out);
         margins_again(rows, columns, screen.grid.size(), out);
-        Self::set(&mut Modes::default(), *modes, &OWN, out);
+        Self::set(&mut Modes::default(), *modes, Modes::of(&OWN), out);
         let from = if modes.get(Mode::Origin) { columns.start } else { 0 };
         screen.place_between(&screen.cursor, (0, from), None, columns, out);
         out.push_str("\x1b[0$}");
     }
 
     /// Has a terminal that got `status_again` write there, and go on after the last letter.
-    pub(super) fn status_goes_on(&self, out: &mut String) {
+    pub(super) fn status_goes_on(&self, out: &mut dyn Write) {
         out.push_str("\x1b[1$}");
-        if self.joinable {
+        if !self.left_out_again(out) && self.joinable {
             let from = if self.modes.get(Mode::Origin) { self.columns.start } else { 0 };
             self.screen.place(&self.screen.cursor, (0, from), Some(self.modes.get(Mode::Insert)), out);
         }
@@ -494,7 +495,7 @@ impl Machine {
 
 /// Those that are not the whole screen. The mode for left and right ones stays set, as it is
 /// wherever there are some.
-fn margins_again(rows: &Range<usize>, columns: &Range<usize>, size: Size, out: &mut String) {
+fn margins_again(rows: &Range<usize>, columns: &Range<usize>, size: Size, out: &mut dyn Write) {
     if *rows != (0..size.rows) {
         let _ = write!(out, "\x1b[{};{}r", rows.start + 1, rows.end);
     }

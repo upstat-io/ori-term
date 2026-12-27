@@ -1,14 +1,14 @@
 //! For systems that have no such thing, or do it by themselves.
 
-use crate::app::Signal;
+use crate::system::Tell;
 use crate::giving::{Giving, Hears};
-use crate::graphics::Shows;
+use crate::system::Shows;
 #[cfg(windows)]
 use anyhow::Result;
 use accesskit::{ActionHandler, ActivationHandler, DeactivationHandler, TreeUpdate};
 use std::sync::Arc;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial};
 use winit::raw_window_handle::{HasDisplayHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -21,7 +21,7 @@ pub const READERS_ASK: bool = true;
 pub enum Carrier {}
 
 impl Carrier {
-    pub fn new(_: &impl HasDisplayHandle, _: EventLoopProxy<Signal>) -> Option<Self> {
+    pub fn new(_: &impl HasDisplayHandle, _: Tell) -> Option<Self> {
         None
     }
 
@@ -95,8 +95,19 @@ pub fn mixes(_: RawWindowHandle) -> Shows {
     Shows::No
 }
 
-/// Brings a window forward. No token is needed.
+/// Brings a window forward, a minimized one too. No token is needed.
 pub fn raise(window: &Window, _: Option<String>) -> bool {
+    // Asked for the keyboard, the window library leaves one where it is that is not on the screen.
+    let minimized = window.is_minimized() == Some(true);
+    #[cfg(windows)]
+    if minimized {
+        window.set_minimized(false);
+    }
+    // A Mac counts it as minimized until it has come all the way, and can hide the whole app.
+    #[cfg(target_os = "macos")]
+    if minimized || objc2::MainThreadMarker::new().is_some_and(|m| objc2_app_kit::NSApplication::sharedApplication(m).isHidden()) {
+        super::call_up(window);
+    }
     window.focus_window();
     true
 }

@@ -17,8 +17,9 @@ use ori_render::quad::Rgba;
 use ori_ui::{Field, find};
 use ori_vt::input::{Key, Mods, Named};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use finder::Finder;
-use pages::{Listed, is_filed, listed, place};
+use pages::{Folded, Listed, is_filed, listed, same};
 use values::{items, read, step, with_item};
 
 pub use keys::{Bound, Row, plain};
@@ -178,6 +179,8 @@ enum Awaited {
 
 pub struct Screen {
     facts: Facts,
+    /// The texts of each entry as they are searched, once somebody does.
+    folded: OnceCell<Vec<Folded>>,
     pages: Vec<Listed>,
     page: usize,
     profile: Option<String>,
@@ -193,6 +196,10 @@ pub struct Screen {
     /// Whether the place with the keyboard has to be on show, which it need not be
     /// after the wheel turned.
     reveal: bool,
+    /// How far down the list of pages is.
+    down: f64,
+    /// The page that this list was last brought to. It is left alone until that is another.
+    brought: Option<usize>,
 }
 
 pub const SAVE: &str = "settings.save";
@@ -209,6 +216,7 @@ impl Screen {
     pub fn new(profile: Option<String>, facts: Facts) -> Self {
         let mut screen = Self {
             facts: Facts::default(),
+            folded: OnceCell::new(),
             pages: Vec::new(),
             page: 0,
             profile,
@@ -221,6 +229,8 @@ impl Screen {
             note: None,
             offset: 0.0,
             reveal: true,
+            down: 0.0,
+            brought: None,
         };
         screen.update(facts);
         screen
@@ -236,6 +246,12 @@ impl Screen {
         };
         self.pages = listed(&facts.entries, self.profile.is_some(), kept);
         self.page = name.and_then(|n| self.pages.iter().position(|p| p.name == n)).unwrap_or(0);
+        // What a setting is called is declared once. A value that changes, as while a number is
+        // pulled along its line, leaves it as it was.
+        let alike = self.facts.entries.len() == facts.entries.len() && self.facts.entries.iter().zip(&facts.entries).all(|(a, b)| Folded::is_shared(&a.setting, &b.setting));
+        if !alike {
+            self.folded.take();
+        }
         self.facts = facts;
         if !self.spots().contains(&self.at) {
             self.at = match self.at {
@@ -283,9 +299,23 @@ impl Screen {
         self.search.text().split_whitespace().map(str::to_lowercase).collect()
     }
 
+    /// The texts of the entry at this place, as they are searched.
+    fn folded(&self, entry: usize) -> &Folded {
+        &self.folded.get_or_init(|| self.facts.entries.iter().map(|e| Folded::of(&e.setting)).collect())[entry]
+    }
+
     /// Why the search found a setting, if nothing else on its row tells.
     fn why(&self, entry: &Entry) -> Option<String> {
-        self.typed().then(|| pages::why(entry, &self.searched()))?
+        if !self.typed() {
+            return None;
+        }
+        let at = self.facts.entries.iter().position(|e| e.setting.id == entry.setting.id)?;
+        pages::why(entry, self.folded(at), &self.sought())
+    }
+
+    /// The words that settings are searched for.
+    fn sought(&self) -> Vec<String> {
+        self.search.text().split_whitespace().map(same).collect()
     }
 
     fn typed(&self) -> bool {
@@ -304,8 +334,8 @@ impl Screen {
             return all.filter(|(i, e)| page.is_some_and(|p| p.has(e) && (p.changed || e.counts())) && (!list || self.records(*i))).map(|(i, _)| i).collect();
         }
         // Beginnings of words fit nearly anything in a long text, so there words count.
-        let words = self.searched();
-        let mut found: Vec<_> = all.clone().filter_map(|(i, e)| Some((place(&e.setting, &words)?, i))).collect();
+        let words = self.sought();
+        let mut found: Vec<_> = all.clone().filter_map(|(i, _)| Some((self.folded(i).place(&words)?, i))).collect();
         if found.is_empty() {
             found = all.filter_map(|(i, e)| find(self.search.text(), &e.setting.title, &[&e.setting.id]).map(|_| (0, i))).collect();
         }
@@ -334,7 +364,7 @@ impl Screen {
         }
         let found: Vec<_> = self.facts.keys.iter().enumerate().filter(|(_, r)| r.has(&words)).map(|(i, _)| i).collect();
         // Whoever looks for keys as such means all of them.
-        let meant = || self.facts.entries.iter().enumerate().any(|(i, e)| self.records(i) && place(&e.setting, &words).is_some());
+        let meant = || (0..self.facts.entries.len()).any(|i| self.records(i) && self.folded(i).place(&self.sought()).is_some());
         if found.is_empty() && meant() { (0..self.facts.keys.len()).collect() } else { found }
     }
 
@@ -485,7 +515,7 @@ impl Screen {
             }
             Spot::Half(more) => (self.finder.more, self.offset) = (more, 0.0),
             Spot::Profile => {
-                let every = Item { title: "Global".into(), detail: "Default for all profiles".into(), keys: String::new(), also: String::new(), choice: crate::picker::Choice::Value(Value::Null) };
+                let every = Item { title: look::GLOBAL.into(), detail: "Default for all profiles".into(), keys: String::new(), also: String::new(), choice: crate::picker::Choice::Value(Value::Null) };
                 let own = self.facts.profiles.iter().map(|p| Item { title: p.clone(), detail: "Profile".into(), choice: crate::picker::Choice::Value(json!(p)), ..every.clone() });
                 let list: Vec<_> = std::iter::once(every.clone()).chain(own).collect();
                 self.pick = Some((Pick::Profile, chosen(&list, "Search or create profile")));
@@ -497,11 +527,11 @@ impl Screen {
                     Kind::Bool => return self.set(i, json!(entry.value != json!(true))),
                     Kind::Choice { .. } if pages::beside(&entry.setting) => return step(&entry.setting.kind, &entry.value, true).map_or(Act::Shown, |v| self.set(i, v)),
                     Kind::Choice { .. } => {
-                        let mut list = chosen(&pages::choices(&entry.setting), &entry.setting.title);
+                        let mut list = chosen(&pages::choices(&entry.setting), &pages::alone(&entry.setting));
                         list.point_at(|c| *c == crate::picker::Choice::Value(entry.value.clone()));
                         self.pick = Some((Pick::Value(i), list));
                     }
-                    _ if !entry.offers.is_empty() => self.pick = Some((Pick::Value(i), chosen(&entry.offers, &entry.setting.title))),
+                    _ if !entry.offers.is_empty() => self.pick = Some((Pick::Value(i), chosen(&entry.offers, &pages::alone(&entry.setting)))),
                     _ => self.edit(i, None),
                 }
             }
@@ -527,7 +557,10 @@ impl Screen {
                 if entry.offers.is_empty() || self.records(i) {
                     self.edit(i, Some(end));
                 } else {
-                    self.pick = Some((Pick::Item(i, end), chosen(&entry.offers, &entry.setting.title)));
+                    let mut list = chosen(&entry.offers, &pages::alone(&entry.setting));
+                    // What a plugin may do is read before it is let in.
+                    list.whole = entry.setting.id == "plugins.enabled";
+                    self.pick = Some((Pick::Item(i, end), list));
                 }
             }
             Spot::Up(i, item) => {
@@ -637,14 +670,22 @@ impl Screen {
         self.offset = 0.0;
     }
 
-    pub fn wheel(&mut self, rows: isize) {
+    /// `pages` if the pointer is on the list of those and not on the settings.
+    pub fn wheel(&mut self, rows: isize, pages: bool) {
+        let by = rows as f64 * 20.0;
         match &mut self.pick {
             Some((_, picker)) => picker.scroll(rows),
+            None if pages => self.down = (self.down + by).max(0.0),
             None => {
-                self.offset = (self.offset + rows as f64 * 20.0).max(0.0);
+                self.offset = (self.offset + by).max(0.0);
                 self.reveal = false;
             }
         }
+    }
+
+    /// The page to have on show in the list.
+    fn pointed(&self) -> usize {
+        if let Spot::Page(p) = self.at { p } else { self.page }
     }
 
     pub fn press(&mut self, chord: Chord) -> Act {
@@ -730,8 +771,8 @@ impl Screen {
             Key::Named(Named::Up) => self.go(-1),
             Key::Named(Named::Down) => self.go(1),
             Key::Named(Named::Tab) => self.go(if mods.has(Mods::SHIFT) { -1 } else { 1 }),
-            Key::Named(Named::PageUp) if !editing => self.wheel(-20),
-            Key::Named(Named::PageDown) if !editing => self.wheel(20),
+            Key::Named(Named::PageUp) if !editing => self.wheel(-20, false),
+            Key::Named(Named::PageDown) if !editing => self.wheel(20, false),
             Key::Named(Named::Enter) if self.at == Spot::Search => {
                 // To what was found first.
                 let first = self.shown().first().copied();
@@ -776,7 +817,8 @@ impl Screen {
         let tell = |spot| {
             let entry = |i: usize| &self.facts.entries[i];
             let item = |i: usize, n: usize| items(&entry(i).value).get(n).cloned().unwrap_or_default();
-            let title = |i: usize| entry(i).setting.title.clone();
+            // What stands over a row is not read out with it.
+            let title = |i: usize| pages::alone(&entry(i).setting);
             let plain = |text: String| (text, String::new(), None);
             match spot {
                 Spot::Search => plain("Search settings".into()),
@@ -785,7 +827,7 @@ impl Screen {
                 Spot::Clear => plain(finder::CLEAR.into()),
                 Spot::Half(more) => (finder::half(more).into(), String::new(), Some(more == self.finder.more)),
                 Spot::Page(p) => (self.pages[p].name.clone(), String::new(), Some(p == self.page && !self.typed())),
-                Spot::Profile => plain(format!("Editing profile: {}", self.profile.as_deref().unwrap_or("all"))),
+                Spot::Profile => plain(self.whose()),
                 Spot::Value(i) if entry(i).setting.kind == Kind::Bool => (title(i), entry(i).setting.help.clone(), Some(entry(i).value == json!(true))),
                 Spot::Value(i) if is_filed(&entry(i).setting) => (format!("{}: {}", title(i), pages::OPEN), entry(i).setting.help.clone(), None),
                 Spot::Value(i) => (format!("{}: {}", title(i), pages::shown(entry(i), &entry(i).value)), self.why(entry(i)).map_or_else(|| pages::told(entry(i)), |why| format!("{} {why}", pages::told(entry(i))).trim().into()), None),
@@ -855,6 +897,22 @@ impl Screen {
             "commands": if self.shown().into_iter().any(|i| self.records(i)) { self.keyed() } else { Vec::new() }.into_iter().map(command).collect::<Vec<_>>(),
             "unsaved": self.facts.unsaved, "revert": self.facts.revert, "offset": self.offset, "rows": self.shown().into_iter().map(row).collect::<Vec<_>>(), "list": self.picker().map(Picker::state),
         })
+    }
+
+    /// The same for somebody who may not know what is in some settings.
+    pub fn state_but(&self, kept: impl Fn(&str) -> bool) -> Value {
+        let mut state = self.state();
+        for row in state["rows"].as_array_mut().into_iter().flatten().filter(|r| r["id"].as_str().is_some_and(&kept)) {
+            row["value"] = Value::Null;
+            row["left_out"] = json!(true);
+        }
+        // What is wrong with it may repeat what was typed.
+        if self.edit.as_ref().is_some_and(|e| kept(&self.facts.entries[e.entry].setting.id)) {
+            state["editing"] = Value::Null;
+            state["problem"] = Value::Null;
+            state["left_out"] = json!(true);
+        }
+        state
     }
 }
 
@@ -985,13 +1043,43 @@ mod tests {
         }
 
         fn areas(&self, width: i32) -> Painted<Area> {
+            self.within(width, 20_000)
+        }
+
+        fn within(&self, width: i32, height: i32) -> Painted<Area> {
             let colors = crate::theme::Theme::built_in().chrome;
             let mut text = Text::new(TextOptions::default(), 2048);
             let view = self.screen.view(&colors, None, "", width as f64, &mut Ruler { text: &mut text, scale: 1.0 });
             let mut out = Painted::default();
-            paint(&view, Rect { x: 0, y: 0, width, height: 20_000 }, colors.surface, 1.0, &mut text, &mut out);
+            paint(&view, Rect { x: 0, y: 0, width, height }, colors.surface, 1.0, &mut text, &mut out);
             out
         }
+    }
+
+    #[test]
+    fn the_wheel_moves_the_list_of_pages_or_the_settings_and_a_chosen_page_is_brought_there() {
+        let mut stage = Stage::new();
+        // The pages in sight, of a window that has no room for all, and how far down both parts are.
+        let shown = |stage: &mut Stage, height| {
+            let out = stage.within(700, height);
+            stage.screen.painted(&out.offsets);
+            let seen: Vec<_> = out.areas.iter().filter_map(|a| if let Area::Setting(Spot::Page(p)) = a.0 { Some(p) } else { None }).collect();
+            (seen, out.offsets)
+        };
+        let last = stage.screen.pages.len() - 1;
+        let (seen, offsets) = shown(&mut stage, 300);
+        assert!(seen.contains(&0) && !seen.contains(&last) && offsets == [0.0, 0.0], "{seen:?}");
+        stage.screen.wheel(1000, true);
+        let (seen, offsets) = shown(&mut stage, 300);
+        assert!(seen.contains(&last) && !seen.contains(&0) && offsets[0] > 0.0 && offsets[1] == 0.0, "{seen:?} {offsets:?}");
+        let end = offsets[0];
+        stage.screen.wheel(3, false);
+        assert_eq!(shown(&mut stage, 300).1, [end, 60.0], "the list stays");
+        stage.screen.wheel(-1, true);
+        assert_eq!(shown(&mut stage, 300).1, [end - 20.0, 60.0], "no turn is lost at its end");
+        stage.click(Spot::Page(1));
+        assert!(shown(&mut stage, 300).0.contains(&1));
+        assert_eq!(shown(&mut stage, 20_000).1, [0.0, 0.0], "there is room for all");
     }
 
     /// Something else that a setting may be, as it would be typed.
@@ -1165,12 +1253,33 @@ mod tests {
     }
 
     #[test]
+    fn what_is_kept_in_a_setting_is_left_out_for_those_who_may_not_know_it() {
+        let mut s = Stage::new();
+        s.set.insert("input.keys".into(), json!({ "f5": { "run": "edit.paste", "text": "no-secret" } }));
+        s.update();
+        let i = s.open("input.keys");
+        s.click(Spot::Half(true));
+        s.click(Spot::Item(i, 0));
+        assert!(s.screen.state()["editing"].as_str().unwrap().contains("no-secret"));
+        assert_eq!(s.screen.state_but(|_| false), s.screen.state(), "whoever may know has all of it");
+        let told = s.screen.state_but(|id| id == "input.keys");
+        assert!(!told.to_string().contains("no-secret"), "{told}");
+        let row = |id: &str| told["rows"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
+        assert_eq!((&row("input.keys")["left_out"], &told["left_out"]), (&json!(true), &json!(true)));
+        assert!(row("input.keypad").get("left_out").is_none() && !row("input.keypad")["value"].is_null());
+    }
+
+    #[test]
     fn a_profile_begins_with_its_name() {
         let mut s = Stage::new();
+        let told = |s: &Stage| s.screen.told().into_iter().find(|t| t.0 == Spot::Profile).unwrap().1;
+        assert_eq!(told(&s), "Global");
         s.click(Spot::Profile);
+        assert_eq!(s.screen.pick.as_ref().unwrap().1.chosen().unwrap().title, "Global");
         s.screen.insert("remote");
         assert_eq!(s.screen.press(Chord::parse("enter").unwrap()), Act::Turn);
         assert_eq!(s.screen.profile(), Some("remote"));
+        assert_eq!(told(&s), "Profile: remote");
         let shown = s.screen.shown();
         assert!(!shown.is_empty() && shown.iter().all(|i| s.screen.facts.entries[*i].setting.scope == SettingScope::Profile));
     }
@@ -1191,12 +1300,47 @@ mod tests {
     }
 
     #[test]
+    fn the_search_goes_by_the_texts_there_are_now() {
+        let mut s = Stage::new();
+        s.screen.insert("zebra");
+        assert!(s.screen.shown().is_empty() && s.screen.folded.get().is_some());
+        let mut facts = s.screen.facts.clone();
+        facts.entries[3].value = json!("another");
+        s.screen.update(facts.clone());
+        assert!(s.screen.folded.get().is_some(), "a value changes no text");
+        facts.entries[3].setting.docs = "It is about zebras.".into();
+        s.screen.update(facts.clone());
+        assert_eq!(s.screen.shown(), [3]);
+        facts.entries.remove(0);
+        s.screen.update(facts);
+        assert_eq!(s.screen.shown(), [2], "what a plugin brings and takes moves the others");
+    }
+
+    #[test]
+    fn a_setting_has_its_group_beside_it_where_nothing_stands_over_it() {
+        let mut s = Stage::new();
+        let mut names = std::collections::HashMap::new();
+        for entry in &s.screen.facts.entries {
+            let on = pages::page(&entry.setting).to_string();
+            if let Some(other) = names.insert((on, pages::alone(&entry.setting)), entry.setting.id.clone()) {
+                panic!("{other} and {} are called the same", entry.setting.id);
+            }
+        }
+        let light = s.open("colors.light_scheme");
+        assert!(s.screen.told().iter().any(|t| t.0 == Spot::Value(light) && t.1.starts_with("Scheme: Light: ")));
+        let mut setting = s.screen.facts.entries[light].setting.clone();
+        setting.title = "Light scheme".into();
+        assert_eq!(pages::alone(&setting), "Light scheme", "nothing is said twice");
+    }
+
+    #[test]
     fn a_setting_found_by_its_long_text_alone_says_why() {
         let mut s = Stage::new();
         let entry = &mut s.screen.facts.entries[0];
         entry.setting.docs = "Short. It goes on for a good while about many things before it speaks of zebras, and then for a while more.".into();
         let title = entry.setting.title.to_lowercase();
-        let why = |words: &str| pages::why(&s.screen.facts.entries[0], &words.split(' ').map(str::to_string).collect::<Vec<_>>());
+        let entry = &s.screen.facts.entries[0];
+        let why = |words: &str| pages::why(entry, &Folded::of(&entry.setting), &words.split(' ').map(same).collect::<Vec<_>>());
         let told = why("zebra").unwrap();
         assert!(told.contains("zebras") && told.chars().count() <= 60, "{told}");
         assert_eq!(why("short").as_deref(), Some("Short"));
@@ -1262,7 +1406,7 @@ mod tests {
         let i = s.open("colors.mode");
         s.click(Spot::Option(i, 2));
         assert_eq!(s.set["colors.mode"], json!("light"));
-        assert!(s.screen.told().iter().any(|t| t.0 == Spot::Option(i, 2) && t.3 == Some(true)) && s.screen.told().iter().any(|t| t.1 == "Reset Appearance to default: System"));
+        assert!(s.screen.told().iter().any(|t| t.0 == Spot::Option(i, 2) && t.3 == Some(true)) && s.screen.told().iter().any(|t| t.1 == "Reset Scheme: Appearance to default: System"));
     }
 
     #[test]

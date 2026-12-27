@@ -4,10 +4,11 @@
 use crate::app::{App, Signal};
 use crate::choice::words;
 use crate::graphics::{Canvas, Graphics};
+use crate::picture::Scene;
 use crate::room::quad_rect;
 use crate::system;
-use crate::window::{Scene, Window};
-use ori_mux::WindowId;
+use crate::window::Window;
+use ori_mux::{Layout, WindowId};
 use ori_render::image::{Lie, Picture, lay};
 use ori_render::quad::{Fill, Quad, Rect};
 use ori_vt::graphics::Frame;
@@ -22,7 +23,7 @@ words! {
         Cover = "cover",
         Contain = "contain",
         Stretch = "stretch",
-        Centre = "centre",
+        Center = "center",
         Tile = "tile",
     }
 }
@@ -38,7 +39,7 @@ impl Fit {
             Self::Cover => by(ratios[0].max(ratios[1])),
             Self::Contain => by(ratios[0].min(ratios[1])),
             Self::Stretch => room,
-            Self::Centre | Self::Tile => own,
+            Self::Center | Self::Tile => own,
         };
         let middle = |room: u32, size: u32| (room as i64 - size as i64) / 2;
         let repeats = self == Self::Tile;
@@ -94,6 +95,32 @@ impl Behind {
         (self.order, self.working) = (Some(order.clone()), true);
         Some(order)
     }
+
+    /// The picture where the panes come, and how much their ground may cover then.
+    pub fn under(&mut self, area: Rect, ground: u8, scene: &mut Scene) -> (Vec<Quad>, u8) {
+        let (Some(paper), Some((frame, (width, height)))) = (&self.paper, &self.made) else { return (Vec::new(), ground) };
+        let (share, dimmed) = shares(ground, paper.dim);
+        self.held = scene.text.pictures_mut().sheet(frame, (*width, *height));
+        let mut quads = Vec::new();
+        for ((x, y), picture) in &self.held {
+            let place = Rect { x: 0, y: 0, width: picture.part.width as i32, height: picture.part.height as i32 };
+            let quad = Quad::textured(place, (0, 0), Fill::Picture, [255, 255, 255, share], picture.id.to_le_bytes());
+            quads.extend(quad.placed(area.x + x, area.y + y, area));
+        }
+        // It may still be that of a smaller window.
+        let [r, g, b] = scene.theme.ground();
+        let rest = area.without([Rect { width: *width as i32, height: *height as i32, ..area }]);
+        quads.extend(rest.into_iter().map(|bare| Quad::solid(bare, [r, g, b, share])));
+        (quads, dimmed)
+    }
+}
+
+/// The place that all panes have together.
+pub fn under_panes(layout: &Layout) -> Rect {
+    let panes = || layout.panes.iter().map(|p| quad_rect(p.1));
+    let (x, y) = (panes().map(|r| r.x).min().unwrap_or(0), panes().map(|r| r.y).min().unwrap_or(0));
+    let (right, bottom) = (panes().map(|r| r.x + r.width).max().unwrap_or(0), panes().map(|r| r.y + r.height).max().unwrap_or(0));
+    Rect { x, y, width: right - x, height: bottom - y }
 }
 
 /// Reads the file and has it lie in the window.
@@ -131,7 +158,7 @@ impl App {
     pub fn order_paper(&mut self, at: usize) {
         let ground = self.theme.ground();
         let window = &mut self.windows[at];
-        let area = window.under_panes();
+        let area = under_panes(&window.layout);
         let Some(order) = window.behind.wants((area.width.max(0) as u32, area.height.max(0) as u32), ground) else { return };
         let (id, proxy) = (window.id, self.proxy.clone());
         let work = move || {
@@ -210,33 +237,6 @@ impl Window {
         }
     }
 
-    /// The place that all panes have together.
-    pub fn under_panes(&self) -> Rect {
-        let panes = || self.layout.panes.iter().map(|p| quad_rect(p.1));
-        let (x, y) = (panes().map(|r| r.x).min().unwrap_or(0), panes().map(|r| r.y).min().unwrap_or(0));
-        let (right, bottom) = (panes().map(|r| r.x + r.width).max().unwrap_or(0), panes().map(|r| r.y + r.height).max().unwrap_or(0));
-        Rect { x, y, width: right - x, height: bottom - y }
-    }
-
-    /// The picture where the panes come, and how much their ground may cover then.
-    pub fn picture_under(&mut self, ground: u8, scene: &mut Scene) -> (Vec<Quad>, u8) {
-        let area = self.under_panes();
-        let (Some(paper), Some((frame, (width, height)))) = (&self.behind.paper, &self.behind.made) else { return (Vec::new(), ground) };
-        let (share, dimmed) = shares(ground, paper.dim);
-        self.behind.held = scene.text.pictures_mut().sheet(frame, (*width, *height));
-        let mut quads = Vec::new();
-        for ((x, y), picture) in &self.behind.held {
-            let place = Rect { x: 0, y: 0, width: picture.part.width as i32, height: picture.part.height as i32 };
-            let quad = Quad::textured(place, (0, 0), Fill::Picture, [255, 255, 255, share], picture.id.to_le_bytes());
-            quads.extend(quad.placed(area.x + x, area.y + y, area));
-        }
-        // It may still be that of a smaller window.
-        let [r, g, b] = scene.theme.ground();
-        let rest = area.without([Rect { width: *width as i32, height: *height as i32, ..area }]);
-        quads.extend(rest.into_iter().map(|bare| Quad::solid(bare, [r, g, b, share])));
-        (quads, dimmed)
-    }
-
     pub fn let_through(&mut self, graphics: Option<&Graphics>) {
         let through = self.wants_through();
         if let (Some(Canvas::Gpu(surface)), Some(graphics)) = (&mut self.canvas, graphics) {
@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(lie(Fit::Cover), ((200, 100), (-50, 0), false));
         assert_eq!(lie(Fit::Contain), ((100, 50), (0, 25), false));
         assert_eq!(lie(Fit::Stretch), ((100, 100), (0, 0), false));
-        assert_eq!(lie(Fit::Centre), ((200, 100), (-50, 0), false));
+        assert_eq!(lie(Fit::Center), ((200, 100), (-50, 0), false));
         assert_eq!(lie(Fit::Tile), ((200, 100), (0, 0), true));
         assert_eq!(Fit::Contain.lie((10_000, 1), (100, 100)).size, (100, 1));
     }

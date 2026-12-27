@@ -81,21 +81,23 @@ fn later(work: impl FnOnce() -> Result<Value, String> + Send + 'static) -> anyho
 }
 
 pub fn commands() -> Vec<Declared> {
-    let path = |name: &str| Schema::default().required(name, Kind::Path, "Path to the file or folder. `~` stands for the home folder.");
-    let part = path("path")
+    let folder = Schema::default().required("directory", Kind::Path, "Path to the folder whose contents are returned. You can use `~` for the home folder.");
+    let path = || Schema::default().required("path", Kind::Path, "Path to a file, not a folder. You can use `~` for the home folder.");
+    let part = path()
         .with_default("from", Kind::Integer { min: i64::MIN + 1, max: i64::MAX }, 0, "Byte position to start at. Negative numbers count back from the end of the file.")
         .with_default("most", Kind::Integer { min: 1, max: PART }, 1 << 20, "Maximum number of bytes to return. Use the returned `next` value as the starting byte for the following call.");
+    // Whoever outside may only read is to see the terminal, not every file the person has.
     vec![
-        act("files.list", "Returns the contents of a folder", "Scripting", Effect::Reads, path("directory"), |_, _, _, given| {
+        act("files.list", "Returns the contents of a folder", "Scripting", Effect::Risks, folder, |_, _, _, given| {
             let directory = expanded(text(given, "directory"));
             later(move || list(&directory))
         }).needs(&[Right::Files]),
-        act("files.read", "Returns bytes from a file, starting at a given position", "Scripting", Effect::Reads, part, |_, _, _, given| {
+        act("files.read", "Returns bytes from a file, starting at a given position", "Scripting", Effect::Risks, part, |_, _, _, given| {
             let (path, whole) = (expanded(text(given, "path")), |name: &str| given.get(name).and_then(Value::as_i64).unwrap_or(0));
             let (from, most) = (whole("from"), whole("most"));
             later(move || read(&path, from, most))
         }).needs(&[Right::Files]),
-        act("files.append", "Adds text to the end of a file", "Scripting", Effect::Risks, path("path").required("text", Kind::Text, "Text to write. No line break is added after it."), |_, _, _, given| {
+        act("files.append", "Adds text to the end of a file", "Scripting", Effect::Risks, path().required("text", Kind::Text, "Text to write. No line break is added after it."), |_, _, _, given| {
             let (path, added) = (expanded(text(given, "path")), text(given, "text").to_string());
             later(move || append(&path, &added))
         }).needs(&[Right::Files]),

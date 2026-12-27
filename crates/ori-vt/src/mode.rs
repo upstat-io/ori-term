@@ -214,6 +214,26 @@ impl Modes {
         Self(self.0 | more.0)
     }
 
+    /// Those that are not among these.
+    pub(crate) const fn others(self) -> Self {
+        Self(!self.0)
+    }
+
+    /// Those of `which` that are not as they are there.
+    pub(crate) fn unlike(self, there: Self, which: Self) -> Self {
+        Self((self.0 ^ there.0) & which.0)
+    }
+
+    /// The line of the table for each of these.
+    pub(crate) fn each(self) -> impl Iterator<Item = &'static (Mode, Space, u16, bool)> {
+        let mut left = self.0 & ((1 << Mode::ALL.len()) - 1);
+        std::iter::from_fn(move || {
+            let mode = Mode::ALL.get(left.trailing_zeros() as usize)?;
+            left &= left - 1;
+            Some(mode)
+        })
+    }
+
     pub(crate) fn note(&mut self, what: Self, on: bool) {
         self.0 = self.0 & !what.0 | if on { what.0 } else { 0 };
     }
