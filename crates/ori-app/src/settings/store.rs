@@ -113,8 +113,13 @@ pub fn beside(settings: &Path, name: &str) -> String {
 pub fn usual_path() -> PathBuf {
     let set = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
     let base = if cfg!(windows) { set("APPDATA") } else { set("XDG_CONFIG_HOME") };
-    let base = base.or_else(|| home().map(|h| h.join(".config"))).unwrap_or_default();
-    base.join("ori-term").join("settings.toml")
+    settings_in(base.or_else(|| home().map(|h| h.join(".config"))))
+}
+
+/// Never in the folder that the app was started in: the file says which programs to run, and
+/// that folder may be anybody's.
+fn settings_in(base: Option<PathBuf>) -> PathBuf {
+    base.unwrap_or_else(|| std::path::MAIN_SEPARATOR_STR.into()).join("ori-term").join("settings.toml")
 }
 
 impl Store {
@@ -512,6 +517,13 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn the_folder_of_the_start_never_gives_the_settings() {
+        assert!(usual_path().is_absolute());
+        assert!(settings_in(None).has_root());
+        assert_eq!(settings_in(Some("base".into())), Path::new("base").join("ori-term").join("settings.toml"));
     }
 
     #[test]

@@ -7,8 +7,10 @@
 
 use crate::exact::Sizes;
 use crate::floating::{Float, FloatId, Room};
+use crate::groups::{Group, GroupId};
 use crate::layout::{DividerId, Frame, Layout, divider_by, move_divider};
 use crate::saved::Invalid;
+use crate::title::Formats;
 use crate::tree::{Axis, ContentId, MAX_DEPTH, MAX_PANES, Node, Pane, PaneId, Side, SplitId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -43,6 +45,14 @@ impl Name {
     }
 }
 
+/// The colours that the person gave a tab, in their words. What has none goes by the settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabColors {
+    pub stripe: Option<String>,
+    pub back: Option<String>,
+    pub text: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tab {
     pub(crate) id: TabId,
@@ -57,8 +67,11 @@ pub struct Tab {
     pub(crate) zoomed: bool,
     /// What it is called, whatever its programs say.
     pub(crate) name: Option<Name>,
-    /// The colour that the person gave it, in their words.
-    pub(crate) color: Option<String>,
+    pub(crate) colors: TabColors,
+    /// How its title is put together, if the person said so for this tab alone.
+    pub(crate) formats: Formats,
+    /// One of its window.
+    pub(crate) group: Option<GroupId>,
     /// The cells of each pane, if somebody else lays them out.
     pub(crate) sizes: Option<Sizes>,
     /// What tabs were called that were joined to it, by their panes, and then also what it
@@ -72,6 +85,10 @@ pub struct Window {
     pub(crate) tabs: Vec<Tab>,
     /// Every tab once, the last used first.
     pub(crate) recent: Vec<TabId>,
+    /// In the order of the tab bar. Each has at least one tab.
+    pub(crate) groups: Vec<Group>,
+    /// Empty while there is no choice, else two or more, the active one among them.
+    pub(crate) chosen: Vec<TabId>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -110,8 +127,12 @@ pub enum Place {
     Over(TabId, Room),
     /// The two change places.
     Swap(PaneId),
-    /// In a tab bar, before the tab at this index, counted before anything moves.
+    /// In a tab bar, before the tab at this index, counted before anything moves. Between two
+    /// tabs of a group it is in that group, and at the edge of one it is not.
     Bar(WindowId, usize),
+    /// In a group, before the member at this index, counted before anything moves. As many as it
+    /// has means after the last.
+    Group(GroupId, usize),
     NewWindow,
 }
 
@@ -119,9 +140,12 @@ pub enum Place {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     NoSuchPart,
+    NoSuchGroup,
     NoSuchPlace,
     IntoItself,
     AlreadyThere,
+    /// A tab of a folded group has no place in the bar where it could be marked.
+    FoldedAway,
     /// Splits would nest deeper than [`MAX_DEPTH`].
     TooDeep,
     /// There would be more panes than [`MAX_PANES`].
@@ -133,9 +157,11 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoSuchPart => f.write_str("Cannot find the window, tab, or pane. Check that it is still open."),
+            Self::NoSuchGroup => f.write_str("That tab group does not exist. A tab group is removed when it has no tabs left. Use an existing tab group or create a new one."),
             Self::NoSuchPlace => f.write_str("Cannot move there because the destination does not exist. Choose another destination."),
             Self::IntoItself => f.write_str("Cannot move a tab or group of panes into itself. Choose a destination outside it."),
             Self::AlreadyThere => f.write_str("Nothing was moved because it is already in that position"),
+            Self::FoldedAway => f.write_str("Cannot select a tab in a collapsed tab group. Only tabs visible in the tab bar can be selected. Expand the tab group first."),
             Self::TooDeep => write!(f, "Cannot split this pane further. Panes can be split up to {MAX_DEPTH} levels deep. Open a new tab instead."),
             Self::TooMany => write!(f, "Cannot open another pane. At most {MAX_PANES} panes can be open across all windows. Close a pane first."),
             Self::Invalid(why) => why.fmt(f),
@@ -160,12 +186,12 @@ pub struct Closed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum From {
-    /// A window, with when each of its tabs was used.
-    Window(Vec<usize>),
-    /// A tab at this index of a bar.
-    Bar(WindowId, usize),
+    /// A window, with when each of its tabs was used, and its groups.
+    Window(Vec<usize>, Vec<Group>),
+    /// A tab at this index of a bar. If it was in a group, how that was, and its place there.
+    Bar(WindowId, usize, Option<(Group, usize)>),
     /// A part of a tab, as that was with it.
-    Tab(Tab),
+    Tab(Box<Tab>),
 }
 
 impl Closed {
@@ -173,10 +199,15 @@ impl Closed {
         self.tabs.iter().flat_map(Tab::panes)
     }
 
+    /// Whether it was a whole window.
+    pub fn is_window(&self) -> bool {
+        matches!(self.from, From::Window(..))
+    }
+
     /// Lets other contents stand for some of the panes.
     pub fn replace(&mut self, mut with: impl FnMut(ContentId) -> ContentId) {
         let known: Vec<_> = self.panes().map(|p| (p.id, with(p.content))).collect();
-        let before = if let From::Tab(tab) = &mut self.from { Some(tab) } else { None };
+        let before = if let From::Tab(tab) = &mut self.from { Some(&mut **tab) } else { None };
         for tab in self.tabs.iter_mut().chain(before) {
             tab.trees_mut().for_each(|tree| tree.panes_mut(&mut |pane| {
                 if let Some((_, content)) = known.iter().find(|k| k.0 == pane.id) {
@@ -208,6 +239,7 @@ pub struct Delta<T, Home> {
 pub struct Change {
     pub windows: Delta<WindowId, ()>,
     pub tabs: Delta<TabId, WindowId>,
+    pub groups: Delta<GroupId, WindowId>,
     pub panes: Delta<Pane, Spot>,
 }
 
@@ -215,8 +247,9 @@ impl Change {
     fn between(old: &Session, new: &Session) -> Self {
         let windows = |s: &Session| s.windows.iter().map(|w| (w.id, ())).collect();
         let tabs = |s: &Session| s.windows.iter().flat_map(|w| w.tabs.iter().map(|t| (t.id, w.id))).collect();
+        let groups = |s: &Session| s.windows.iter().flat_map(|w| w.groups.iter().map(|g| (g.id, w.id))).collect();
         let panes = |s: &Session| s.panes().collect();
-        Self { windows: delta(windows(old), windows(new)), tabs: delta(tabs(old), tabs(new)), panes: delta(panes(old), panes(new)) }
+        Self { windows: delta(windows(old), windows(new)), tabs: delta(tabs(old), tabs(new)), groups: delta(groups(old), groups(new)), panes: delta(panes(old), panes(new)) }
     }
 }
 
@@ -411,10 +444,19 @@ impl Tab {
         self.names.iter().find(|(p, _)| *p == self.focused()).map_or(self.name.as_ref(), |(_, name)| name.as_ref())
     }
 
-    /// What it was coloured by the person, as they said it. It is of the whole tab: one that is
-    /// joined to another leaves its own behind.
+    /// The colour of its stripe, as the person said it.
     pub fn color(&self) -> Option<&str> {
-        self.color.as_deref()
+        self.colors.stripe.as_deref()
+    }
+
+    /// They are of the whole tab: one that is joined to another leaves its own behind.
+    pub fn colors(&self) -> &TabColors {
+        &self.colors
+    }
+
+    /// How its title is put together. It is of the whole tab, as the colours are.
+    pub fn formats(&self) -> &Formats {
+        &self.formats
     }
 
     /// Has each part keep its name when another tab is joined to it. One without a name
@@ -438,7 +480,7 @@ impl Tab {
     /// A part of it as a tab of its own, with the name that it came with.
     fn parted(&self, id: TabId, root: Node, recent: Vec<PaneId>) -> Self {
         let names = self.names.iter().filter(|(p, _)| root.has_pane(*p)).cloned().collect();
-        let mut part = Self { id, root, floats: Vec::new(), recent, zoomed: false, name: None, color: None, names, sizes: None };
+        let mut part = Self { id, root, floats: Vec::new(), recent, zoomed: false, name: None, colors: TabColors::default(), formats: Formats::default(), group: None, names, sizes: None };
         part.settle();
         part
     }
@@ -498,7 +540,7 @@ impl Session {
 
     /// Whatever changes a session comes by here. All sessions share one count, as two copies
     /// of one that go different ways must not meet at the same number.
-    fn changes(&mut self) {
+    pub(crate) fn changes(&mut self) {
         static LAST: AtomicU64 = AtomicU64::new(0);
         self.state = LAST.fetch_add(1, Ordering::Relaxed) + 1;
     }
@@ -591,7 +633,7 @@ impl Session {
     pub fn open(&mut self, content: ContentId, place: Place) -> Result<(PaneId, Change), Refusal> {
         let mut next = self.clone();
         let pane = Pane { id: PaneId(next.fresh_id()), content };
-        let tab = Tab { id: TabId(next.fresh_id()), root: Node::Pane(pane), floats: Vec::new(), recent: vec![pane.id], zoomed: false, name: None, color: None, names: Vec::new(), sizes: None };
+        let tab = Tab { id: TabId(next.fresh_id()), root: Node::Pane(pane), floats: Vec::new(), recent: vec![pane.id], zoomed: false, name: None, colors: TabColors::default(), formats: Formats::default(), group: None, names: Vec::new(), sizes: None };
         next.put(tab, place)?;
         Ok((pane.id, self.commit(next)?))
     }
@@ -618,18 +660,15 @@ impl Session {
         let home = &self.windows[found.window];
         let own = &home.tabs[found.tab];
         let inside = |pane| if found.whole { own.recent.contains(&pane) } else { own.find(found.node).is_some_and(|n| n.has_pane(pane)) };
-        match &mut place {
-            Place::Beside(pane, _) | Place::Swap(pane) if inside(*pane) => return Err(Refusal::IntoItself),
-            Place::Edge(tab, _) | Place::Over(tab, _) if found.whole && *tab == own.id => return Err(Refusal::IntoItself),
+        match place {
+            Place::Beside(pane, _) | Place::Swap(pane) if inside(pane) => return Err(Refusal::IntoItself),
+            Place::Edge(tab, _) | Place::Over(tab, _) if found.whole && tab == own.id => return Err(Refusal::IntoItself),
             Place::NewWindow if found.whole && home.tabs.len() == 1 => return Err(Refusal::AlreadyThere),
-            Place::Bar(window, index) if *window == home.id => {
-                if *index > home.tabs.len() {
-                    return Err(Refusal::NoSuchPlace);
-                }
-                // Taking the tab out moves the ones after it down.
-                *index -= usize::from(found.whole && found.tab < *index);
-            }
+            Place::Bar(window, index) if window == home.id && index > home.tabs.len() => return Err(Refusal::NoSuchPlace),
             _ => {}
+        }
+        if found.whole {
+            place = home.without(found.tab, place)?;
         }
         let mut next = self.clone();
         let floats = |tab: &Tab| tab.floats.iter().position(|f| is(&f.root, found.node));
@@ -659,7 +698,9 @@ impl Session {
     pub fn take_out(&mut self, part: Part) -> Result<(Closed, Change), Refusal> {
         let found = self.find(part).ok_or(Refusal::NoSuchPart)?;
         let window = &self.windows[found.window];
-        let from = if found.whole { From::Bar(window.id, found.tab) } else { From::Tab(window.tabs[found.tab].clone()) };
+        let tab = &window.tabs[found.tab];
+        let group = tab.group.and_then(|g| Some((window.group(g)?.clone(), found.tab - window.span(g)?.start)));
+        let from = if found.whole { From::Bar(window.id, found.tab, group) } else { From::Tab(Box::new(tab.clone())) };
         let mut next = self.clone();
         let taken = next.take(&found);
         Ok((Closed { tabs: vec![taken], from }, self.commit(next)?))
@@ -673,27 +714,45 @@ impl Session {
     pub fn take_out_window(&mut self, id: WindowId) -> Result<(Closed, Change), Refusal> {
         let window = self.window(id).ok_or(Refusal::NoSuchPart)?;
         let used = |t: &Tab| window.recent.iter().position(|r| *r == t.id);
-        let closed = Closed { from: From::Window(window.tabs.iter().filter_map(used).collect()), tabs: window.tabs.clone() };
+        let closed = Closed { from: From::Window(window.tabs.iter().filter_map(used).collect(), window.groups.clone()), tabs: window.tabs.clone() };
         let mut next = self.clone();
         next.windows.retain(|w| w.id != id);
         Ok((closed, self.commit(next)?))
     }
 
     /// Opens again what was closed, where it was if that is as it was left. Else it is a
-    /// tab in the window used last, or a window if there is none.
-    pub fn bring_back(&mut self, closed: Closed) -> Result<Change, Refusal> {
+    /// tab in the window used last, or a window if there is none. A tab returns to its group
+    /// wherever that is now, and brings it back if it is gone.
+    pub fn bring_back(&mut self, mut closed: Closed) -> Result<Change, Refusal> {
         let mut next = self.clone();
         let end = next.windows.first().map_or(Place::NewWindow, |w| Place::Bar(w.id, w.tabs.len()));
         match closed.from {
-            From::Window(used) => {
+            From::Window(used, mut groups) => {
+                // A tab closed before the window may have brought one back elsewhere meanwhile.
+                for group in &mut groups {
+                    if next.home_of(group.id).is_none() {
+                        continue;
+                    }
+                    let id = GroupId(next.fresh_id());
+                    closed.tabs.iter_mut().filter(|t| t.group == Some(group.id)).for_each(|t| t.group = Some(id));
+                    group.id = id;
+                }
                 let id = WindowId(next.fresh_id());
                 let mut recent: Vec<_> = used.into_iter().zip(closed.tabs.iter().map(|t| t.id)).collect();
                 recent.sort_unstable();
-                next.windows.insert(0, Window { id, recent: recent.into_iter().map(|r| r.1).collect(), tabs: closed.tabs });
+                next.windows.insert(0, Window { id, recent: recent.into_iter().map(|r| r.1).collect(), tabs: closed.tabs, groups, chosen: Vec::new() });
             }
-            From::Bar(window, index) => {
-                let place = next.window(window).map_or(end, |w| Place::Bar(window, index.min(w.tabs.len())));
-                closed.tabs.into_iter().try_for_each(|tab| next.put(tab, place))?;
+            From::Bar(window, index, group) => {
+                let home = group.as_ref().and_then(|(g, at)| Some(Place::Group(g.id, (*at).min(next.home_of(g.id)?.members(g.id).len()))));
+                // It was not in a group that has closed around its place since.
+                let place = home.unwrap_or_else(|| next.window(window).map_or(end, |w| Place::Bar(window, w.outside(index.min(w.tabs.len())))));
+                for tab in closed.tabs {
+                    let id = tab.id;
+                    next.put(tab, place)?;
+                    if let Some((group, _)) = group.clone().filter(|_| home.is_none()) {
+                        next.regain(id, group);
+                    }
+                }
             }
             From::Tab(before) => {
                 let taken: Vec<_> = closed.tabs.iter().flat_map(|t| t.recent.iter().copied()).collect();
@@ -720,6 +779,14 @@ impl Session {
             }
         }
         self.commit(next)
+    }
+
+    /// What was closed, given in the order in which it went, as it would come back where nothing
+    /// else is open. That is how it is written down.
+    pub fn alone(&self, closed: &[Closed]) -> Result<Self, Refusal> {
+        let mut alone = Self { windows: Vec::new(), last_id: self.last_id, state: self.state };
+        closed.iter().rev().try_for_each(|c| alone.bring_back(c.clone()).map(drop))?;
+        Ok(alone)
     }
 
     /// Puts a float out of sight, and what was used before it gets the keyboard. Its
@@ -769,9 +836,21 @@ impl Session {
         self.call_tab(id, name.map(Name::Given))
     }
 
-    /// Gives a tab a colour of the person's, or with none, takes it away.
+    /// Gives the stripe of a tab a colour of the person's, or with none, takes it away.
     pub fn color_tab(&mut self, id: TabId, color: Option<String>) -> Result<(), Refusal> {
-        self.holding(Part::Tab(id)).ok_or(Refusal::NoSuchPart)?.color = color;
+        self.holding(Part::Tab(id)).ok_or(Refusal::NoSuchPart)?.colors.stripe = color;
+        Ok(())
+    }
+
+    /// Gives a tab all of its colours at once, in place of those it has.
+    pub fn dress_tab(&mut self, id: TabId, colors: TabColors) -> Result<(), Refusal> {
+        self.holding(Part::Tab(id)).ok_or(Refusal::NoSuchPart)?.colors = colors;
+        Ok(())
+    }
+
+    /// Has the title of a tab put together in this way. An empty format goes by the settings.
+    pub fn format_tab(&mut self, id: TabId, formats: Formats) -> Result<(), Refusal> {
+        self.holding(Part::Tab(id)).ok_or(Refusal::NoSuchPart)?.formats = formats;
         Ok(())
     }
 
@@ -798,6 +877,9 @@ impl Session {
     /// Makes a changed copy the session, unless it breaks a limit.
     pub(crate) fn commit(&mut self, mut next: Self) -> Result<Change, Refusal> {
         next.windows.retain(|w| !w.tabs.is_empty());
+        next.windows.iter_mut().for_each(Window::settle_groups);
+        // Which tabs show depends on the groups.
+        next.windows.iter_mut().for_each(Window::settle_choice);
         let mut tabs = next.windows.iter().flat_map(|w| &w.tabs);
         if tabs.any(|t| t.trees().any(|tree| tree.depth() > MAX_DEPTH)) {
             return Err(Refusal::TooDeep);
@@ -831,7 +913,8 @@ impl Session {
         tab
     }
 
-    pub(crate) fn put(&mut self, part: Tab, place: Place) -> Result<(), Refusal> {
+    pub(crate) fn put(&mut self, mut part: Tab, place: Place) -> Result<(), Refusal> {
+        part.group = None;
         let focus = part.recent[0];
         let id = self.fresh_id();
         let split = SplitId(id);
@@ -863,12 +946,22 @@ impl Session {
             }
             Place::Bar(id, index) => {
                 let window = self.windows.iter_mut().find(|w| w.id == id && index <= w.tabs.len()).ok_or(Refusal::NoSuchPlace)?;
+                part.group = window.around(index);
                 window.recent.push(part.id);
                 window.tabs.insert(index, part);
             }
+            Place::Group(id, at) => {
+                let (window, span) = self.windows.iter_mut().find_map(|w| w.span(id).map(|s| (w, s))).ok_or(Refusal::NoSuchGroup)?;
+                if at > span.len() {
+                    return Err(Refusal::NoSuchPlace);
+                }
+                part.group = Some(id);
+                window.recent.push(part.id);
+                window.tabs.insert(span.start + at, part);
+            }
             Place::NewWindow => {
                 let id = WindowId(self.fresh_id());
-                self.windows.push(Window { id, recent: vec![part.id], tabs: vec![part] });
+                self.windows.push(Window { id, recent: vec![part.id], tabs: vec![part], groups: Vec::new(), chosen: Vec::new() });
             }
             // There is nothing to give in exchange.
             Place::Swap(_) => return Err(Refusal::NoSuchPlace),
@@ -899,10 +992,10 @@ impl Session {
     /// Whether the same panes are in the same places. Sizes in a split do not count: a
     /// pane dropped where it already was should not be resized by that. Nor does which
     /// float is on top.
-    fn same_arrangement(&self, other: &Self) -> bool {
+    pub(crate) fn same_arrangement(&self, other: &Self) -> bool {
         let same = |a: &Tab, b: &Tab| {
             let stays = |f: &Float| b.floats.iter().any(|g| f.id == g.id && f.room == g.room);
-            a.id == b.id && a.same_shape(b) && a.floats.iter().all(stays)
+            a.id == b.id && a.group == b.group && a.same_shape(b) && a.floats.iter().all(stays)
         };
         self.windows.len() == other.windows.len()
             && self.windows.iter().all(|a| {
@@ -927,6 +1020,7 @@ impl Session {
     pub fn focus_tab(&mut self, id: TabId) -> Result<(), Refusal> {
         let window = self.windows.iter_mut().find(|w| w.recent.contains(&id)).ok_or(Refusal::NoSuchPart)?;
         to_front(&mut window.recent, |t| *t == id);
+        window.settle_choice();
         let window = window.id;
         self.focus_window(window)
     }

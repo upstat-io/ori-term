@@ -2,7 +2,7 @@
 //! the escape sequences that set colours, bare or in the scripts that print them.
 
 use super::ini::unquote;
-use super::{Budget, Node};
+use super::{Budget, Node, weight};
 use std::collections::HashMap;
 
 /// kitty: `color0 #000000`
@@ -52,6 +52,7 @@ pub fn resources(text: &str) -> Result<Node, String> {
                 Some(next) => value = next,
                 None => break,
             }
+            budget.spend(weight(value))?;
         }
         match programs.iter().position(|(p, _)| *p == program) {
             Some(i) => programs[i].1.push((last, value)),
@@ -116,9 +117,9 @@ pub fn sequences(text: &str) -> Result<Node, String> {
                 budget.spend(1)?;
                 set(index, value);
             }
-        } else if let Ok(number) = number.parse::<usize>() {
+        } else if let Ok(first) = number.parse::<u8>() {
             // Several values belong to numbers that follow each other.
-            for (number, value) in (number..).zip(parts).take(10) {
+            for (number, value) in (u32::from(first)..).zip(parts).take(10) {
                 match number {
                     10 => set("foreground", value),
                     11 => set("background", value),

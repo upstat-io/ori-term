@@ -16,6 +16,7 @@ mod secure;
 mod services;
 mod shared;
 mod sshlink;
+mod trash;
 
 pub use board::Board;
 pub use defaults::{Handed, USUAL, handed, in_place, open_with, openers, was_handed};
@@ -23,12 +24,13 @@ pub use sshlink::read as ssh_link;
 pub use composing::{left_over, was_given};
 pub use gift::Gift;
 pub use dropdown::{Hung, beginning, hung, list};
-pub use frame::call_up;
+pub use frame::{call_up, free as free_of};
 pub use keys::{Claim, heed_option, option_keys};
 pub use notices::Service;
 pub use play::{play, ring};
 pub use secure::Secret;
 pub use shared::direct;
+pub use trash::{identifier, is_open, own_app, trash};
 
 pub use font::{GUESSES_FONTS, font_rules, fonts};
 pub use super::without::{Adapter, Carrier, READERS_ASK, SHOWN_AT_ONCE, SurfaceId, ask_for_token, mixes, raise};

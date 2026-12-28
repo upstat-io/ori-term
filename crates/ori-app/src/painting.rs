@@ -1,20 +1,20 @@
 //! What a window shows around its panes: first decided, as a list of pieces, then drawn.
 
+use crate::chrome::groups::GroupLook;
 use crate::chrome::{self, Area, Buttons, Look, News, Status, TabLook};
 use crate::console::Console;
 use crate::flags;
 use crate::opening::Over;
 use crate::picture::{Hold, Scene, Under};
 use crate::room::{Room, grown, quad_rect};
-use crate::theme::Chrome;
+use crate::theme::{Chrome, Dress, Theme, Worn};
+use crate::titles::Where;
 use crate::views::{Place, Shown};
-use ori_render::quad::Rgba;
-use ori_mux::{ContentId, Floating, Layout, Part, Rect, Side, Tab, Window};
-use ori_render::quad::{self, Quad};
+use ori_mux::{ContentId, Floating, Group, GroupId, Layout, Part, Rect, Row, Side, Tab, Window};
+use ori_render::quad::{self, Quad, Rgba, opaque};
 use ori_render::text::Text;
 use ori_ui::{Painted, View, paint};
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 /// From what is open over the panes to the edges, in logical pixels.
 pub const OVERLAY: f64 = 16.0;
@@ -43,6 +43,8 @@ pub struct Front<'a> {
     pub under: Under,
     pub hold: Option<Hold>,
     pub mark: Option<Rect>,
+    pub held: Option<Row>,
+    pub joins: Option<GroupId>,
     /// How far down the pointer is.
     pub pointer: i32,
     pub preedit: &'a str,
@@ -50,39 +52,6 @@ pub struct Front<'a> {
     pub covered: bool,
     /// How far down each panel is.
     pub scrolled: &'a HashMap<u32, f64>,
-}
-
-/// What a pane is called in its tab, one of last time too that has no shell yet.
-pub fn title(scene: &Scene, content: ContentId) -> Option<String> {
-    scene.consoles.get(&content).map(|c| c.tab_title().to_string()).or_else(|| scene.asleep.get(&content).map(|w| w.title.clone()))
-}
-
-/// What this machine calls itself, without its domain.
-fn machine() -> &'static str {
-    static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| {
-        #[cfg(unix)]
-        let name = {
-            let mut name = [0u8; 256];
-            // SAFETY: it writes at most as many bytes as it is told, and the last stays 0.
-            unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
-            String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap_or_default()).into_owned()
-        };
-        #[cfg(windows)]
-        let name = std::env::var("COMPUTERNAME").unwrap_or_default();
-        name.split('.').next().unwrap_or_default().to_string()
-    })
-}
-
-/// Many shells call themselves by who is where and then the folder, of which a tab has room
-/// for the first only. That is the same in all panes, unless they are on other machines.
-fn short(title: String, machine: &str) -> String {
-    let rest = title.split_once(':').and_then(|(who, place)| {
-        let (user, host) = who.split_once('@')?;
-        let own = !user.contains(' ') && !machine.is_empty() && host.split('.').next()?.eq_ignore_ascii_case(machine);
-        Some(place.trim_start()).filter(|p| own && !p.is_empty())
-    });
-    rest.map(String::from).unwrap_or(title)
 }
 
 /// Which program the keyboard goes to in a tab.
@@ -128,6 +97,11 @@ pub fn outline(r: quad::Rect, width: i32, color: Rgba) -> impl Iterator<Item = P
     sides.into_iter().map(move |side| Piece::Fill(side, color))
 }
 
+/// What tells the tabs of a group from others, also where the person chose no colour.
+pub fn group_color(theme: &Theme, group: &Group) -> Rgba {
+    group.color().and_then(|c| theme.of_tab(c)).map_or(theme.chrome.border_strong, opaque)
+}
+
 impl Front<'_> {
     /// Everything around and over the panes, what lies on top last.
     pub fn pieces(&self, scene: &mut Scene) -> Vec<Piece> {
@@ -154,31 +128,79 @@ impl Front<'_> {
 
     fn tabs(&self, scene: &Scene) -> Vec<TabLook> {
         // What the person picked counts most, then what a program says, then the profile.
-        let color = |tab: &Tab| {
-            let named = |color: &str| scene.theme.of_tab(color);
-            let console = || focused(tab).and_then(|c| scene.consoles.get(&c));
-            let profile = || focused(tab).and_then(|c| scene.consoles.get(&c).map(|c| &c.profile).or_else(|| scene.asleep.get(&c).map(|w| &w.profile)));
-            tab.color().and_then(named).or_else(|| console()?.tab).or_else(|| named(scene.tab_colors.get(profile()?)?))
+        let worn = |tab: &Tab| {
+            let named = |color: &Option<String>| scene.theme.of_tab(color.as_deref()?);
+            let console = focused(tab).and_then(|c| scene.consoles.get(&c));
+            let profile = || focused(tab).and_then(|c| console.map(|c| &c.profile).or_else(|| scene.asleep.get(&c).map(|w| &w.profile)));
+            // Mostly nothing is set, and then nothing is looked for.
+            let usual = if scene.tab_colors.is_empty() { None } else { profile().and_then(|p| scene.tab_colors.get(p)) };
+            let own = tab.colors();
+            Worn {
+                stripe: named(&own.stripe).or_else(|| console?.tab).or_else(|| named(&usual?.stripe)),
+                back: named(&own.back).or_else(|| named(&usual?.back)),
+                text: named(&own.text).or_else(|| named(&usual?.text)),
+            }
         };
-        let count = self.window.tabs().len();
+        // As the keys count: what is folded away has no place and no digit.
+        let count = self.window.shown().count();
         let look = |(index, tab): (usize, &Tab)| {
             let panes = tab.panes();
             let news = News::of(tab, scene.consoles);
+            let active = tab.id() == self.window.active().id();
+            // One that is chosen stands out as one under the pointer does, and has a sign besides.
+            let chosen = self.window.is_chosen(tab.id());
+            let dress = Dress::new(&scene.theme.chrome, &worn(tab), active, chosen || chrome::is_on(self.hover(), tab.id()));
             TabLook {
                 id: tab.id(),
-                title: tab.name().map(String::from).unwrap_or_else(|| short(focused(tab).and_then(|c| title(scene, c)).unwrap_or_default(), machine())),
-                active: tab.id() == self.window.active().id(),
+                title: scene.names().of(self.window, tab, Where::Bar),
+                active,
+                chosen,
                 news: news.is_some(),
                 failed: news == Some(News::Failed),
                 progress: panes.iter().find_map(|p| scene.consoles.get(&p.content)?.progress),
-                color: color(tab),
+                dress,
                 zoomed: tab.is_zoomed(),
-                flags: flags::shown(panes.iter().filter_map(|p| scene.consoles.get(&p.content))).into_iter().map(|f| f.view(&scene.theme.chrome)).collect(),
+                flags: flags::shown(panes.iter().filter_map(|p| scene.consoles.get(&p.content))).into_iter().map(|f| f.view(&dress.colors)).collect(),
                 receives: panes.iter().any(|p| scene.together.contains(&p.content)),
                 number: scene.numbers.then(|| chrome::digit(count, index)).flatten(),
+                group: tab.group().and_then(|g| self.window.group(g)).map(|g| (g.id(), group_color(scene.theme, g))),
             }
         };
-        self.window.tabs().iter().enumerate().map(look).collect()
+        self.window.shown().enumerate().map(look).collect()
+    }
+
+    /// The headers of the groups, each with what its folded tabs would show themselves.
+    fn groups(&self, scene: &mut Scene) -> Vec<GroupLook> {
+        if self.window.groups().is_empty() {
+            return Vec::new();
+        }
+        let mut before = 0;
+        let mut all = Vec::with_capacity(self.window.groups().len());
+        for row in self.window.rows() {
+            match row {
+                Row::Tab(_) => before += 1,
+                Row::Header(id) => all.extend(self.window.group(id).map(|g| self.header(scene, g, before))),
+            }
+        }
+        all
+    }
+
+    fn header(&self, scene: &mut Scene, group: &Group, before: usize) -> GroupLook {
+        let hidden: Vec<_> = self.window.members(group.id()).iter().filter(|t| !self.window.shows(t)).collect();
+        let news = hidden.iter().filter_map(|t| News::of(t, scene.consoles)).max();
+        let look = GroupLook {
+            id: group.id(),
+            name: group.name().into(),
+            color: group_color(scene.theme, group),
+            before,
+            folded: group.is_folded(),
+            hidden: hidden.len(),
+            news: news.is_some(),
+            failed: news == Some(News::Failed),
+            receives: hidden.iter().flat_map(|t| t.panes()).any(|p| scene.together.contains(&p.content)),
+            width: 0.0,
+        };
+        look.measured(self.room.scale, scene.text)
     }
 
     /// The bar at the bottom: that of a search if there is one, else the status.
@@ -314,12 +336,13 @@ impl Front<'_> {
     /// The tabs and the title, which may hang over the panes and their lines.
     fn bars(&self, scene: &mut Scene, pieces: &mut Vec<Piece>) {
         let (room, colors, side) = (&self.room, &scene.theme.chrome, self.room.side);
-        let (tabs, bar, inside) = (self.tabs(scene), room.title(), room.inside());
+        let (tabs, groups, bar, inside) = (self.tabs(scene), self.groups(scene), room.title(), room.inside());
         let mut more: Vec<_> = scene.views.at(Place::Bar, self.window.id().0).map(|s| s.view(colors, self.hover())).collect();
         more.extend(scene.signs.iter().filter(|_| self.signs_above()).map(|s| chrome::sign(colors, s)));
         let wide: f64 = more.iter().map(|v| ori_ui::width(v, room.scale, scene.text) + chrome::GAP).sum();
         let numbered = if scene.numbers { chrome::numbered(room.scale, scene.text) } else { Default::default() };
-        let look = Look { colors, hover: self.hover(), width: inside.width as f64 / room.scale, buttons: self.buttons, controls: scene.controls, more: (more, wide), numbered };
+        let held = self.held.and_then(|row| if let Row::Tab(tab) = row { Some(tab) } else { None });
+        let look = Look { groups: &groups, colors, hover: self.hover(), held, joins: self.joins, width: inside.width as f64 / room.scale, buttons: self.buttons, controls: scene.controls, gear: true, more: (more, wide), numbered };
         let piece = |view, area| Piece::View { view: Box::new(view), area, under: colors.base, panel: None };
         if bar.y > inside.y {
             pieces.push(Piece::Fill(quad::Rect { y: inside.y, height: bar.y - inside.y, ..bar }, colors.surface));
@@ -339,7 +362,7 @@ impl Front<'_> {
         // What others show stands once, at the top if there is something.
         let more = if titled { (Vec::new(), 0.0) } else { look.more };
         let area = quad_rect(room.bars().tabs);
-        let look = Look { buttons: Buttons::Native { left: 0.0, right: 0.0 }, width: area.width as f64 / room.scale, more, ..look };
+        let look = Look { buttons: Buttons::Native { left: 0.0, right: 0.0 }, width: area.width as f64 / room.scale, gear: !titled, more, ..look };
         pieces.push(piece(if side == Side::Bottom { chrome::bar(&look, &tabs, side) } else { chrome::list(&look, &tabs, area.height as f64 / room.scale, side) }, area));
         if self.under == Under::ListEdge || matches!(self.hold, Some(Hold::List(_))) {
             let width = room.pixels(chrome::LINE);
@@ -350,13 +373,7 @@ impl Front<'_> {
 
     /// Where something dragged would go.
     fn marked(&self, mark: Rect, color: Rgba) -> impl Iterator<Item = Piece> + use<> {
-        let thick = 2 * self.room.frame().divider;
-        let rect = match mark {
-            Rect { width: 0, .. } => Rect { x: mark.x - thick as i32 / 2, width: thick, ..mark },
-            Rect { height: 0, .. } => Rect { y: mark.y - thick as i32 / 2, height: thick, ..mark },
-            _ => mark,
-        };
-        lines(rect, thick as i32, color)
+        lines(mark, 2 * self.room.frame().divider as i32, color)
     }
 
     /// What others show over the panes, each in the middle.
@@ -414,9 +431,9 @@ mod tests {
         let (mut consoles, asleep, together, scrolled) = (HashMap::new(), HashMap::new(), BTreeSet::new(), HashMap::new());
         let controls = crate::buttons::Controls::default();
         let (mut text, registry, views) = (Text::new(TextOptions::default(), 256), Registry::default(), Views::default());
-        let mut scene = Scene { session: &session, consoles: &mut consoles, asleep: &asleep, theme, tab_colors: &Default::default(), numbers: false, text: &mut text, registry: &registry, views: &views, together: &together, mode: None, problem: None, moves: crate::effects::Move::Changes, signs: Vec::new(), controls: &controls };
+        let mut scene = Scene { session: &session, consoles: &mut consoles, asleep: &asleep, theme, tab_colors: &Default::default(), tab_formats: &Default::default(), numbers: false, text: &mut text, registry: &registry, views: &views, together: &together, mode: None, problem: None, moves: crate::effects::Move::Changes, signs: Vec::new(), controls: &controls };
         let buttons = Buttons::Ours { maximized: false };
-        let mut front = Front { window, room: room(), buttons, layout: &layout, under: Under::Nothing, hold: None, mark: None, pointer: 0, preedit: "", covered: false, scrolled: &scrolled };
+        let mut front = Front { window, room: room(), buttons, layout: &layout, under: Under::Nothing, hold: None, mark: None, held: None, joins: None, pointer: 0, preedit: "", covered: false, scrolled: &scrolled };
         change(&mut front, &mut scene);
         let mut pieces = front.lines(&scene, None);
         pieces.extend(front.pieces(&mut scene));
@@ -432,14 +449,18 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_leaves_out_where_the_person_is_anyway() {
-        let of = |title: &str| short(title.into(), "ann-desk");
-        assert_eq!(of("ann@ann-desk:~/projects/deep"), "~/projects/deep");
-        assert_eq!(of("ann@Ann-Desk.local: ~"), "~");
-        for kept in ["ann@server:~/deep", "vim notes: ann@ann-desk", "ann@ann-desk:", "mail me@ann-desk:x", "zsh"] {
-            assert_eq!(of(kept), kept);
-        }
-        assert_eq!(short("a@b:c".into(), ""), "a@b:c");
+    fn the_bar_calls_a_tab_as_all_other_places_do() {
+        use ori_mux::title::{Format, Formats};
+        let formats = crate::titles::ProfileFormats::from([(None, Formats { local: Format::read("no. %#"), ..Formats::default() })]);
+        pieces(&Theme::built_in(), |front, scene| {
+            scene.consoles.insert(front.window.active().current().unwrap().content, crate::console::mouse::console("").0);
+            let first = |front: &Front, scene: &Scene| front.tabs(scene).remove(0).title;
+            let before = first(front, scene);
+            let scene = Scene { tab_formats: &formats, session: scene.session, consoles: scene.consoles, asleep: scene.asleep, theme: scene.theme, tab_colors: scene.tab_colors, numbers: false, text: scene.text, registry: scene.registry, views: scene.views, together: scene.together, mode: None, problem: None, moves: scene.moves, signs: Vec::new(), controls: scene.controls };
+            let after = first(front, &scene);
+            assert_ne!(before, after);
+            assert_eq!((after.as_str(), scene.names().of(front.window, front.window.active(), Where::List)), ("no. 1", "no. 1".into()));
+        });
     }
 
     #[test]
@@ -568,11 +589,10 @@ mod tests {
     #[test]
     fn where_something_dragged_would_go_lies_over_all_else() {
         let theme = Theme::built_in();
-        let mark = Rect { x: 300, y: 1, width: 0, height: 36 };
+        let mark = Rect { x: 300, y: 100, width: 200, height: 300 };
         let (pieces, _) = pieces(&theme, |front, _| front.mark = Some(mark));
-        // Between two tabs it has no width of its own, and is seen all the same.
         let last = fills(&pieces[pieces.len() - 4..], theme.chrome.accent);
         assert_eq!(last.len(), 4);
-        assert!(last[0].x < mark.x && last[0].x + last[0].width > mark.x);
+        assert!((last[0].x, last[0].width) == (mark.x, mark.width as i32));
     }
 }

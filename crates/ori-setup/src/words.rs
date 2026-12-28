@@ -1,6 +1,13 @@
 //! All that a person reads here.
 
-pub const NAME: &str = "Ori Term";
+/// The name of the app for texts that `concat!` puts together, which takes no constant.
+macro_rules! name {
+    () => {
+        env!("ORI_NAME")
+    };
+}
+
+pub const NAME: &str = name!();
 pub const BROKEN: &str = "The downloaded file is incomplete or altered. Download it again.";
 #[cfg(not(target_os = "macos"))]
 pub const NOTHING_PACKED: &str = "This copy of the installer has no app and is only for uninstalling. Download the full installer to install the app.";
@@ -12,11 +19,13 @@ pub const BUSY: &str = "Another copy of the installer is already running. Wait f
 pub const NOT_INSTALLED: &str = "No installation from this installer was found. If you installed the app another way, remove it there.";
 #[cfg(not(target_os = "macos"))]
 pub const REMOVED: &str = "Removed. Nothing of the app is left except what you chose to keep.";
+#[cfg(not(target_os = "macos"))]
+pub const OPEN_WINDOW: &str = "Any open window is still running the previous version. Close and reopen the app to use the new version.";
 #[cfg(target_os = "linux")]
 pub const STILL_RUNS: &str = "Any open windows and their shells will keep running until you close them.";
 
 pub const NO_KEY: &str = "This copy was built without the public key to verify updates, so it cannot check for them. Update it the way you installed it.";
-pub const BROKEN_LIST: &str = "The update list is incomplete, altered, or not signed by Ori Term. Nothing was changed. Try again later.";
+pub const BROKEN_LIST: &str = concat!("The update list is incomplete, altered, or not signed by ", name!(), ". Nothing was changed. Try again later.");
 pub const LATER_LIST: &str = "The update list uses a newer format that this version cannot read. Download the new version from the releases page.";
 pub const OLD_LIST: &str = "The update list is older than one seen before and may be holding back updates. Nothing was changed. Try again later.";
 pub const NO_PACKAGE: &str = "A new version is available, but there is no download for this operating system or processor. Check the releases page.";
@@ -54,9 +63,9 @@ pub const UPDATES: &str = "Check for and install updates automatically?";
 pub const UPDATES_TEXT: &str = "Each check requests a file from the GitHub releases page, so GitHub sees your IP address, as with any web page. No information about you or your version is sent.";
 
 #[cfg(target_os = "linux")]
-const MORE: &str = "  --replace    Overwrite an existing file from another source instead of stopping\n  --default    Set Ori Term as the default terminal for the current desktop\n  --no-default Restore the previous default terminal for the current desktop";
+const MORE: &str = concat!("  --replace    Overwrite an existing file from another source instead of stopping\n  --default    Set ", name!(), " as the default terminal for the current desktop\n  --no-default Restore the previous default terminal for the current desktop");
 #[cfg(windows)]
-const MORE: &str = "  --no-menu    Do not add Ori Term to the right-click menu for folders\n  --no-path    Do not add the Ori Term folder to PATH";
+const MORE: &str = concat!("  --no-menu    Do not add ", name!(), " to the right-click menu for folders\n  --no-path    Do not add the ", name!(), " folder to PATH");
 
 #[cfg(not(target_os = "macos"))]
 pub fn usage() -> String {
@@ -100,29 +109,31 @@ pub fn left(what: &str) -> String {
 
 #[cfg(windows)]
 mod windows {
+    use super::NAME;
+
     pub const CLOSE: &str = "Close";
     pub const CANCEL: &str = "Cancel";
     pub const YES: &str = "Yes";
     pub const NO: &str = "No";
     pub const INSTALL: &str = "Install";
     pub const REMOVE: &str = "Uninstall";
-    pub const OPEN_HERE: &str = "Open in Ori Term";
-    pub const OPEN_HERE_TOO: &str = "Add Ori Term to the right-click menu for folders";
-    pub const PATH_TOO: &str = "Add Ori Term to PATH so ori-term works in any shell";
+    pub const OPEN_HERE: &str = concat!("Open in ", name!());
+    pub const OPEN_HERE_TOO: &str = concat!("Add ", name!(), " to the right-click menu for folders");
+    pub const PATH_TOO: &str = concat!("Add ", name!(), " to PATH so ori-term works in any shell");
     pub const PATH_UNREADABLE: &str = "Windows PATH is not stored as text, so nothing was changed or installed. Fix PATH in Windows, or install without adding to PATH.";
-    pub const DONE_TITLE: &str = "Ori Term is installed";
-    pub const NOT_DONE: &str = "Could not install Ori Term";
-    pub const NOT_REMOVED: &str = "Could not uninstall Ori Term";
-    pub const REMOVE_TITLE: &str = "Uninstall Ori Term?";
-    pub const REMOVED_TITLE: &str = "Ori Term has been uninstalled";
+    pub const DONE_TITLE: &str = concat!(name!(), " is installed");
+    pub const NOT_DONE: &str = concat!("Could not install ", name!());
+    pub const NOT_REMOVED: &str = concat!("Could not uninstall ", name!());
+    pub const REMOVE_TITLE: &str = concat!("Uninstall ", name!(), "?");
+    pub const REMOVED_TITLE: &str = concat!(name!(), " has been uninstalled");
     pub const REMOVE_SETTINGS_TOO: &str = "Delete all your settings, plugins, and saved data (cannot be undone)";
 
     pub fn places(root: &str) -> String {
-        format!("Ori Term will be installed in {root}. It will appear in the Start menu and \"Installed apps\" in Windows settings.")
+        format!("{NAME} will be installed in {root}. It will appear in the Start menu and \"Installed apps\" in Windows settings.")
     }
 
     pub fn done(command: &str) -> String {
-        format!("Ori Term is in the Start menu. To start it from a shell, run {command}.")
+        format!("{NAME} is in the Start menu. To start it from a shell, run {command}.")
     }
 
     pub fn removed_open(folder: &str) -> String {
@@ -130,7 +141,7 @@ mod windows {
     }
 
     pub fn removes(folder: &str) -> String {
-        format!("This will remove Ori Term from {folder}, along with its entries in the Start menu, the folder right-click menu, and PATH.")
+        format!("This will remove {NAME} from {folder}, along with its entries in the Start menu, the folder right-click menu, and PATH.")
     }
 }
 #[cfg(windows)]
@@ -138,16 +149,22 @@ pub use windows::*;
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use super::NAME;
+
     pub fn by_hand(remove: bool) -> &'static str {
-        if remove { "This program does not remove Ori Term on macOS. Drag Ori Term from the Applications folder to the Trash." } else { "This program does not install Ori Term on macOS. Drag Ori Term into the Applications folder." }
+        if remove {
+            concat!("This program does not remove ", name!(), " on macOS. Drag ", name!(), " from the Applications folder to the Trash.")
+        } else {
+            concat!("This program does not install ", name!(), " on macOS. Drag ", name!(), " into the Applications folder.")
+        }
     }
 
     pub fn two_steps(old: &str, new: &str) -> String {
-        format!("This disk requires replacing Ori Term in two steps. If the update is interrupted, the old version is at {old} and the new one is at {new}.")
+        format!("This disk requires replacing {NAME} in two steps. If the update is interrupted, the old version is at {old} and the new one is at {new}.")
     }
 
     pub fn not_writable(path: &str) -> String {
-        format!("This account cannot change {path}. Nothing was updated. Move Ori Term to Applications or update from the account that installed it.")
+        format!("This account cannot change {path}. Nothing was updated. Move {NAME} to Applications or update from the account that installed it.")
     }
 }
 #[cfg(target_os = "macos")]
@@ -155,21 +172,23 @@ pub use mac::*;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    pub const NO_FONTS: &str = "Note: fontconfig is not installed. Ori Term will use only its built-in font, so characters it lacks, such as Chinese, appear as empty boxes. Install fontconfig or libfontconfig1 to use system fonts.";
+    use super::NAME;
+
+    pub const NO_FONTS: &str = concat!("Note: fontconfig is not installed. ", name!(), " will use only its built-in font, so characters it lacks, such as Chinese, appear as empty boxes. Install fontconfig or libfontconfig1 to use system fonts.");
     pub const NOT_YOURS: &str = "The home folder belongs to another user, usually because of sudo. Run the installer again without sudo.";
     pub const NOBODY_TO_ASK: &str = "This installer needs a terminal to ask questions. Run it again with `--quiet` to skip them.";
     pub const STOPPED: &str = "Canceled. Nothing was changed.";
     pub const GO_ON: &str = "Continue?";
     pub const REMOVE_SETTINGS: &str = "Delete all your settings, plugins, and saved data too? This cannot be undone.";
 
-    pub const DEFAULT: &str = "Make Ori Term your desktop's default terminal?";
-    pub const DEFAULT_TEXT: &str = "If yes, command-line programs from the menu open in Ori Term, as do terminals from file managers where supported. Switch later in desktop settings or with this installer; saying no still installs Ori Term.";
+    pub const DEFAULT: &str = concat!("Make ", name!(), " your desktop's default terminal?");
+    pub const DEFAULT_TEXT: &str = concat!("If yes, command-line programs from the menu open in ", name!(), ", as do terminals from file managers where supported. Switch later in desktop settings or with this installer; saying no still installs ", name!(), ".");
     pub const DEFAULT_BACK: &str = "Restored your desktop's previous default terminal.";
-    pub const DEFAULT_NOT_OURS: &str = "Nothing to restore: Ori Term is not your desktop's default terminal, so your current choice stays as it is.";
-    pub const NO_DESKTOP: &str = "Could not make Ori Term the default terminal: no desktop is running, or your desktop does not let programs set it. Nothing changed.";
+    pub const DEFAULT_NOT_OURS: &str = concat!("Nothing to restore: ", name!(), " is not your desktop's default terminal, so your current choice stays as it is.");
+    pub const NO_DESKTOP: &str = concat!("Could not make ", name!(), " the default terminal: no desktop is running, or your desktop does not let programs set it. Nothing changed.");
 
     pub fn default_set(setup: &str) -> String {
-        format!("Ori Term is now your desktop's default terminal. Run `{setup} --no-default` to restore the previous one.")
+        format!("{NAME} is now your desktop's default terminal. Run `{setup} --no-default` to restore the previous one.")
     }
 
     pub fn not_set(place: &str) -> String {

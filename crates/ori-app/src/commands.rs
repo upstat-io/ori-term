@@ -28,6 +28,8 @@ pub enum Ends {
     Program,
     Pane,
     Tab,
+    /// All tabs of a group.
+    Group,
     Window,
     App,
 }

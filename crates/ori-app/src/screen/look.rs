@@ -165,18 +165,20 @@ impl Screen {
     fn segments(&self, pen: &Pen, i: usize, ruler: &mut Ruler) -> View<Area> {
         let (c, entry) = (pen.c, &self.facts.entries[i]);
         let Kind::Choice { options } = &entry.setting.kind else { return View::empty() };
+        let framed = self.at == Spot::Value(i);
         let mut parts = Vec::new();
         for (n, word) in options.iter().enumerate() {
             let (on, spot, title) = (entry.value == json!(word), Spot::Option(i, n), name_of(&entry.setting, word));
             let ink = if on { c.accent } else if pen.hover == Some(spot) { c.text_bright } else { c.text_muted };
             let label = View::text(title, 12.0, ink).centered().length(Length::Share(1.0));
-            let line = border(EDGE, if on { c.accent } else if pen.hover == Some(spot) { c.hover } else { c.base });
+            // A line of the frame's color right beside it would make one thick edge of both.
+            let line = border(EDGE, if on && !framed { c.accent } else if on || pen.hover == Some(spot) { c.hover } else { c.base });
             let between = if n > 0 { border(1.0, c.border) } else { None };
             // Longer names get more of the room.
             let part = View::row(vec![label]).fill(if on || pen.hover == Some(spot) { c.hover } else { c.base }).borders([None, None, line, between]).id(Area::Setting(spot));
             parts.push(part.length(Length::Share(ruler.wide(title, 12.0) + 20.0)));
         }
-        let color = if self.at == Spot::Value(i) { c.accent } else { c.border };
+        let color = if framed { c.accent } else { c.border };
         middle(View::row(parts).borders([border(EDGE, color); 4]).id(Area::Setting(Spot::Value(i))).length(Length::Fixed(HIGH)))
     }
 
@@ -246,7 +248,8 @@ impl Screen {
             let bar = border(3.0, if active { c.accent } else if pen.hover == Some(spot) { c.hover } else { c.base });
             let mut view = View::row(parts).padding([0.0, 16.0, 0.0, 13.0]).borders([None, None, None, bar]).id(Area::Setting(spot)).length(Length::Fixed(25.0));
             if self.at == spot {
-                view = view.borders([border(1.0, c.accent), border(1.0, c.accent), border(1.0, c.accent), border(3.0, c.accent)]);
+                // An even frame in place of the bar, which would run into it. The name stays where it is.
+                view = view.padding([0.0, 15.0, 0.0, 15.0]).borders([border(1.0, c.accent); 4]);
             }
             rows.push(if active || pen.hover == Some(spot) { view.fill(c.hover) } else { view });
         }
@@ -254,7 +257,7 @@ impl Screen {
         let list = View::scroll(View::column(rows), self.down, bring).barred(c.border_strong).id(Area::Pages);
         let mut rows = vec![search, list.length(Length::Share(1.0)), View::empty().length(Length::Fixed(8.0))];
         let small = |text: String| View::text(text, 10.0, c.text_muted).padding([0.0, 16.0, 4.0, 16.0]);
-        rows.push(small(format!("ori-term {}", env!("CARGO_PKG_VERSION"))));
+        rows.push(small(concat!(env!("ORI_NAME"), " ", env!("CARGO_PKG_VERSION")).into()));
         rows.push(small(self.facts.path.clone()).fixed().padding([0.0, 16.0, 12.0, 16.0]));
         View::column(rows).fill(c.base).borders([None, border(EDGE, c.border), None, None])
     }

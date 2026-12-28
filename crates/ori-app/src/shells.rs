@@ -334,6 +334,8 @@ mod tests {
                 let home = Home::new(&format!("inside-{n}"), &[(".bash_profile", rc)]);
                 let mut spec = spec(&["bash", "-l"]);
                 spec.environment.insert("WSLENV".into(), Some("MINE/p".into()));
+                // Cargo hands on to a test what the build was given, and the shell counts ours.
+                spec.environment.insert("ORI_NAME".into(), None);
                 within_wsl(&mut spec);
                 assert_eq!(spec.environment["WSLENV"].as_deref(), Some("MINE/p:PROMPT_COMMAND/u:ORI_INSIDE/u"));
                 let lines = ["false", "cd a*", "env | grep -c -e ^ORI_ -e ^PROMPT_COMMAND", "bash -ic 'echo in it' 2>&1 | grep -v ioctl"];

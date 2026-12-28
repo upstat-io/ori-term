@@ -215,6 +215,7 @@ const FOUND: u8 = 15;
 const SIGNS: u8 = 16;
 const THEME: u8 = 17;
 const COLOR: u8 = 18;
+const GROUP: u8 = 19;
 
 fn id(kind: u8, of: u64) -> NodeId {
     NodeId((kind as u64) << 56 | of & ((1 << 56) - 1))
@@ -515,6 +516,10 @@ fn tree(sight: &Sight, scene: &Scene, from: &HashMap<PaneId, u64>, lines: &mut L
     root.set_bounds(Rect { x0: 0.0, y0: 0.0, x1: sight.size.0 as f64, y1: sight.size.1 as f64 });
     let mut tabs = Node::new(Role::TabList);
     tabs.set_size_of_set(sight.tabs.len());
+    let chosen = |tab| scene.session.windows().iter().any(|w| w.is_chosen(tab));
+    if sight.tabs.iter().any(|t| chosen(t.0)) {
+        tabs.set_multiselectable();
+    }
     for (position, (tab, title, active)) in sight.tabs.iter().enumerate() {
         let mut node = Node::new(Role::Tab);
         node.set_label(title.as_str());
@@ -525,7 +530,7 @@ fn tree(sight: &Sight, scene: &Scene, from: &HashMap<PaneId, u64>, lines: &mut L
         if !more.is_empty() {
             node.set_description(more.join(", "));
         }
-        node.set_selected(*active);
+        node.set_selected(*active || chosen(*tab));
         node.set_position_in_set(position);
         node.add_action(Action::Click);
         // Those the bar has no room for have no place.
@@ -537,6 +542,21 @@ fn tree(sight: &Sight, scene: &Scene, from: &HashMap<PaneId, u64>, lines: &mut L
     }
     root.push_child(id(TABS, 0));
     nodes.push((id(TABS, 0), tabs));
+    for (area, r) in &sight.areas {
+        let Area::Group(group) = *area else { continue };
+        let Some((window, group)) = scene.session.home_of(group).and_then(|w| Some((w, w.group(group)?))) else { continue };
+        let mut node = button(chrome::groups::called(group.name()), None);
+        node.set_expanded(!group.is_folded());
+        let hidden: Vec<_> = window.members(group.id()).iter().filter(|t| !window.shows(t)).collect();
+        if !hidden.is_empty() {
+            let news = hidden.iter().filter_map(|t| News::of(t, scene.consoles)).max();
+            let told = [chrome::hidden(hidden.len(), news)].into_iter().chain(chrome::together_in(hidden.into_iter(), scene.together));
+            node.set_description(told.collect::<Vec<_>>().join(", "));
+        }
+        node.set_bounds(rect(*r));
+        root.push_child(id(GROUP, group.id().0));
+        nodes.push((id(GROUP, group.id().0), node));
+    }
     let notices = notices(scene);
     for (number, (command, notice, r)) in buttons(&sight.areas).enumerate() {
         let says = notices.iter().find(|n| Some(n.0) == notice).map(|n| n.1.as_str());
@@ -631,6 +651,7 @@ impl App {
         let (kind, of) = ((request.target_node.0 >> 56) as u8, request.target_node.0 & ((1 << 56) - 1));
         match (kind, request.action, request.data) {
             (TAB, Action::Click, _) => self.command(event_loop, at, "tab.show", Values::from_iter([("tab".to_string(), json!(of))])),
+            (GROUP, Action::Click, _) => self.command(event_loop, at, "group.fold", Values::from_iter([("group".to_string(), json!(of))])),
             (BUTTON, Action::Click, _) => {
                 let command = buttons(&self.windows[at].areas()).nth(of as usize).map(|b| b.0);
                 if let Some(command) = command {

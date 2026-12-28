@@ -83,6 +83,36 @@ fn a_window_comes_back_whole_and_one_without_a_window_makes_its_own() {
 }
 
 #[test]
+fn what_was_closed_can_be_written_down_without_what_is_open() {
+    let mut s = split();
+    let window = s.windows()[0].id();
+    let more = [ContentId(4), ContentId(5)];
+    more.iter().for_each(|c| drop(s.open(*c, Place::Bar(window, 1)).unwrap()));
+    s.name_tab(tab(&s, more[0]), Some("four".into())).unwrap();
+    let group = s.make_group(&more.map(|c| tab(&s, c)), "work".into(), None).unwrap().0;
+    let open = s.clone();
+
+    let all = |s: &Session| s.panes().map(|(p, _)| p.content.0).collect::<Vec<_>>();
+    // A pane of a split is a tab of its own, as nothing says that the rest is still there.
+    let (part, _) = s.take_out(Part::Pane(pane(&s, B))).unwrap();
+    assert_eq!((all(&s.alone(std::slice::from_ref(&part)).unwrap()), part.is_window()), (vec![2], false));
+
+    let tabs: Vec<_> = s.home_of(group).unwrap().members(group).iter().map(Tab::id).collect();
+    let order: Vec<_> = tabs.iter().map(|t| s.tab(*t).unwrap().panes()[0].content.0).collect();
+    let closed: Vec<_> = tabs.iter().map(|t| s.take_out(Part::Tab(*t)).unwrap().0).collect();
+    let left = s.clone();
+    let alone = s.alone(&closed).unwrap();
+    assert_eq!((s.clone(), all(&alone)), (left, order));
+    assert_eq!((alone.windows().len(), alone.saved_groups().len()), (1, 2));
+    assert_eq!(alone.tab(tab(&open, more[0])).unwrap().name(), Some("four"));
+
+    let tabs = s.windows()[0].tabs().to_vec();
+    let (whole, _) = s.take_out_window(window).unwrap();
+    assert!(whole.is_window());
+    assert_eq!(s.alone(&[whole]).unwrap().windows()[0].tabs(), tabs);
+}
+
+#[test]
 fn other_contents_can_stand_for_those_that_ended() {
     let mut s = split();
     let (mut gone, _) = s.take_out(Part::Pane(pane(&s, B))).unwrap();

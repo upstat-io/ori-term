@@ -9,7 +9,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const BUNDLE: &str = "Ori Term.app";
 const PROGRAM: &str = "Contents/MacOS/ori-term";
 /// The version before, in the folder of the update.
 const BEFORE: &str = "before";
@@ -39,11 +38,9 @@ pub fn back() -> Result<()> {
     let (bundle, folder) = ours()?;
     let _update = crate::update::hold(&folder)?;
     let (new, before) = (folder.join(NEW), folder.join(BEFORE));
-    if !before.join(BUNDLE).is_dir() {
-        return Err(words::NO_BEFORE.into());
-    }
-    sealed(&before.join(BUNDLE))?;
-    let to = place::says(&before.join(BUNDLE).join(PROGRAM))?;
+    let kept = only(&before).ok_or(words::NO_BEFORE)?;
+    sealed(&kept)?;
+    let to = place::says(&kept.join(PROGRAM))?;
     empty(&new)?;
     fs::rename(&before, &new).map_err(|e| told(&before, e))?;
     change(&bundle, &folder).inspect_err(|_| drop(fs::rename(&new, &before)))?;
@@ -54,6 +51,15 @@ pub fn back() -> Result<()> {
 /// The bundle that a program is in.
 fn bundle(program: &Path) -> Option<&Path> {
     program.ancestors().nth(3).filter(|b| b.extension().is_some_and(|e| e == "app") && program.starts_with(b.join("Contents/MacOS")))
+}
+
+/// The one bundle in a folder, whatever it is called, as a person may rename theirs. With more than
+/// one it is open which is meant, and a link would lead to files that nobody has checked.
+fn only(folder: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(folder).ok()?.collect::<io::Result<Vec<_>>>().ok()?;
+    let mut bundles = entries.into_iter().filter(|e| e.path().extension().is_some_and(|x| x == "app"));
+    let bundle = bundles.next().filter(|b| b.file_type().is_ok_and(|t| t.is_dir()))?;
+    bundles.next().is_none().then(|| bundle.path())
 }
 
 /// Whether this user may put another in its place, asked without writing anything. The system
@@ -71,18 +77,24 @@ fn replaceable(bundle: &Path) -> bool {
 fn install(bundle: &Path, folder: &Path, package: &Path, version: &str) -> Result<()> {
     let new = folder.join(NEW);
     empty(&new)?;
-    let done = ditto(&["-x", "-k"], package, &new).and_then(|()| sealed(&new.join(BUNDLE))).and_then(|()| place::starts(&new.join(BUNDLE).join(PROGRAM), version)).and_then(|()| change(bundle, folder));
+    let done = ditto(&["-x", "-k"], package, &new).and_then(|()| {
+        let unpacked = only(&new).ok_or(words::BROKEN)?;
+        sealed(&unpacked)?;
+        place::starts(&unpacked.join(PROGRAM), version)?;
+        change(bundle, folder)
+    });
     let _ = empty(&new);
     done
 }
 
 /// Puts the unpacked bundle in the place of the one in use. Programs that run keep the files
-/// of that one, which stays as the version before.
+/// of that one, which stays as the version before. The place keeps the name that it has, as the
+/// person may have it in the Dock.
 fn change(bundle: &Path, folder: &Path) -> Result<()> {
     let before = folder.join(BEFORE);
-    let old = take_place(&folder.join(NEW).join(BUNDLE), bundle)?;
+    let kept = before.join(bundle.file_name().ok_or(words::NOT_INSTALLED)?);
+    let old = take_place(&only(&folder.join(NEW)).ok_or(words::BROKEN)?, bundle)?;
     // The new one is in place now, whether the old one can be kept or not.
-    let kept = before.join(BUNDLE);
     let _ = empty(&before).and_then(|()| fs::create_dir(&before).map_err(|e| told(&before, e))).and_then(|()| fs::rename(&old, &kept).map_err(|e| told(&kept, e)).or_else(|_| ditto(&[], &old, &kept)));
     let _ = empty(&old);
     Ok(())
@@ -140,4 +152,31 @@ fn exchange(a: &Path, b: &Path) -> io::Result<()> {
     // SAFETY: both are text that ends with a zero, and live until the call is over.
     let done = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
     if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bundle_is_found_by_any_name_but_only_alone_and_real() {
+        let trial = crate::Trial::new("only");
+        assert_eq!(only(&trial.join("none")), None);
+        assert_eq!(only(&trial), None);
+        fs::write(trial.join("LICENSES.txt"), "").unwrap();
+        for name in ["My terminal.app", concat!(env!("ORI_NAME"), ".app")] {
+            fs::create_dir(trial.join(name)).unwrap();
+            assert_eq!(only(&trial), Some(trial.join(name)));
+            fs::remove_dir(trial.join(name)).unwrap();
+        }
+        fs::create_dir(trial.join("other")).unwrap();
+        std::os::unix::fs::symlink(trial.join("other"), trial.join("a.app")).unwrap();
+        assert_eq!(only(&trial), None, "a link");
+        fs::create_dir(trial.join("b.app")).unwrap();
+        assert_eq!(only(&trial), None, "two");
+        fs::remove_file(trial.join("a.app")).unwrap();
+        fs::write(trial.join("a.app"), "").unwrap();
+        fs::remove_dir(trial.join("b.app")).unwrap();
+        assert_eq!(only(&trial), None, "a file");
+    }
 }

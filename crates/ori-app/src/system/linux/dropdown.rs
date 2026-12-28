@@ -109,7 +109,7 @@ fn active() -> Option<String> {
 
 /// The screen that is meant by a name, by `first` or by `pointer`.
 pub fn area(event_loop: &ActiveEventLoop, wanted: &str) -> Option<Area> {
-    let Some(screens) = screens(event_loop) else { return crate::system::pointed(event_loop, wanted, told) };
+    let Some(screens) = screens(event_loop) else { return crate::system::pointed(event_loop, wanted, free_of) };
     let named = |name: &str| screens.iter().find(|a| a.name == name);
     let found = named(wanted).or_else(|| if wanted == "first" { None } else { named(&active()?) });
     let first = || screens.iter().min_by(|a, b| a.corner.0.hypot(a.corner.1).total_cmp(&b.corner.0.hypot(b.corner.1)));
@@ -117,7 +117,7 @@ pub fn area(event_loop: &ActiveEventLoop, wanted: &str) -> Option<Area> {
 }
 
 /// The part of a screen of X11 that is free of bars, if the window manager says so.
-fn told(screen: &MonitorHandle) -> (PhysicalPosition<f64>, PhysicalSize<f64>) {
+pub fn free_of(screen: &MonitorHandle) -> (PhysicalPosition<f64>, PhysicalSize<f64>) {
     let whole = (screen.position().cast::<f64>().into(), screen.size().cast::<f64>().into());
     let part = xforward::free().and_then(|area| common(whole, area.map(f64::from)));
     part.map_or_else(|| super::free(screen), |(corner, size)| (corner.into(), size.into()))

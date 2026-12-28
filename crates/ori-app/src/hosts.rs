@@ -299,7 +299,7 @@ impl App {
         let bytes = crate::owner::ourselves().and_then(std::fs::metadata).map_or(0, |of| of.len());
         // Enter alone changes nothing there.
         let answers = vec![item("Do not copy", String::new(), Choice::Value(Value::Null)), item("Copy to remote host", format!("{FOLDER}/ori-term, {} MB", bytes.div_ceil(1_000_000)), Choice::Value(true.into()))];
-        let picker = Picker::question(format!("Ori Term is not on {name}. Copy the app file there from this computer?"), answers);
+        let picker = Picker::question(format!("{} is not on {name}. Copy the app file there from this computer?", env!("ORI_NAME")), answers);
         let (proxy, host, number) = (self.proxy.clone(), name.to_string(), self.hosts.lines.numbered(name));
         let done = move |answer: Result<Value, String>| drop(proxy.send_event(Signal::Host(host, number, News::Allowed(answer == Ok(Value::Bool(true))))));
         self.open_overlay(at, Open::list(picker), Some(Box::new(done)));

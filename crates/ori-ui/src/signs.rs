@@ -22,8 +22,6 @@ pub enum Icon {
     Down,
     // The rest is drawn for a side of 11.
     Split,
-    /// Three sliders, each set to another place.
-    Adjust,
     /// Two windows, one behind the other.
     Restore,
     Keyboard,
@@ -77,16 +75,8 @@ impl Grid {
         if length <= 1.0 { (self.line(at), self.thick) } else { (self.edge(at), self.edge(at + length) - self.edge(at)) }
     }
 
-    /// A square with a line through its middle.
-    fn knob(&self, at: f64, length: f64) -> (i32, i32) {
-        let more = ((length * self.scale).round() as i32 - self.thick) / 2;
-        (self.line(at + (length - 1.0) / 2.0) - more, self.thick + 2 * more)
-    }
-
     fn boxed(&self, [x, y, width, height]: [f64; 4]) -> Rect {
-        let knob = width == height && width > 1.0;
-        let place = |at, length| if knob { self.knob(at, length) } else { self.part(at, length) };
-        let ((x, width), (y, height)) = (place(x, width), place(y, height));
+        let ((x, width), (y, height)) = (self.part(x, width), self.part(y, height));
         Rect { x, y, width, height }
     }
 }
@@ -122,14 +112,6 @@ impl Icon {
             Self::Up => std::iter::once(stem).chain(head.map(|n| row(n, n))).collect(),
             Self::Down => std::iter::once(stem).chain(head.map(|n| row(n, all - 1 - n))).collect(),
             Self::Split => boxes(&[[0.0, 0.0, 11.0, 1.0], [0.0, 10.0, 11.0, 1.0], [0.0, 0.0, 1.0, 11.0], [10.0, 0.0, 1.0, 11.0], [5.0, 0.0, 1.0, 11.0]]),
-            Self::Adjust => boxes(&[
-                [0.0, 1.0, 11.0, 1.0],
-                [2.0, 0.0, 3.0, 3.0],
-                [0.0, 5.0, 11.0, 1.0],
-                [7.0, 4.0, 3.0, 3.0],
-                [0.0, 9.0, 11.0, 1.0],
-                [3.0, 8.0, 3.0, 3.0],
-            ]),
             Self::Restore => boxes(&[
                 [0.0, 3.0, 8.0, 1.0],
                 [0.0, 10.0, 8.0, 1.0],
@@ -189,7 +171,7 @@ mod tests {
     #[test]
     fn signs_are_whole_and_even_at_every_scale() {
         // Each with the sides it is used at, its pieces, and whether both halves are alike.
-        let signs: [(Icon, &[f64], usize, bool); 12] = [
+        let signs: [(Icon, &[f64], usize, bool); 11] = [
             (Icon::Plus, &[9.0, 11.0], 1, true),
             (Icon::Minus, &[9.0, 11.0], 1, true),
             (Icon::Frame, &[7.0, 11.0], 1, true),
@@ -199,7 +181,6 @@ mod tests {
             (Icon::Up, &[9.0], 1, true),
             (Icon::Down, &[9.0], 1, true),
             (Icon::Split, &[11.0], 1, true),
-            (Icon::Adjust, &[11.0], 3, false),
             (Icon::Restore, &[11.0], 1, false),
             (Icon::Keyboard, &[11.0], 8, true),
         ];
@@ -224,18 +205,6 @@ mod tests {
             let still = if sign == Icon::Cross { 2 * scale.round() as usize } else { 0 };
             assert!(steps.iter().all(|s| *s <= 1), "{sign:?} is coarse at {scale}: {steps:?}");
             assert!(steps.iter().filter(|s| **s == 0).count() <= still, "{sign:?} stands still at {scale}: {steps:?}");
-        }
-    }
-
-    #[test]
-    fn a_line_runs_through_the_middle_of_its_knob() {
-        for scale in SCALES {
-            let (_, ref parts) = *Icon::Adjust.pixels(11.0, scale);
-            for pair in parts.chunks(2) {
-                let (line, knob) = (pair[0], pair[1]);
-                assert_eq!(line.y - knob.y, knob.y + knob.height - line.y - line.height, "at {scale}");
-                assert_eq!((knob.width, knob.height), (parts[1].width, parts[1].width), "at {scale}");
-            }
         }
     }
 }

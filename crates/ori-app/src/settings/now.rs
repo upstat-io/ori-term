@@ -44,6 +44,8 @@ pub struct Now {
     pub progress: bool,
     pub numbers: Numbers,
     pub tear_off: bool,
+    /// Whether a new tab joins the group of the current one.
+    pub new_in_group: bool,
     pub ask: Ask,
     pub restore: Restore,
     pub new_start: NewStart,
@@ -104,7 +106,9 @@ pub struct Now {
     pub notices: crate::notices::When,
     pub profile: Option<String>,
     /// The colours of the tabs of each profile that has one, and of those without a profile.
-    pub tab_colors: crate::theme::TabColors,
+    pub tab_colors: crate::theme::ProfileColors,
+    /// How the titles of their tabs are put together, in the same way.
+    pub tab_formats: crate::titles::ProfileFormats,
     /// The plugins that run, and what each may do.
     pub plugins: BTreeMap<String, BTreeSet<Right>>,
     /// Those of ours that are written in Lua.
@@ -136,6 +140,8 @@ pub struct Style {
     pub contrast: f64,
     /// How long the cursor shows and is gone while it blinks.
     pub blink: std::time::Duration,
+    /// Whether it goes on blinking however long nobody does anything.
+    pub blinks_on: bool,
     /// How thick it is in logical pixels, unless 0.
     pub cursor_thickness: f64,
     /// Whether panes have a mark to be pulled by.
@@ -470,6 +476,7 @@ pub fn resolve(registry: &Registry<Handler>, file: &Settings) -> Now {
             list: get(registry, file, "tabs.width"),
             contrast: get(registry, file, "colors.contrast"),
             blink: std::time::Duration::from_millis(get(registry, file, "cursor.blink_time")),
+            blinks_on: matches!(get(registry, file, "cursor.blink"), Blinks::Always),
             cursor_thickness: get(registry, file, "cursor.thickness"),
             grips: get(registry, file, "panes.grips"),
             scrollbar: get(registry, file, "panes.scrollbar"),
@@ -505,6 +512,7 @@ pub fn resolve(registry: &Registry<Handler>, file: &Settings) -> Now {
         progress: get(registry, file, "tabs.progress"),
         numbers: get(registry, file, "tabs.numbers"),
         tear_off: get(registry, file, "tabs.tear_off"),
+        new_in_group: get(registry, file, "tabs.new_tab_in_group"),
         ask: get(registry, file, "app.ask_before_closing"),
         restore: get(registry, file, "app.restore"),
         new_start: get(registry, file, "app.new_start"),
@@ -566,8 +574,14 @@ pub fn resolve(registry: &Registry<Handler>, file: &Settings) -> Now {
         },
         profile: Some(profile).filter(|p| !p.is_empty()),
         tab_colors: std::iter::once(None).chain(file.profiles().map(Some)).filter_map(|name| {
-            let color: String = value(registry, file, "tabs.color", name);
-            (color != "none").then(|| (name.map(String::from), color))
+            let color = |id| Some(value::<String>(registry, file, id, name)).filter(|c| c != "none");
+            let colors = ori_mux::TabColors { stripe: color("tabs.color"), back: color("tabs.background"), text: color("tabs.text") };
+            (colors != ori_mux::TabColors::default()).then(|| (name.map(String::from), colors))
+        }).collect(),
+        tab_formats: std::iter::once(None).chain(file.profiles().map(Some)).filter_map(|name| {
+            let format = |id| ori_mux::title::Format::read(&value::<String>(registry, file, id, name));
+            let formats = ori_mux::title::Formats { local: format("tabs.title"), remote: format("tabs.title_remote") };
+            (!formats.is_empty()).then(|| (name.map(String::from), formats))
         }).collect(),
         plugins: get(registry, file, "plugins.enabled"),
         features: get(registry, file, "plugins.features"),
@@ -625,11 +639,34 @@ mod tests {
         let of = |text: &str| resolve(&registry, &ori_config::read(text, &registry, &[]).unwrap().0).tab_colors;
         assert!(of("").is_empty());
         let all = of("[tabs]\ncolor = 'blue'\n[profiles.work.tabs]\ncolor = 'red'\n[profiles.plain.tabs]\ncolor = 'none'\n[profiles.other.shell]\nmarks = false\n");
-        let named = |name: Option<&str>| all.get(&name.map(String::from)).map(String::as_str);
+        let named = |name: Option<&str>| all.get(&name.map(String::from)).and_then(|c| c.stripe.as_deref());
         assert_eq!([named(None), named(Some("work")), named(Some("plain")), named(Some("other"))], [Some("blue"), Some("red"), None, Some("blue")]);
         let theme = crate::theme::Theme::built_in();
-        let ori_core::Kind::Choice { options } = &registry.setting("tabs.color").unwrap().kind else { panic!("it is a choice") };
-        assert!(options.iter().filter(|o| *o != "none").all(|o| theme.of_tab(o).is_some()));
-        assert_eq!(options.len(), crate::theme::TAB_COLORS.len() + 1);
+        for id in ["tabs.color", "tabs.background", "tabs.text"] {
+            let ori_core::Kind::Choice { options } = &registry.setting(id).unwrap().kind else { panic!("{id} is a choice") };
+            assert!(options.iter().filter(|o| *o != "none").all(|o| theme.of_tab(o).is_some()), "{id}");
+            assert_eq!(options.len(), crate::theme::TAB_COLORS.len() + 1, "{id}");
+        }
+    }
+
+    #[test]
+    fn tabs_have_the_title_format_of_their_profile_or_the_one_for_all() {
+        let registry = crate::commands::registry();
+        let of = |text: &str| resolve(&registry, &ori_config::read(text, &registry, &[]).unwrap().0).tab_formats;
+        assert!(of("").is_empty());
+        let all = of("[tabs]\ntitle = '%d'\ntitle_remote = '%H'\n[profiles.work.tabs]\ntitle = '%n'\n[profiles.plain.tabs]\ntitle = ''\ntitle_remote = ''\n");
+        let texts = |name: Option<&str>| all.get(&name.map(String::from)).map(|f| (f.local.text(), f.remote.text()));
+        assert_eq!([texts(None), texts(Some("work")), texts(Some("plain"))], [Some(("%d", "%H")), Some(("%n", "%H")), None]);
+    }
+
+    #[test]
+    fn a_profile_changes_one_colour_of_its_tabs_and_keeps_the_others() {
+        let registry = crate::commands::registry();
+        let of = |text: &str| resolve(&registry, &ori_config::read(text, &registry, &[]).unwrap().0).tab_colors;
+        let all = of("[tabs]\nbackground = 'blue'\ntext = 'yellow'\n[profiles.work.tabs]\nbackground = 'red'\n[profiles.plain.tabs]\nbackground = 'none'\ntext = 'none'\n");
+        let colors = |back: &str| ori_mux::TabColors { stripe: None, back: Some(back.into()), text: Some("yellow".into()) };
+        assert_eq!(all.get(&None), Some(&colors("blue")));
+        assert_eq!(all.get(&Some("work".into())), Some(&colors("red")));
+        assert_eq!(all.get(&Some("plain".into())), None);
     }
 }

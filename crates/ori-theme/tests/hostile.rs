@@ -5,6 +5,8 @@
 #[path = "formats.rs"]
 mod formats;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use formats::{SAMPLES, sample};
 use ori_theme::{Error, Format, export, import, import_all, import_as};
 use std::time::{Duration, Instant};
@@ -127,6 +129,55 @@ fn small_files_that_unfold() {
     assert!(soon("binary list", &formats::binary_list(&objects)).is_err());
     // And one that holds itself.
     assert!(soon("binary list", &formats::binary_list(&[vec![0xa1, 0]])).is_err());
+}
+
+/// A list may hold others as bytes. What reading them costs counts for the file, not for each.
+#[test]
+fn lists_within_a_list_share_its_limit() {
+    let mut objects: Vec<Vec<u8>> = (0..30u8).map(|i| [vec![0xa8], vec![i + 1; 8]].concat()).collect();
+    objects.push(vec![0x51, b'x']);
+    let inner = formats::binary_list(&objects);
+    let sized = |mark: u8, length: usize| [vec![mark, 0x11], (length as u16).to_be_bytes().to_vec()].concat();
+    // One object of bytes, named a thousand times.
+    let outer = formats::binary_list(&[[sized(0xaf, 1000), vec![1; 1000]].concat(), [sized(0x4f, inner.len()), inner.clone()].concat()]);
+    assert!(soon("binary lists in a binary list", &outer).is_err());
+    let element = format!("<data>{}</data>", STANDARD.encode(&inner));
+    let xml = format!("<?xml version=\"1.0\"?><plist><array>{}</array></plist>", element.repeat(1000));
+    assert!(soon("binary lists in XML", xml.as_bytes()).is_err());
+}
+
+/// A long text with a short name, and the name written many times: a few hundred KB that would
+/// fill the memory if each use were a free copy.
+#[test]
+fn long_texts_count_each_time_they_are_named() {
+    let long = "x".repeat(100_000);
+    let yaml = format!("background: '#000000'\nforeground: '#ffffff'\nlong: &long '{long}'\nmore: [{}]\n", "*long, ".repeat(2000));
+    let script = format!("const long = '{long}'\nmodule.exports = {{config: {{foregroundColor: '#ffffff', backgroundColor: '#000000', more: [{}]}}}}\n", "long, ".repeat(2000));
+    let resources = format!("#define long {long}\n{}*foreground: #ffffff\n*background: #000000\n", "*x: long\n".repeat(2000));
+    let taken: Vec<Format> = [(Format::Warp, yaml), (Format::Hyper, script), (Format::Xresources, resources)]
+        .into_iter()
+        .filter(|(format, text)| import_as(*format, None, text.as_bytes()).is_ok())
+        .map(|(format, _)| format)
+        .collect();
+    assert_eq!(taken, []);
+}
+
+/// Each bracket of such a script is a mistake, and none may cost a walk through the file.
+#[test]
+fn scripts_full_of_mistakes() {
+    let _ = soon("script", ("module.exports".to_string() + &"{;".repeat(ori_theme::MOST_BYTES / 2 - 7)).as_bytes());
+}
+
+/// Colors that name other entries, in many schemes, beside a long list to look through.
+#[test]
+fn many_schemes_beside_a_long_list() {
+    let schemes = "{\"foreground\":\"a\",\"background\":\"b\"},".repeat(2000);
+    let _ = soon("schemes", format!("{{\"schemes\":[{schemes}],\"more\":[{}]}}", "1,".repeat(380_000)).as_bytes());
+}
+
+#[test]
+fn the_largest_number_has_none_after_it() {
+    let _ = soon("numbers", format!("\x1b]{};#ffffff;#000000;#ff0000\x07", usize::MAX).as_bytes());
 }
 
 #[test]

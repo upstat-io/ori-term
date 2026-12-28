@@ -79,7 +79,7 @@ impl Workspace {
             base.map_or_else(|| folder.clone(), |b| b.join(&folder))
         };
         let session = SavedSession { windows: self.windows }.map(|was| Was { directory: was.directory.map(whole).or_else(|| base.map(Into::into)), text: None, ..was });
-        Kept { ended: None, session, looks: self.looks }
+        Kept { ended: None, session, looks: self.looks, shut: Vec::new() }
     }
 
     /// What it is, and how many commands start by themselves when it is opened: whoever got
@@ -180,6 +180,8 @@ impl App {
         });
         if opened.is_err() {
             self.session = before;
+        } else {
+            self.group_again();
         }
         self.settle(event_loop);
         Ok(opened?)
@@ -188,7 +190,9 @@ impl App {
     /// Opens what another run left behind, whatever this one was started with.
     fn open_last(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let found = find(&self.keeper.folder, Some(&self.keeper.taken), vec![]);
-        let Some(kept) = found.kept else { bail!(found.problem.unwrap_or_else(|| "Could not restore windows and tabs: nothing was saved from before the app last quit".into())) };
+        let Some(mut kept) = found.kept else { bail!(found.problem.unwrap_or_else(|| "Could not restore windows and tabs: nothing was saved from before the app last quit".into())) };
+        // Nobody asked for what was closed, and its programs were taken up or ended long ago.
+        kept.shut.clear();
         self.take_up(event_loop, kept)?;
         if self.keeps() {
             // They go once what is open now is written.

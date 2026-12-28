@@ -125,7 +125,7 @@ pub fn free(_: &MonitorHandle) -> (PhysicalPosition<f64>, PhysicalSize<f64>) {
 }
 
 /// The part of any screen that the bars of the system leave free.
-fn free_of(screen: &MonitorHandle) -> (PhysicalPosition<f64>, PhysicalSize<f64>) {
+pub fn free_of(screen: &MonitorHandle) -> (PhysicalPosition<f64>, PhysicalSize<f64>) {
     use winit::platform::windows::MonitorHandleExtWindows;
     let mut told = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     // SAFETY: the struct says how large it is, and is filled in.

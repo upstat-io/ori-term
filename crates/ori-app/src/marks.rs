@@ -11,7 +11,7 @@ use ori_core::{Effect, Kind, Right, Schema, Values};
 use ori_render::folds::Folds;
 use ori_vt::Terminal;
 use ori_vt::cell::{Cell, ColorKind, Flags, Mark};
-use ori_vt::grid::Grid;
+use ori_vt::grid::{Grid, Point};
 use ori_vt::input::Named;
 use ori_vt::terminal::Clicks;
 use serde_json::{Value, json};
@@ -48,9 +48,8 @@ pub enum What {
 const WHATS: [(&str, What); 3] = [("output", What::Output), ("command", What::Command), ("both", What::Both)];
 
 /// The line after the last with anything on it that a program has finished.
-fn end(terminal: &Terminal) -> u64 {
-    let cursor = terminal.cursor();
-    terminal.grid().number(cursor.row) + (cursor.column > 0) as u64
+fn end(grid: &Grid, cursor: Point) -> u64 {
+    grid.number(cursor.row) + (cursor.column > 0) as u64
 }
 
 fn before(grid: &Grid, line: u64) -> Option<u64> {
@@ -75,10 +74,9 @@ fn further(grid: &Grid, line: u64) -> usize {
 
 impl Ran {
     /// What was run at the prompt of a line.
-    fn at(terminal: &Terminal, prompt: u64) -> Self {
-        let grid = terminal.grid();
+    fn at(grid: &Grid, cursor: Point, prompt: u64) -> Self {
         let next = after(grid, prompt);
-        let mut end = next.unwrap_or_else(|| end(terminal).max(prompt + 1));
+        let mut end = next.unwrap_or_else(|| end(grid, cursor).max(prompt + 1));
         let line = (prompt..end).find(|&n| grid.typed(n).is_some());
         let typed = line.map(|line| {
             let (at, width) = (grid.typed(line).unwrap_or(0), grid.size().columns);
@@ -142,8 +140,8 @@ impl Ran {
 
 /// All commands from the newest that began before a line, back to the first.
 pub fn ran(terminal: &Terminal, below: u64) -> impl Iterator<Item = Ran> {
-    let first = before(terminal.grid(), below);
-    std::iter::successors(first, |&line| before(terminal.grid(), line)).map(|prompt| Ran::at(terminal, prompt))
+    let (grid, cursor) = (terminal.grid(), terminal.cursor());
+    std::iter::successors(before(grid, below), |&line| before(grid, line)).map(move |prompt| Ran::at(grid, cursor, prompt))
 }
 
 /// Going right into what a shell suggests would take it on.
@@ -299,16 +297,18 @@ pub fn last(terminal: &Terminal) -> Option<String> {
     ran(terminal, terminal.grid().numbers().end).filter(|r| r.has_run(terminal.grid())).find_map(|r| r.text(terminal.grid(), What::Command))
 }
 
-/// What was typed at the newest prompt, once it runs.
+/// What was typed at the newest prompt, once it runs. An editor has a screen of its own by then,
+/// on which nothing of that stands.
 pub fn running(terminal: &Terminal) -> Option<String> {
-    ran(terminal, terminal.grid().numbers().end).next()?.text(terminal.grid(), What::Command)
+    let (grid, cursor) = terminal.shell_screen();
+    Ran::at(grid, cursor, before(grid, grid.numbers().end)?).text(grid, What::Command)
 }
 
 /// The outputs that are put away.
 pub fn folds(terminal: &Terminal) -> Folds {
-    let grid = terminal.grid();
+    let (grid, cursor) = (terminal.grid(), terminal.cursor());
     let folded = grid.numbers().filter(|&n| grid.is_folded(n));
-    Folds::new(folded.filter_map(|start| Some(Ran::at(terminal, before(grid, start)?).output).filter(|o| o.start == start)))
+    Folds::new(folded.filter_map(|start| Some(Ran::at(grid, cursor, before(grid, start)?).output).filter(|o| o.start == start)))
 }
 
 /// The prompt or the marked place to go to from the first line on show, or nothing if the end
@@ -441,7 +441,7 @@ pub fn commands() -> [Declared; 6] {
             Ok(Outcome::DONE)
         }),
         act("prompt.go", "Scroll to previous or next command", "View", Effect::Arranges, by, |app, _, at, given| go(app, at, given["by"].as_i64().unwrap_or(-1))),
-        act("prompt.select", "Select last command output", "Edit", Effect::Arranges, part().called(&["Select command output", "Select typed command", "Select command and output"]), |app, _, at, given| select(app, at, what(given))),
+        act("prompt.select", "Select from last command", "Edit", Effect::Arranges, part().called(&["Select last command output", "Select last command", "Select last command and output"]), |app, _, at, given| select(app, at, what(given))),
         act("prompt.copy", "Copy from last command", "Edit", Effect::Arranges, part().called(&["Copy last command output", "Copy last typed command", "Copy last command and output"]), |app, _, at, given| copy(app, at, what(given))).needs(&[Right::Clipboard]),
         act("prompt.fold", "Collapse or open last command output", "View", Effect::Arranges, all, |app, _, at, given| fold(app, at, given["all"] == true)),
         act("prompt.list", "Returns the latest commands in a pane with their exit codes", "Scripting", Effect::Reads, count, |app, _, at, given| {
@@ -615,6 +615,20 @@ mod tests {
         assert_eq!(last(&t), Some("rm -r".into()));
         // What is typed again after a start is only what the person could read.
         assert_eq!(running(&t), Some("ls".into()));
+    }
+
+    #[test]
+    fn what_an_editor_was_started_with_is_known_while_it_fills_the_window() {
+        let started = format!("{A}$ {B}ls\r\n{C}out\r\n\x1b]133;D;0\x07{A}$ {B}vim a line too long.txt\r\n{C}");
+        for begins in ["\x1b[?1049h", "\x1b[?1047h"] {
+            let mut t = terminal(&format!("{started}{begins}\x1b[2J\x1b[Hits own text\r\nand more"));
+            assert_eq!(running(&t).as_deref(), Some("vim a line too long.txt"), "{begins:?}");
+            for columns in [7, 30] {
+                t.resize(Size { rows: 4, columns }, (8, 16));
+                while t.rewrap_more(100) {}
+                assert_eq!(running(&t).as_deref(), Some("vim a line too long.txt"), "{begins:?} {columns}");
+            }
+        }
     }
 
     #[test]

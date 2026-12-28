@@ -472,6 +472,12 @@ fn other_half<'a>(name: &str, all: &'a [String]) -> Option<&'a String> {
     }
 }
 
+/// The format that a script names. Scripts write ours in two words as well.
+fn called(name: &str) -> Option<Format> {
+    let is = |label: &str| label.eq_ignore_ascii_case(name);
+    Format::all().find(|f| is(f.label())).or_else(|| is("Ori Term").then_some(Format::OriTerm))
+}
+
 pub fn commands() -> Vec<Declared> {
     let formats = "Program the file comes from, needed only if not recognized. One of: ";
     let import_takes = Schema::default()
@@ -486,7 +492,7 @@ pub fn commands() -> Vec<Declared> {
                 bail!("{} is a relative path, and the app runs in a different folder. Use a full path instead.", from.display());
             }
             let format = match text("format") {
-                Some(name) => Some(Format::all().find(|f| f.label().eq_ignore_ascii_case(name)).with_context(|| format!("File format {name:?} is not supported. Check the format name and try again."))?),
+                Some(name) => Some(called(name).with_context(|| format!("File format {name:?} is not supported. Check the format name and try again."))?),
                 None => None,
             };
             let replace = given["replace"] == json!(true);
@@ -665,6 +671,12 @@ mod tests {
         let listed = list(&s.themes());
         assert_eq!((listed[0]["name"].as_str(), listed.as_array().unwrap().len()), (Some("Brutal"), 6));
         assert!(listed.as_array().unwrap().iter().any(|t| t["name"] == "Foot Light" && t["shade"] == "light"));
+    }
+
+    #[test]
+    fn a_script_may_write_our_format_in_one_word_or_two() {
+        assert_eq!(Format::OriTerm.label(), env!("ORI_NAME"));
+        assert_eq!(["Oriterm", "oriterm", "Ori Term", "ori term", "Kitty", "ori"].map(called), [Some(Format::OriTerm), Some(Format::OriTerm), Some(Format::OriTerm), Some(Format::OriTerm), Some(Format::Kitty), None]);
     }
 
     #[test]

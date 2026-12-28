@@ -203,8 +203,8 @@ impl Owner {
         let seat = Arc::new(seat);
         let (looks, older) = (seat.clone(), Older::new(&seat.socket));
         let looking = std::thread::Builder::new().name("owner".into()).spawn(move || {
-            if let Some(number) = Daemon::stranger(&looks.socket) {
-                looks.say(format!("Background sessions from another version cannot be shown in this window. Stop them or use that version (protocol {number})."));
+            if Daemon::stranger(&looks.socket).is_some() {
+                looks.say("Background sessions from another version are still running but cannot be shown here. Open that version anytime to see them.".into());
             }
             looks.find()
         });

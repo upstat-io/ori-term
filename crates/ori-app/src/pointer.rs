@@ -2,6 +2,7 @@
 //! there takes hold of.
 
 use crate::app::App;
+use crate::choosing::chooses;
 use crate::chrome::Area;
 use crate::clipboard::Which;
 use crate::drag::THRESHOLD;
@@ -11,7 +12,7 @@ use crate::screen::Spot;
 use crate::console::{Clicked, Console, DOUBLE_CLICK};
 use crate::window::{Hold, Under};
 use ori_core::Values;
-use ori_mux::{Axis, ContentId, Divider, PaneId, Part};
+use ori_mux::{Axis, Carried, ContentId, Divider, PaneId, Part};
 use ori_vt::input::{Button, Mods};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -105,7 +106,8 @@ impl App {
             Some(Hold::Float(id, grip, by)) => return self.drag_float(at, id, grip, (to.0 as i32 - by.0, to.1 as i32 - by.1)),
             Some(Hold::Pane(pane)) => return self.moved_in(at, pane, mods),
             Some(Hold::Scrollbar(pane, grip)) => return self.drag_bar(at, pane, grip, to.1 as i32),
-            Some(Hold::Part(part, start)) => return self.drag(event_loop, at, part, start),
+            Some(Hold::Part(part, start)) => return self.drag(event_loop, at, Carried::Part(part), start),
+            Some(Hold::Group(id, start)) => return self.drag(event_loop, at, Carried::Group(id), start),
             Some(Hold::Area(Area::Setting(Spot::Slide(i)))) => return self.slide_to(event_loop, at, i),
             Some(Hold::Area(Area::Theme(spot))) if spot.is_pulled() => return self.pull_color(at, spot, false),
             // One that fills the screen has nowhere to go.
@@ -296,11 +298,27 @@ impl App {
             (Under::Area(Area::Button("tab.new")), Button::Right) => return self.choose_shell(event_loop, at, "tab"),
             (Under::Area(Area::Button("pane.split")), Button::Right) => return self.choose_shell(event_loop, at, "split"),
             (Under::Area(Area::Tab(id)), Button::Left) => {
+                if let Some(through) = chooses(mods) {
+                    // A click after it is no second one.
+                    window.pressed = None;
+                    self.command(event_loop, at, "tab.choose", Values::from_iter([("tab".to_string(), json!(id.0)), ("through".to_string(), json!(through))]));
+                    if self.is_chosen(at, id) {
+                        // Many choose and drag in one go.
+                        self.windows[at].hold = Some((button, Hold::Part(Part::Tab(id), (x, y))));
+                    }
+                    return;
+                }
                 window.hold = Some((button, Hold::Part(Part::Tab(id), (x, y))));
+                if self.is_chosen(at, id) {
+                    // It may begin to drag them all, so the choice waits until it is let go.
+                    return;
+                }
                 return self.command(event_loop, at, "tab.show", tab(id.0));
             }
             (Under::Area(Area::Tab(id) | Area::CloseTab(id)), Button::Middle) => return self.command(event_loop, at, "tab.close", tab(id.0)),
             (Under::Area(Area::Tab(id) | Area::CloseTab(id)), Button::Right) => return self.command(event_loop, at, "tab.menu", tab(id.0)),
+            (Under::Area(Area::Group(id)), Button::Right) => return self.command(event_loop, at, "group.menu", group(id.0)),
+            (Under::Area(Area::Group(id)), Button::Left) => Hold::Group(id, (x, y)),
             (Under::Area(area), Button::Left) => Hold::Area(area),
             (Under::ListEdge, Button::Left) => Hold::List(x as i32 - window.room().list_edge()),
             (Under::Divider(divider), Button::Left) if again => {
@@ -374,6 +392,19 @@ impl App {
     fn let_go(&mut self, event_loop: &ActiveEventLoop, at: usize, button: Button, mods: Mods) {
         let window = &mut self.windows[at];
         let hold = window.hold.take_if(|h| h.0 == button).map(|h| h.1);
+        // One of the chosen tabs was clicked and not dragged. If that click chose it, that was all.
+        let chose = window.pressed.is_none();
+        if let Some(Hold::Part(Part::Tab(id), _)) = hold
+            && !self.carrying.is_on()
+            && self.is_chosen(at, id)
+        {
+            if !chose {
+                self.end_choice(at);
+                self.command(event_loop, at, "tab.show", tab(id.0));
+            }
+            return;
+        }
+        let window = &mut self.windows[at];
         match hold {
             Some(Hold::Area(area) | Hold::Bar(area, _)) => {
                 window.refresh();
@@ -395,7 +426,7 @@ impl App {
                     Area::Setting(spot) => self.click_setting(event_loop, at, spot),
                     Area::Theme(spot) => self.click_theme(at, spot),
                     Area::Piece(view, piece) => self.click_view(event_loop, at, view, piece),
-                    Area::Tab(_) | Area::Bar | Area::Panel | Area::Pages | Area::Side(_) => {}
+                    Area::Tab(_) | Area::Group(_) | Area::Bar | Area::Panel | Area::Pages | Area::Side(_) => {}
                 }
             }
             Some(Hold::List(_)) => {
@@ -406,7 +437,14 @@ impl App {
             Some(Hold::Divider(..) | Hold::Float(..) | Hold::Scrollbar(..)) => window.refresh(),
             // The second click of two, which may as well have begun a drag.
             Some(Hold::Part(Part::Tab(id), _)) if !self.carrying.is_on() && window.pressed.is_none() => self.command(event_loop, at, "tab.rename", tab(id.0)),
-            Some(Hold::Part(..)) => self.drop_part(event_loop),
+            Some(Hold::Group(id, _)) if !self.carrying.is_on() => {
+                window.refresh();
+                // Within the way that is no drag yet the pointer may have left it.
+                if window.at(window.pointer.0 as i32, window.pointer.1 as i32) == Under::Area(Area::Group(id)) {
+                    self.command(event_loop, at, "group.fold", group(id.0));
+                }
+            }
+            Some(Hold::Part(..) | Hold::Group(..)) => self.drop_part(event_loop),
             Some(Hold::Pane(pane)) => {
                 self.clicked_in(at, pane, button, false, mods);
                 // A plain click goes there too if the person wants that, but not the end
@@ -489,6 +527,10 @@ impl App {
 
 fn tab(id: u64) -> Values {
     Values::from_iter([("tab".to_string(), json!(id))])
+}
+
+fn group(id: u64) -> Values {
+    Values::from_iter([("group".to_string(), json!(id))])
 }
 
 #[cfg(test)]

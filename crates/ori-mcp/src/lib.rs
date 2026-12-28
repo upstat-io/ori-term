@@ -141,7 +141,7 @@ impl<T: Terminal, W: Write + Send + 'static> Server<T, W> {
 
     /// Whatever is no command.
     fn about(&self, method: &str, params: &Value) -> std::result::Result<Value, Refusal> {
-        let own = json!({ "name": "ori-term", "title": "ori-term", "version": env!("CARGO_PKG_VERSION") });
+        let own = json!({ "name": "ori-term", "title": "Oriterm", "version": env!("CARGO_PKG_VERSION") });
         let can = json!({ "tools": {}, "resources": {} });
         Ok(match method {
             "server/discover" => json!({

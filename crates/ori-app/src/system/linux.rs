@@ -28,7 +28,7 @@ pub use super::bare::{OWN_FRAME, direct, reveal};
 pub use super::unix::{Folder, containers, drawable, free, is_local, is_minimized, keep_private, leave, let_through, permissions, read_same, settle_file, shells, silence};
 pub use blur::{Blur, blur};
 pub use board::Board;
-pub use dropdown::{Hung, area, dropping, hung, raise};
+pub use dropdown::{Hung, area, dropping, free_of, hung, raise};
 pub use font::{GUESSES_FONTS, font_rules, fonts};
 pub use icon::Native;
 pub use keys::Claim;

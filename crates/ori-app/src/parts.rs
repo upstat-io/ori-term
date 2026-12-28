@@ -4,7 +4,7 @@
 use crate::app::App;
 use crate::commands::{self, Part};
 use crate::timers::Timer;
-use crate::{closing, control, dropdown, dropping, events, files, finding, flags, floats, fonts, highlights, hosts, installed, layouts, marks, menu, modes, notices, offering, opening, overlay, panecare, picking, plugins, restore, scrolledit, selecting, sending, settings, several, tabcolor, themes, tmux, views, workspace};
+use crate::{closing, control, dropdown, dropping, events, files, finding, flags, floats, fonts, highlights, hosts, installed, layouts, marks, menu, modes, notices, offering, opening, overlay, panecare, picking, plugins, restore, scrolledit, selecting, sending, settings, several, tabcolor, tabgroup, themes, titles, tmux, views, workspace};
 use crate::{clipboard, transfer, updates};
 
 /// Signs stand in the status bar in this order.
@@ -19,6 +19,8 @@ pub static PARTS: &[Part] = &[
     },
     Part { commands: workspace::commands, ..Part::NONE },
     Part { commands: tabcolor::commands, ..Part::NONE },
+    Part { commands: titles::acts::commands, ..Part::NONE },
+    Part { commands: tabgroup::acts::commands, ..Part::NONE },
     Part {
         commands: control::commands,
         timers: &[Timer { due: |app| app.outside.until, act: App::end_sign }],

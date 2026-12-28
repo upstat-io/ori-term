@@ -157,7 +157,7 @@ fn may_show() -> Result<()> {
 /// Tells the system what we are called, which it shows above each.
 fn register() -> Result<()> {
     may_show()?;
-    let (key, entry, name) = (wide(&format!("Software\\Classes\\AppUserModelId\\{NAME}")), wide("DisplayName"), wide("Ori Term"));
+    let (key, entry, name) = (wide(&format!("Software\\Classes\\AppUserModelId\\{NAME}")), wide("DisplayName"), wide(env!("ORI_NAME")));
     // SAFETY: all three end with a zero, and the size is that of the last.
     let result = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), entry.as_ptr(), REG_SZ, name.as_ptr().cast(), (name.len() * 2) as u32) };
     if result == ERROR_SUCCESS { Ok(()) } else { Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(result))) }

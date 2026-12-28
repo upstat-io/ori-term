@@ -3,6 +3,7 @@
 use super::News;
 use anyhow::{Context, Result};
 use ori_vt::unseen::is_unseen;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -57,9 +58,16 @@ pub fn wave(samples: &[i16]) -> Vec<u8> {
 /// The most that is read from the clipboard at once, on every system.
 pub const MOST: usize = 64 << 20;
 
+/// The person's own folder. Some services start programs without naming it, and then the account
+/// tells it.
 pub fn home() -> Option<PathBuf> {
-    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    set("HOME").or_else(|| set("USERPROFILE"))
+    home_of(|name| std::env::var_os(name), std::env::home_dir)
+}
+
+/// One that is no whole path is none, or it would be looked for wherever the app was started.
+fn home_of(set: impl Fn(&str) -> Option<OsString>, account: impl Fn() -> Option<PathBuf>) -> Option<PathBuf> {
+    let whole = |path: PathBuf| Some(path).filter(|p| p.is_absolute());
+    ["HOME", "USERPROFILE"].iter().find_map(|name| whole(set(name)?.into())).or_else(|| whole(account()?))
 }
 
 /// What the desktop gave for a click, with which another program may come before us.
@@ -151,6 +159,17 @@ pub enum Shows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_home_that_is_no_whole_path_is_none() {
+        let whole = if cfg!(windows) { r"C:\Users\me" } else { "/home/me" };
+        let home = |set: Option<&str>, account: Option<&str>| home_of(|name| set.filter(|_| name == "HOME").map(OsString::from), || account.map(PathBuf::from));
+        assert_eq!(home(Some(whole), None), Some(whole.into()));
+        for odd in [None, Some(""), Some("."), Some("me")] {
+            assert_eq!(home(odd, Some(whole)), Some(whole.into()), "{odd:?}");
+            assert_eq!(home(odd, odd), None, "{odd:?}");
+        }
+    }
 
     #[test]
     fn a_name_from_outside_is_shown_without_what_does_not_show() {

@@ -10,7 +10,7 @@ use crate::views::Counts;
 use anyhow::{Context, Result, bail};
 #[cfg(windows)]
 use ori_pty::Clears;
-use ori_pty::{Hear, HearOn, Host, Late, Session, Sink, Size, Source, Spec, State, Terminal, Writer};
+use ori_pty::{Hear, HearOn, Host, Late, Running, Session, Sink, Size, Source, Spec, State, Terminal, Writer};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -725,6 +725,10 @@ impl Source for Shell {
         self.body.ask(|s| s.running_within(question)).unwrap_or(Ok(None))
     }
 
+    fn command_within(&self, question: &ori_pty::Question) -> Result<Option<Running>, Late> {
+        self.body.ask(|s| s.command_within(question)).unwrap_or(Ok(None))
+    }
+
     fn hides(&self) -> Option<bool> {
         self.body.ask(Source::hides)?
     }
@@ -812,6 +816,10 @@ impl Source for Shell {
 
     fn running_within(&self, question: &ori_pty::Question) -> Result<Option<String>, Late> {
         self.session.as_ref().map_or(Ok(None), |s| s.running_within(question))
+    }
+
+    fn command_within(&self, question: &ori_pty::Question) -> Result<Option<Running>, Late> {
+        self.session.as_ref().map_or(Ok(None), |s| s.command_within(question))
     }
 
     fn hides(&self) -> Option<bool> {

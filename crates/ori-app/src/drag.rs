@@ -1,13 +1,17 @@
-//! Dragging tabs and panes to another place. Everything is tried on the session
+//! Dragging tabs, groups of them and panes to another place. Everything is tried on the session
 //! itself, and a copy from before is kept, so Escape puts it all back.
+//!
+//! A tab joins a group only on its header or among its tabs, and no two tabs become one by it:
+//! many who drag a tab over another only want to move it.
 
 use crate::app::App;
-use crate::chrome::{Area, turned};
+use crate::chrome::Area;
 use crate::giving::{Giving, Hears};
 use crate::system::{Carrier, Carry, Gift, Pointer, SurfaceId};
+use crate::tabgroup::turned_to;
 use crate::window::{Hold, Under, Window};
 use anyhow::Result;
-use ori_mux::{Axis, ContentId, Part, Place, Rect, Refusal, Session, Spot, TabId, View, WindowId};
+use ori_mux::{Axis, Bar, Carried, ContentId, Part, Place, Rect, Refusal, Row, Session, Spot, Tab, TabId, View, Whole, WindowId};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -21,7 +25,12 @@ pub const THRESHOLD: f64 = 8.0;
 const EDGE: f64 = 12.0;
 
 pub struct Drag {
-    part: Part,
+    carried: Carried,
+    /// If it is the chosen tabs, all of them. In a folded group they are out of sight, and so out
+    /// of the choice, until they leave it again.
+    tabs: Vec<TabId>,
+    /// The groups that go along as a whole. Within another group they are none for a while.
+    whole: Whole,
     /// The window whose bar or pane was pressed, which gets the pointer until
     /// the button is let go.
     from: WindowId,
@@ -53,12 +62,39 @@ struct Own {
 /// first tab.
 const GRIP: (i32, i32) = (60, 20);
 
-/// The window and tab that a part is in.
-fn seat(session: &Session, part: Part) -> Option<Spot> {
-    match part {
-        Part::Pane(pane) => session.spot(pane),
-        Part::Tab(tab) => session.windows().iter().find(|w| w.tabs().iter().any(|t| t.id() == tab)).map(|w| Spot { window: w.id(), tab }),
-        Part::Split(_) => None,
+/// What a pull at something takes along: all chosen tabs if it is one of them.
+fn taken(session: &Session, carried: Carried) -> Carried {
+    match carried {
+        Carried::Part(Part::Tab(tab)) if session.windows().iter().any(|w| w.is_chosen(tab)) => Carried::Chosen(tab),
+        other => other,
+    }
+}
+
+/// Moves the chosen tabs that are on their way, and has them stay chosen. One may have ended
+/// meanwhile.
+fn carry(session: &mut Session, tabs: &[TabId], whole: &Whole, place: Place) -> Result<(), Refusal> {
+    let tabs: Vec<_> = tabs.iter().copied().filter(|t| session.tab(*t).is_some()).collect();
+    session.move_tabs_as(&tabs, whole, place)?;
+    session.choose_again(&tabs);
+    Ok(())
+}
+
+/// The window that something is in, and its tab, of a group the first.
+fn seat(session: &Session, carried: Carried) -> Option<Spot> {
+    match carried {
+        Carried::Part(Part::Pane(pane)) => session.spot(pane),
+        Carried::Part(Part::Tab(tab)) | Carried::Chosen(tab) => session.windows().iter().find(|w| w.tabs().iter().any(|t| t.id() == tab)).map(|w| Spot { window: w.id(), tab }),
+        Carried::Part(Part::Split(_)) => None,
+        Carried::Group(group) => session.home_of(group).and_then(|w| Some(Spot { window: w.id(), tab: w.members(group).first()?.id() })),
+    }
+}
+
+/// What stands for it in a bar, if it is there while it is dragged.
+fn row(carried: Carried) -> Option<Row> {
+    match carried {
+        Carried::Part(Part::Tab(tab)) | Carried::Chosen(tab) => Some(Row::Tab(tab)),
+        Carried::Part(_) => None,
+        Carried::Group(group) => Some(Row::Header(group)),
     }
 }
 
@@ -67,19 +103,22 @@ fn span(r: &Rect, along: Axis) -> (i32, i32) {
     if along == Axis::Row { (r.x, r.right()) } else { (r.y, r.bottom()) }
 }
 
-/// Which of the tabs a bar has room for.
-fn on_show(tabs: &[Rect], along: Axis) -> Range<usize> {
-    let seen = |r: &Rect| { let (from, to) = span(r, along); to > from };
+/// Which of the tabs that are not folded away a bar has room for.
+fn on_show(tabs: &[&Tab], rows: &[(Row, Rect)]) -> Range<usize> {
+    let seen = |tab: &&Tab| rows.iter().any(|(row, _)| *row == Row::Tab(tab.id()));
     let first = tabs.iter().position(seen).unwrap_or(0);
     first..tabs.iter().rposition(seen).map_or(first, |last| last + 1)
 }
 
-/// The end of a bar that a point is at, if there are more tabs beyond it: true for the
-/// last, which is all that comes after the tabs, and false for the first.
-fn at_end(tabs: &[Rect], shown: &Range<usize>, along: Axis, (x, y): (i32, i32), edge: i32) -> Option<bool> {
+/// The end of a bar that a point is at, if there are more of its `count` tabs beyond it: true for
+/// the last, which is all that comes after what shows, and false for the first.
+fn at_end(rows: &[(Row, Rect)], shown: &Range<usize>, count: usize, along: Axis, (x, y): (i32, i32), edge: i32) -> Option<bool> {
     let at = if along == Axis::Row { x } else { y };
-    let (first, last) = (tabs.get(shown.start)?, tabs.get(shown.end.checked_sub(1)?)?);
-    if shown.end < tabs.len() && at >= span(last, along).1 {
+    // A header may be the first or the last there.
+    let ((_, first), (_, last)) = (rows.first()?, rows.last()?);
+    if shown.is_empty() {
+        None
+    } else if shown.end < count && at >= span(last, along).1 {
         Some(true)
     } else if shown.start > 0 && at < span(first, along).0 + edge {
         Some(false)
@@ -97,20 +136,12 @@ impl Window {
         (0..self.size.width as i32).contains(&x) && (0..self.size.height as i32).contains(&y)
     }
 
-    /// The tab bar for hit testing, or `None` before it was first painted.
-    /// Tabs it has no room for are empty, at the end they are beyond.
-    fn tabs_on_show(&self, session: &Session) -> Option<(Rect, Vec<Rect>)> {
-        let find = |area| self.area(area).map(|r| Rect { x: r.x, y: r.y, width: r.width as u32, height: r.height as u32 });
+    /// The tab bar for hit testing, with the headers and tabs that it has room for, or `None`
+    /// before it was first painted.
+    fn rows_on_show(&self, session: &Session) -> Option<(Rect, Vec<(Row, Rect)>)> {
         self.drawn().then_some(())?;
-        let (bar, down) = (self.room().bars().tabs, self.room().along() == Axis::Column);
-        let mut last = if down { bar.y } else { bar.x };
-        let tabs = session.window(self.id)?.tabs().iter().map(|tab| {
-            let none = if down { Rect { y: last, height: 0, ..bar } } else { Rect { x: last, width: 0, ..bar } };
-            let rect = find(Area::Tab(tab.id())).unwrap_or(none);
-            last = if down { rect.bottom() } else { rect.right() };
-            rect
-        });
-        Some((bar, tabs.collect()))
+        let place = |row| self.area(Area::of(row)).map(|r| (row, Rect { x: r.x, y: r.y, width: r.width as u32, height: r.height as u32 }));
+        Some((self.room().bars().tabs, session.window(self.id)?.rows().filter_map(place).collect()))
     }
 }
 
@@ -129,8 +160,10 @@ impl Carrying {
 }
 
 impl App {
-    /// The pointer moved with a part under a pressed button.
-    pub fn drag(&mut self, event_loop: &ActiveEventLoop, at: usize, part: Part, start: (f64, f64)) {
+    /// The pointer moved with something under a pressed button.
+    pub fn drag(&mut self, event_loop: &ActiveEventLoop, at: usize, carried: Carried, start: (f64, f64)) {
+        // Settled when it begins: on the way the choice may change.
+        let carried = self.carrying.drag.as_ref().map_or_else(|| taken(&self.session, carried), |d| d.carried);
         let window = &mut self.windows[at];
         let (id, scale) = (window.id, window.handle.scale_factor());
         let (x, y) = window.pointer;
@@ -142,11 +175,18 @@ impl App {
             // A click after it is no second one.
             self.windows[at].pressed = None;
             let turned = self.end_under(at, (start.0 as i32, start.1 as i32)).map(|(_, onwards)| (id, onwards));
-            self.carrying.drag = Some(Drag { part, from: id, before: self.session.clone(), place: None, hanging: None, own: None, turned, astray: false });
-            let alone = self.session.window(id).is_some_and(|w| w.tabs().len() == 1);
-            match part {
-                // Its only tab is the window, so that is what moves.
-                Part::Tab(_) if alone => {
+            let tabs = if let Carried::Chosen(tab) = carried { self.session.held_with(tab) } else { Vec::new() };
+            let own = |w: &ori_mux::Window| match carried {
+                Carried::Group(group) => w.members(group).len(),
+                Carried::Chosen(_) => tabs.len(),
+                Carried::Part(_) => 1,
+            };
+            let alone = self.session.window(id).is_some_and(|w| w.tabs().len() == own(w));
+            let whole = if tabs.is_empty() { Whole::new() } else { self.session.whole_groups(&tabs) };
+            self.carrying.drag = Some(Drag { carried, tabs, whole, from: id, before: self.session.clone(), place: None, hanging: None, own: None, turned, astray: false });
+            match carried {
+                // All its tabs are the window, so that is what moves.
+                Carried::Part(Part::Tab(_)) | Carried::Group(_) | Carried::Chosen(_) if alone => {
                     if self.begin_carrying(at) {
                         self.hang(id, ((start.0 / scale) as i32, (start.1 / scale) as i32));
                     } else {
@@ -156,7 +196,7 @@ impl App {
                     }
                     return;
                 }
-                Part::Pane(_) => drop(self.begin_carrying(at)),
+                Carried::Part(Part::Pane(_)) => drop(self.begin_carrying(at)),
                 _ => {}
             }
         } else if self.system_carries() {
@@ -165,13 +205,14 @@ impl App {
         }
         self.track(at);
         let over = self.window_under(at);
-        let in_bar = over.is_some_and(|(over, (x, y))| self.windows[over].tabs_on_show(&self.session).is_some_and(|(bar, _)| bar.contains(x, y)));
-        let stays = matches!(part, Part::Tab(_)) && !in_bar && !self.is_carrying() && !self.settings.now.tear_off;
+        let in_bar = over.is_some_and(|(over, (x, y))| self.windows[over].rows_on_show(&self.session).is_some_and(|(bar, _)| bar.contains(x, y)));
+        let leaves = row(carried).is_some() && !in_bar && !self.is_carrying();
+        let stays = leaves && !self.settings.now.tear_off;
         if let Some(drag) = &mut self.carrying.drag {
             drag.astray = stays;
             drag.turned = drag.turned.filter(|_| in_bar);
         }
-        if matches!(part, Part::Tab(_)) && !in_bar && !self.is_carrying() {
+        if leaves {
             if stays {
                 // It waits where it is until the pointer is back on a bar.
                 return self.point(None, None);
@@ -213,56 +254,67 @@ impl App {
     /// there are more beyond it.
     fn end_under(&self, at: usize, (x, y): (i32, i32)) -> Option<(Range<usize>, bool)> {
         let window = &self.windows[at];
-        let (bar, tabs) = window.tabs_on_show(&self.session)?;
-        let along = window.room().along();
-        let shown = on_show(&tabs, along);
+        let (bar, rows) = window.rows_on_show(&self.session)?;
+        let tabs: Vec<_> = self.session.window(window.id)?.shown().collect();
+        let shown = on_show(&tabs, &rows);
         let edge = (EDGE * window.handle.scale_factor()) as i32;
-        let onwards = at_end(&tabs, &shown, along, (x, y), edge).filter(|_| bar.contains(x, y))?;
+        let onwards = at_end(&rows, &shown, tabs.len(), window.room().along(), (x, y), edge).filter(|_| bar.contains(x, y))?;
         Some((shown, onwards))
     }
 
-    /// Finds the place under the pointer and shows it. A tab joins a bar at
+    /// Finds the place under the pointer and shows it. A tab or a group joins a bar at
     /// once, and what hangs on the pointer is a window at once. For the rest
     /// there is an outline until the button is let go.
     fn aim(&mut self, event_loop: &ActiveEventLoop, over: Option<(usize, (i32, i32))>) {
-        let Some(part) = self.carrying.drag.as_ref().map(|d| d.part) else { return };
+        let Some(carried) = self.carrying.drag.as_ref().map(|d| d.carried) else { return };
         let end = over.and_then(|(over, point)| Some((self.windows[over].id, self.end_under(over, point)?)));
         let now = end.as_ref().map(|(id, (_, onwards))| (*id, *onwards));
         let before = self.carrying.drag.as_mut().and_then(|d| std::mem::replace(&mut d.turned, now));
         let Some((over, (x, y))) = over else { return self.float(event_loop) };
-        let Some((bar, tabs)) = self.windows[over].tabs_on_show(&self.session) else { return };
-        let id = self.windows[over].id;
-        if let Part::Tab(tab) = part
-            && bar.contains(x, y)
+        let Some((area, rows)) = self.windows[over].rows_on_show(&self.session) else { return };
+        let (id, along) = (self.windows[over].id, self.windows[over].room().along());
+        if let Some(held) = row(carried)
+            && area.contains(x, y)
         {
-            let window = &self.windows[over];
-            let index = View { window: id, bar, along: window.room().along(), tabs: &tabs, frame: window.frame() }.index(x, y);
-            let index = match end {
-                Some(_) if before == now => return self.show_held(None, None, Some((id, tab))),
-                Some((_, (shown, onwards))) => {
-                    let own = self.session.window(id).and_then(|w| w.tabs().iter().position(|t| t.id() == tab));
-                    let to = turned(tabs.len() + usize::from(own.is_none()), &shown, onwards);
-                    // Places are counted with the tab still where it is.
-                    to + usize::from(own.is_some_and(|own| own < to))
-                }
-                None => index,
+            let place = match &end {
+                Some(_) if before == now => return self.show_held(None, None, Some((id, held))),
+                Some((_, (shown, onwards))) => self.session.window(id).and_then(|w| turned_to(w, carried, shown, *onwards)).map(|gap| Place::Bar(id, gap)),
+                None => self.session.target_in_bar(carried, &Bar { window: id, area, along, rows: &rows }, x, y).map(|t| t.place),
             };
-            let moved = self.session.rearrange(part, Place::Bar(id, index)).is_ok();
-            let hidden = self.session.window(id).is_some_and(|w| w.active().id() != tab);
-            if hidden {
-                let _ = self.session.focus_tab(tab);
+            let drag = self.carrying.drag.as_ref();
+            let moved = place.is_some_and(|place| match carried {
+                Carried::Part(part) => self.session.rearrange(part, place).is_ok(),
+                Carried::Group(group) => self.session.move_group(group, place).is_ok(),
+                Carried::Chosen(_) => drag.is_some_and(|d| carry(&mut self.session, &d.tabs, &d.whole, place).is_ok()),
+            });
+            // A bar shows the page with the tab in front. A group goes on to the next one only if
+            // one of its own is that. Among chosen tabs one is in front already, and stays it.
+            let front = seat(&self.session, carried).filter(|spot| spot.window == id).filter(|_| match carried {
+                Carried::Part(_) => true,
+                Carried::Group(_) => moved && end.is_some(),
+                Carried::Chosen(_) => false,
+            });
+            let hidden = front.filter(|spot| self.session.window(id).is_some_and(|w| w.active().id() != spot.tab));
+            if let Some(spot) = hidden {
+                let _ = self.session.focus_tab(spot.tab);
             }
-            if moved || hidden {
+            if moved || hidden.is_some() {
                 self.settle(event_loop);
             }
-            return self.show_held(None, None, Some((id, tab)));
+            return self.show_held(None, None, Some((id, held)));
         }
+        // No pane has room for a group or for several tabs.
+        let Carried::Part(part) = carried else { return self.float(event_loop) };
         // Found on a copy. Over the middle of a pane it stays the window it is; to put
         // it home first and pull it out again would open one for every movement.
         let Some(home) = self.at_home() else { return };
-        let Some((bar, tabs)) = self.windows[over].tabs_on_show(&home) else { return };
-        let view = View { window: id, bar, along: self.windows[over].room().along(), tabs: &tabs, frame: self.windows[over].frame() };
-        match home.target(part, &view, x, y) {
+        let Some((area, rows)) = self.windows[over].rows_on_show(&home) else { return };
+        let target = if area.contains(x, y) {
+            home.target_in_bar(carried, &Bar { window: id, area, along, rows: &rows }, x, y)
+        } else {
+            home.target(part, &View { window: id, bar: area, along, tabs: &[], frame: self.windows[over].frame() }, x, y)
+        };
+        match target {
             // A tab in the middle of a pane is not meant for it.
             Some(target) if matches!((part, target.place), (Part::Tab(_), Place::Swap(_))) => self.float(event_loop),
             target => {
@@ -277,16 +329,17 @@ impl App {
 
     /// Over no place: what is dragged is a window, now or when it is let go.
     fn float(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(part) = self.carrying.drag.as_ref().map(|d| d.part) else { return };
+        let Some(carried) = self.carrying.drag.as_ref().map(|d| d.carried) else { return };
         // tmux is asked once, when it is let go.
-        let asks = matches!(part, Part::Pane(pane) if self.is_of_tmux(pane));
+        let asks = matches!(carried, Carried::Part(Part::Pane(pane)) if self.is_of_tmux(pane));
         if asks || !self.is_carrying() {
             return self.point(Some(Place::NewWindow), None);
         }
         // It may be one already.
-        match self.rearrange(event_loop, part, Place::NewWindow) {
+        let along = self.carrying.drag.as_ref().map(|d| (d.tabs.clone(), d.whole.clone())).unwrap_or_default();
+        match self.bring(event_loop, carried, &along, Place::NewWindow) {
             Ok(()) => {
-                if let Some(spot) = seat(&self.session, part) {
+                if let Some(spot) = seat(&self.session, carried) {
                     self.hang(spot.window, GRIP);
                 }
             }
@@ -300,10 +353,10 @@ impl App {
     /// was used before it, to be dropped on.
     fn at_home(&self) -> Option<Session> {
         let drag = self.carrying.drag.as_ref()?;
-        let (part, home) = (drag.part, seat(&drag.before, drag.part));
-        let away = seat(&self.session, part) != home;
+        let (carried, home) = (drag.carried, seat(&drag.before, drag.carried));
+        let away = seat(&self.session, carried) != home;
         let mut tried = if away && contents(&drag.before) == contents(&self.session) { drag.before.clone() } else { self.session.clone() };
-        let own = home.and_then(|h| tried.window(h.window)).filter(|w| matches!(part, Part::Tab(t) if t == w.active().id()));
+        let own = home.and_then(|h| tried.window(h.window)).filter(|w| carried == Carried::Part(Part::Tab(w.active().id())));
         if let Some(other) = own.and_then(|w| w.recent().iter().copied().find(|t| *t != w.active().id())) {
             let _ = tried.focus_tab(other);
         }
@@ -320,17 +373,23 @@ impl App {
         self.show_held(place, outline, None);
     }
 
-    /// Shows where letting go would put what is dragged: an outline, or the tab in the bar of
-    /// a window that it already is.
-    fn show_held(&mut self, place: Option<Place>, outline: Option<(WindowId, Rect)>, tab: Option<(WindowId, TabId)>) {
+    /// Shows where letting go would put what is dragged: an outline, or the tab or group in the
+    /// bar of a window that it already is. Either way the group that it is in then shows it.
+    fn show_held(&mut self, place: Option<Place>, outline: Option<(WindowId, Rect)>, held: Option<(WindowId, Row)>) {
         if let Some(drag) = &mut self.carrying.drag {
             drag.place = place;
         }
+        let into = match (place, held) {
+            (_, Some((_, Row::Tab(tab)))) => self.session.tab(tab).and_then(Tab::group),
+            (Some(Place::Group(group, _)), None) => Some(group),
+            _ => None,
+        };
         for window in &mut self.windows {
             let mark = outline.filter(|o| o.0 == window.id).map(|o| o.1);
-            let held = tab.filter(|t| t.0 == window.id).map(|t| t.1);
-            if (window.mark, window.held) != (mark, held) {
-                (window.mark, window.held) = (mark, held);
+            let held = held.filter(|h| h.0 == window.id).map(|h| h.1);
+            let joins = into.filter(|_| mark.is_some() || held.is_some());
+            if (window.mark, window.held, window.joins) != (mark, held, joins) {
+                (window.mark, window.held, window.joins) = (mark, held, joins);
                 window.refresh();
             }
         }
@@ -342,7 +401,8 @@ impl App {
             self.cancel_drag(event_loop);
             return;
         }
-        let Some(drag) = self.carrying.drag.take() else { return };
+        let Some(mut drag) = self.carrying.drag.take() else { return };
+        let along = (std::mem::take(&mut drag.tabs), std::mem::take(&mut drag.whole));
         self.point(None, None);
         // One that was still to be hung is drawn now after all.
         if let Some(window) = drag.hanging.and_then(|(id, _)| self.windows.iter_mut().find(|w| w.id == id)) {
@@ -350,14 +410,20 @@ impl App {
         }
         let result = match drag.place {
             // Where it is already, nothing happens.
-            Some(place) => self.rearrange(event_loop, drag.part, place).or_else(|error| if error.is::<Refusal>() { Ok(()) } else { Err(error) }),
+            Some(place) => self.bring(event_loop, drag.carried, &along, place).or_else(|error| if error.is::<Refusal>() { Ok(()) } else { Err(error) }),
             None => Ok(()),
         };
         self.end_drag(drag.from);
         self.fail_if(result);
+        if along.0.iter().any(|t| self.session.end_choice_moved(*t, &drag.before)) {
+            self.windows.iter_mut().for_each(Window::refresh);
+        }
         if drag.own.is_some() {
             // The window it began in was kept for the pointer.
             self.settle(event_loop);
+        }
+        if drag.before != self.session {
+            self.arranged();
         }
     }
 
@@ -378,10 +444,27 @@ impl App {
 
     fn end_drag(&mut self, from: WindowId) {
         if let Some(window) = self.windows.iter_mut().find(|w| w.id == from) {
-            window.hold = window.hold.filter(|(_, h)| !matches!(h, Hold::Part(..)));
+            window.hold = window.hold.filter(|(_, h)| !matches!(h, Hold::Part(..) | Hold::Group(..)));
             // Where the system carried it, the shape was its own.
             window.shape.forget();
             window.shape_pointer(CursorIcon::Default);
+        }
+    }
+
+    /// Moves what is dragged. Of the chosen tabs, `along` has all, and the groups that are whole.
+    fn bring(&mut self, event_loop: &ActiveEventLoop, carried: Carried, along: &(Vec<TabId>, Whole), place: Place) -> Result<()> {
+        match carried {
+            Carried::Chosen(_) => {
+                let mut session = self.session.clone();
+                carry(&mut session, &along.0, &along.1, place)?;
+                self.turn_to(event_loop, session)
+            }
+            Carried::Part(part) => self.rearrange(event_loop, part, place),
+            Carried::Group(group) => {
+                let mut session = self.session.clone();
+                session.move_group(group, place)?;
+                self.turn_to(event_loop, session)
+            }
         }
     }
 
@@ -398,7 +481,7 @@ impl App {
 
     /// Shows another arrangement, with the windows it needs. If one of them cannot be
     /// made, all stays as it is, for what is in it would run on unseen.
-    fn turn_to(&mut self, event_loop: &ActiveEventLoop, session: Session) -> Result<()> {
+    pub fn turn_to(&mut self, event_loop: &ActiveEventLoop, session: Session) -> Result<()> {
         let before = std::mem::replace(&mut self.session, session);
         let result = self.make_windows(event_loop);
         if result.is_err() {

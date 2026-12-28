@@ -1166,6 +1166,11 @@ impl Pane {
         self.source.running_within(question).ok()
     }
 
+    /// The same with what it was started with, which can hold secrets: it is for titles alone.
+    pub fn command_within(&self, question: &Question) -> Option<Option<ori_pty::Running>> {
+        self.source.command_within(question).ok()
+    }
+
     /// Whether a line is read there that does not show while it is typed. None if nobody can tell.
     pub fn hides(&self) -> Option<bool> {
         self.source.hides()

@@ -11,7 +11,8 @@
 //! ```
 
 use crate::floating::{Float, FloatId, Room};
-use crate::session::{Change, Name, Place, Refusal, Session, Tab, TabId, Window, WindowId};
+use crate::session::{Change, Name, Place, Refusal, Session, Tab, TabColors, TabId, Window, WindowId};
+use crate::title::Formats;
 use crate::tree::{Axis, ContentId, MAX_DEPTH, MAX_PANES, Node, Pane, PaneId, SplitId, WHOLE};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -93,6 +94,21 @@ pub struct SavedChild<C> {
     pub weight: f64,
     #[serde(flatten)]
     pub node: SavedNode<C>,
+}
+
+/// The group that a tab is in. It is for the first pane of each member, in the app's own words
+/// for a pane: versions that do not know it pass over it there, while in a tab or a window it
+/// would cost them the whole file. The id only says which members belong together.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedGroup {
+    pub id: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub folded: bool,
 }
 
 /// Wide enough for the smallest share a split can have.
@@ -258,7 +274,7 @@ impl Session {
             let ids: Vec<_> = tabs.iter().map(|t| t.id).collect();
             let recent = in_order(&ids, &window.recent)?;
             let id = WindowId(next.fresh_id());
-            windows.push(Window { id, tabs, recent });
+            windows.push(Window { id, tabs, recent, groups: Vec::new(), chosen: Vec::new() });
         }
         let ids = windows.iter().map(|w| w.id).collect();
         next.windows.splice(0..0, windows);
@@ -285,7 +301,7 @@ impl Session {
             let place = Room::new((float.width, float.height), (float.x, float.y));
             floats.push(Float { id: FloatId(self.fresh_id()), root, room: place, hidden: float.hidden, full: float.zoomed, name: float.name });
         }
-        let mut tab = Tab { id: TabId(self.fresh_id()), root, floats, zoomed: saved.zoomed, recent: Vec::new(), name: saved.name.map(Name::Given), color: None, names: Vec::new(), sizes: None };
+        let mut tab = Tab { id: TabId(self.fresh_id()), root, floats, zoomed: saved.zoomed, recent: Vec::new(), name: saved.name.map(Name::Given), colors: TabColors::default(), formats: Formats::default(), group: None, names: Vec::new(), sizes: None };
         let panes: Vec<_> = tab.panes().iter().map(|p| p.id).collect();
         // A name too many is no reason to refuse the rest.
         for (at, name) in saved.names {

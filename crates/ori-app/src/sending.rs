@@ -6,6 +6,7 @@ use crate::commands::{act, Declared, Outcome};
 use crate::overlay::Open;
 use crate::picker::{Choice, Item, Picker};
 use crate::settings::Keypad;
+use crate::watching;
 use anyhow::{Context, Result, bail};
 use ori_core::{Effect, Kind, Schema, Values};
 use ori_mux::{ContentId, PaneId, Spot};
@@ -58,6 +59,9 @@ impl App {
             let bytes = console.pane.with(|t| write(t));
             if bytes.is_empty() {
                 continue;
+            }
+            if console.titled && watching::enters(&bytes) {
+                self.watched.begins(*content);
             }
             let told = if console.offer.is_some() { bytes.clone() } else { Vec::new() };
             if let Err(full) = console.pane.give(bytes, program) {

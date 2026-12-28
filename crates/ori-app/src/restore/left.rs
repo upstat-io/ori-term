@@ -52,7 +52,12 @@ fn sorted(kept: Vec<Kept>, left: &[u64]) -> Vec<Left> {
     let mut rest = left.to_vec();
     let mut all: Vec<Left> = Vec::new();
     for kept in kept {
-        let own: Vec<u64> = kept.shells().into_iter().filter(|s| rest.contains(s)).collect();
+        let mut own: Vec<u64> = kept.shells().into_iter().filter(|s| rest.contains(s)).collect();
+        // What was closed there goes along, and can be brought back there. Without a window it is
+        // for itself, so that no program runs unseen for ever.
+        if !own.is_empty() {
+            own.extend(kept.shut_shells().into_iter().filter(|s| rest.contains(s)));
+        }
         rest.retain(|s| !own.contains(s));
         all.extend(with_all(Some(kept), &own).and_then(Left::new));
     }
@@ -61,7 +66,16 @@ fn sorted(kept: Vec<Kept>, left: &[u64]) -> Vec<Left> {
     all
 }
 
+/// The first pane of a tab, which has what belongs to all of it.
+fn first(node: &mut SavedNode<Was>) -> Option<&mut Was> {
+    match node {
+        SavedNode::Pane(was) => Some(was),
+        SavedNode::Row(children) | SavedNode::Column(children) => first(&mut children.first_mut()?.node),
+    }
+}
+
 /// Only the panes that `only` has something for. What was used last is not known any more.
+/// The colours, the title formats and the group of a tab go to the first pane that is left.
 pub fn thinned(session: SavedSession<Was>, only: &mut dyn FnMut(Was) -> Option<Was>) -> SavedSession<Was> {
     fn node(of: SavedNode<Was>, only: &mut dyn FnMut(Was) -> Option<Was>) -> Option<SavedNode<Was>> {
         let mut all = |children: Vec<SavedChild<Was>>| -> Option<Vec<_>> {
@@ -74,11 +88,14 @@ pub fn thinned(session: SavedSession<Was>, only: &mut dyn FnMut(Was) -> Option<W
             SavedNode::Column(children) => SavedNode::Column(all(children)?),
         })
     }
-    let mut tab = |tab: SavedTab<Was>| {
+    let mut tab = |mut tab: SavedTab<Was>| {
+        let (colors, formats, group) = first(&mut tab.root).map(|was| (was.take_colors(), was.take_formats(), was.group.take())).unwrap_or_default();
         let root = node(tab.root, only);
         let mut floats: Vec<_> = tab.floats.into_iter().filter_map(|f| Some(SavedFloat { root: node(f.root.clone(), only)?, ..f })).collect();
         // What floated over nothing takes the place.
-        let root = root.or_else(|| (!floats.is_empty()).then(|| floats.remove(0).root))?;
+        let mut root = root.or_else(|| (!floats.is_empty()).then(|| floats.remove(0).root))?;
+        let was = first(&mut root)?;
+        *was = Was { group, ..std::mem::take(was) }.wearing(colors).called_by(&formats);
         Some(SavedTab { root, floats, recent: vec![], zoomed: false, name: tab.name, names: vec![] })
     };
     let windows = session.windows.into_iter().map(|w| SavedWindow { tabs: w.tabs.into_iter().filter_map(&mut tab).collect(), recent: vec![] });
@@ -97,14 +114,13 @@ fn from_there(host: &str, shells: &[u64], kept: &[String]) -> Vec<Left> {
     let mut with = |was: Was| {
         let shell = was.shell.filter(|s| was.host.is_none() && shells.contains(s) && !known.contains(s))?;
         known.push(shell);
-        Some(Was { shell: Some(shell), tmux: was.tmux, directory:
- was.directory, title: plain(was.title), command: plain(was.command), ..Was::default() })
+        Some(Was { shell: Some(shell), tmux: was.tmux, directory: was.directory, title: plain(was.title), command: plain(was.command), ..Was::default() })
     };
     let windows = kept.iter().filter_map(|text| serde_json::from_str::<Kept>(text).ok());
     let windows = windows.map(|kept| {
         let mut session = thinned(kept.session, &mut with);
         session.windows.iter_mut().flat_map(|w| &mut w.tabs).for_each(|t| t.name = t.name.take().map(plain));
-        Kept { ended: None, session, looks: vec![] }
+        Kept { ended: None, session, looks: vec![], shut: vec![] }
     });
     let mut all = sorted(windows.filter(|k| !k.session.windows.is_empty()).collect(), shells);
     for left in &mut all {
@@ -119,7 +135,7 @@ impl Kept {
     pub fn seen_from(&self, host: &str) -> Option<Self> {
         let mut own = |was: Was| (was.host.as_deref() == Some(host)).then_some(Was { host: None, text: None, ..was });
         let session = thinned(self.session.clone(), &mut own);
-        (!session.windows.is_empty()).then(|| Self { ended: None, session, looks: vec![] })
+        (!session.windows.is_empty()).then(|| Self { ended: None, session, looks: vec![], shut: vec![] })
     }
 }
 
@@ -141,6 +157,7 @@ impl App {
         if !self.can_leave(id) {
             bail!("None of the programs in this window can keep running after the window closes");
         }
+        self.closes_running(self.shut.quits);
         let mut kept = self.kept_of(|w| w == id);
         // Its text goes with the programs, and is as new as they are.
         kept.session = kept.session.map(|was| Was { text: None, ..was });
@@ -265,10 +282,13 @@ pub fn commands() -> Vec<Declared> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::KeptShut;
     use super::*;
+    use ori_mux::SavedGroup;
+
     fn window(shells: &[Option<u64>]) -> Kept {
         let tab = |shell: &Option<u64>| SavedTab { root: SavedNode::Pane(Was { shell: *shell, command: shell.map_or(String::new(), |s| format!("job {s}")), ..Was::default() }), floats: vec![], recent: vec![], zoomed: false, name: None, names: vec![] };
-        Kept { ended: None, session: SavedSession { windows: vec![SavedWindow { tabs: shells.iter().map(tab).collect(), recent: vec![] }] }, looks: vec![] }
+        Kept { ended: None, session: SavedSession { windows: vec![SavedWindow { tabs: shells.iter().map(tab).collect(), recent: vec![] }] }, looks: vec![], shut: vec![] }
     }
 
     #[test]
@@ -280,6 +300,32 @@ mod tests {
         assert_eq!(all[0].names(), ["a shell"]);
         assert_eq!(all[1].names()[0], "job 4");
         assert!(sorted(vec![window(&[Some(1)])], &[]).is_empty());
+
+        // What was closed goes along with its window, and stands for itself if that has nothing.
+        let shut = |shells: &[Option<u64>]| KeptShut { window: false, session: window(shells).session };
+        let with = |open, closed| Kept { shut: vec![shut(&[Some(closed)])], ..window(&[Some(open)]) };
+        let all = sorted(vec![with(4, 5), with(6, 7)], &[4, 5, 7]);
+        let told: Vec<_> = all.iter().map(|l| (l.number, l.tabs(), l.kept.shut_shells())).collect();
+        assert_eq!(told, [(4, 1, vec![5]), (7, 1, vec![])]);
+    }
+
+    #[test]
+    fn a_tab_keeps_its_group_colours_and_title_format_without_the_pane_that_they_were_written_with() {
+        let group = SavedGroup { id: 3, name: "work".into(), color: Some("red".into()), folded: true };
+        let ground = |group: Option<&SavedGroup>| group.map(|_| "blue".to_string());
+        let title = |group: Option<&SavedGroup>| group.map(|_| "%d : %n".to_string());
+        let pane = |shell, group: Option<&SavedGroup>| SavedChild { weight: 1.0, node: SavedNode::Pane(Was { shell: Some(shell), group: group.cloned(), tab_background: ground(group), tab_title: title(group), ..Was::default() }) };
+        let mut kept = window(&[Some(1), Some(4)]);
+        kept.session.windows[0].tabs[0].root = SavedNode::Row(vec![pane(1, Some(&group)), pane(2, None), pane(3, None)]);
+        let groups = |session: &SavedSession<Was>| {
+            assert!(session.contents().iter().all(|was| was.tab_background == ground(was.group.as_ref()) && was.tab_title == title(was.group.as_ref())));
+            session.contents().into_iter().map(|was| (was.shell, was.group.clone())).collect::<Vec<_>>()
+        };
+        let known = [(Some(2), Some(group.clone())), (Some(3), None), (Some(4), None)];
+        assert_eq!(groups(&kept.clone().only_with(&[2, 3, 4]).session), known);
+        // One from another machine as well, whose panes are told anew.
+        let far = from_there("far", &[2, 3, 4], &[serde_json::to_string(&kept).unwrap()]);
+        assert_eq!(groups(&far[0].kept.session), known);
     }
 
     #[test]

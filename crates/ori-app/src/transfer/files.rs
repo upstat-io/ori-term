@@ -1117,7 +1117,7 @@ mod tests {
             {
                 let mut held = [0u8; 64];
                 let count = rustix::fs::getxattr(place.inbox().join(name), "com.apple.quarantine", &mut held[..]).unwrap();
-                assert!(held[..count].starts_with(b"0081;") && held[..count].ends_with(b";ori-term;"), "{name}");
+                assert!(held[..count].starts_with(b"0081;") && held[..count].ends_with(b";Oriterm;"), "{name}");
             }
         }
         let modified = std::fs::metadata(place.inbox().join("a.exe")).unwrap().modified().unwrap();

@@ -82,6 +82,9 @@ pub enum Signal {
     Out(ContentId, u64, crate::outgoing::Step),
     /// Something came of a look for a newer version.
     Update(crate::updates::Came),
+    /// Whether the app under its earlier name is to go to the Trash.
+    #[cfg(target_os = "macos")]
+    OldApp(bool),
     /// Something came of a notification.
     Notice(crate::notices::News),
     Call(Call, Reply),
@@ -322,7 +325,8 @@ impl App {
 
     /// Runs a command for the person, who is told if it fails.
     /// One that would end what still runs is asked about first.
-    pub fn command(&mut self, event_loop: &ActiveEventLoop, at: usize, command: &str, arguments: Values) {
+    pub fn command(&mut self, event_loop: &ActiveEventLoop, at: usize, command: &str, mut arguments: Values) {
+        self.with_choice(at, command, &mut arguments);
         if !self.asks_first(at, command, &arguments) {
             self.sure(event_loop, at, command, arguments);
         }
@@ -379,7 +383,7 @@ impl App {
         self.order_paper(at);
         let problem = self.problem();
         let signs = self.signs(self.windows[at].id);
-        let mut scene = Scene { session: &self.session, consoles: &mut self.consoles, theme: &self.theme, tab_colors: &self.settings.now.tab_colors, numbers: self.settings.now.numbers == settings::Numbers::Always, text: &mut self.text, registry: &self.registry, views: &self.views, together: &self.together, asleep: &self.asleep, mode: self.keying.mode().map(|m| m.title.as_str()), problem, signs, moves: self.settings.now.effects.moves, controls: &self.controls };
+        let mut scene = Scene { session: &self.session, consoles: &mut self.consoles, theme: &self.theme, tab_colors: &self.settings.now.tab_colors, tab_formats: &self.settings.now.tab_formats, numbers: self.settings.now.numbers == settings::Numbers::Always, text: &mut self.text, registry: &self.registry, views: &self.views, together: &self.together, asleep: &self.asleep, mode: self.keying.mode().map(|m| m.title.as_str()), problem, signs, moves: self.settings.now.effects.moves, controls: &self.controls };
         how(&mut self.windows[at], &mut scene, self.graphics.as_mut())
     }
 
@@ -676,6 +680,8 @@ impl App {
             Signal::Host(name, line, news) => self.host_said(event_loop, &name, line, news),
             Signal::Asked(question) => self.ssh_asks(question),
             Signal::Update(came) => self.update_came(came),
+            #[cfg(target_os = "macos")]
+            Signal::OldApp(goes) => self.old_app_answered(goes),
             Signal::Notice(news) => self.noticed(event_loop, news),
             Signal::Link(news) => self.linked(event_loop, news),
             Signal::Scrollback(written) => self.scrollback_written(event_loop, written),

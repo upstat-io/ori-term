@@ -3,17 +3,19 @@
 
 use crate::app::App;
 use crate::commands::{act, Declared, Ends, Outcome};
+use crate::console::Console;
 use crate::overlay::Open;
 use crate::picker::{Choice, Item, Picker};
 use crate::installed;
 use crate::marks;
+use crate::quoting;
 use crate::screen::Next;
 use crate::settings::{Ask, OnClose};
 use crate::tmux::Tie;
 use crate::workspace::naming_pane;
 use anyhow::{Context, Result, anyhow, bail};
 use ori_core::{Effect, Schema, Values};
-use ori_mux::{Closed, ContentId, Part, WindowId};
+use ori_mux::{Closed, ContentId, GroupId, Part, Refusal, Tab, TabId, WindowId};
 use ori_pty::Spec;
 use ori_vt::Terminal;
 use serde_json::{Value, json};
@@ -32,7 +34,10 @@ const GOES_ON: &str = "Could not restart this pane: {why}. The current program i
 
 /// One closing that can be taken back.
 struct Shut {
-    closed: Closed,
+    /// In the order in which it went. Several tabs are closed one by one.
+    closed: Vec<Closed>,
+    /// Of several tabs the one that was used last.
+    last: Option<TabId>,
     /// Until when its programs go on. After that they are started anew.
     until: Option<Instant>,
     again: HashMap<ContentId, Again>,
@@ -49,7 +54,7 @@ struct Again {
 impl Shut {
     /// The programs that still go on.
     fn alive(&self) -> impl Iterator<Item = ContentId> {
-        self.until.into_iter().flat_map(|_| self.closed.panes().map(|p| p.content))
+        self.until.into_iter().flat_map(|_| self.closed.iter().flat_map(Closed::panes).map(|p| p.content))
     }
 }
 
@@ -71,6 +76,11 @@ impl Shuts {
 
     pub fn alive(&self) -> impl Iterator<Item = ContentId> {
         self.all.iter().flat_map(Shut::alive)
+    }
+
+    /// What was closed and still has its programs, with the tab of each that was used last.
+    pub fn going_on(&self) -> impl Iterator<Item = (&[Closed], Option<TabId>)> {
+        self.all.iter().filter(|s| s.until.is_some()).map(|s| (&s.closed[..], s.last))
     }
 
     /// When programs of something closed end next.
@@ -101,13 +111,40 @@ fn question(ends: Ends, names: &[String]) -> String {
     }
 }
 
-/// A command as a question has room for it.
+/// A command as a question has room for it. It may be what a program on another machine says that
+/// it is, and must not turn around the words that follow it.
 fn short(command: &str, most: usize) -> String {
-    let line = command.trim().lines().next().unwrap_or_default();
+    let line: String = command.trim().lines().next().unwrap_or_default().chars().filter(|c| !ori_vt::unseen::is_unseen(*c)).collect();
     match line.char_indices().nth(most) {
         Some((end, _)) => format!("{}…", line[..end].trim_end()),
-        None => line.into(),
+        None => line,
     }
+}
+
+/// For a program of which nobody can say more.
+const NAMELESS: &str = "a program";
+
+/// Shells that edit their line themselves, and so read single keys at each prompt. Others read
+/// whole lines there too, as dash does and ksh may, and cannot be told from those at work.
+const EDITORS: [&str; 4] = ["bash", "zsh", "tcsh", "fish"];
+
+/// What is at work where tmux has no part in it.
+fn at_work(console: &Console) -> Option<String> {
+    let typed = || {
+        let name = |t: &Terminal| marks::running(t).map_or_else(|| NAMELESS.into(), |c| c.trim().into());
+        console.pane.with(|t| (t.runs_command() && console.pane.ended.is_none()).then(|| name(t)))
+    };
+    console.pane.running().filter(|_| !installed::waits(console)).or_else(typed).or_else(|| is_busy_unmarked(console).then(|| NAMELESS.into()))
+}
+
+/// Whether a shell that tells nothing runs a loop of its own. The bash of macOS is too old to tell,
+/// and one that was started with a file of settings is left as it is.
+fn is_busy_unmarked(console: &Console) -> bool {
+    let tells = |t: &Terminal| t.is_typed_at() || marks::ran(t, t.grid().numbers().end).next().is_some();
+    // It gives its answer only where whole lines are read.
+    let reads_lines = || console.pane.hides().is_some();
+    let edits = || console.pane.pid().and_then(quoting::in_front).is_some_and(|name| EDITORS.contains(&name.as_str()));
+    console.pane.ended.is_none() && !console.pane.with(tells) && reads_lines() && edits()
 }
 
 impl App {
@@ -119,8 +156,13 @@ impl App {
             Ends::App => all(&|_, _| true),
             Ends::Window => all(&|_, s| s.window == self.windows[at].id),
             Ends::Tab => {
-                let tab = named("tab").or_else(|| Some(self.session.window(self.windows[at].id)?.active().id().0))?;
-                all(&|_, s| s.tab.0 == tab)
+                let tabs = self.tabs_meant(at, given).ok()?;
+                all(&|_, s| tabs.contains(&s.tab))
+            }
+            Ends::Group => {
+                let group = named("group").map(GroupId).or_else(|| self.session.window(self.windows[at].id)?.active().group())?;
+                let tabs: Vec<_> = self.session.home_of(group)?.members(group).iter().map(Tab::id).collect();
+                all(&|_, s| tabs.contains(&s.tab))
             }
             Ends::Pane | Ends::Program => {
                 let pane = named("pane").or_else(|| Some(self.current(at)?.0))?;
@@ -216,15 +258,10 @@ impl App {
     pub fn running(&self, content: ContentId) -> Option<String> {
         let console = self.consoles.get(&content)?;
         match &console.tmux {
-            Some(Tie::Gateway { .. }) => return None,
-            Some(Tie::Pane { runs, .. }) => return runs.clone(),
-            None => {}
+            Some(Tie::Gateway { .. }) => None,
+            Some(Tie::Pane { runs, .. }) => runs.clone(),
+            None => at_work(console),
         }
-        let typed = || {
-            let name = |t: &Terminal| marks::running(t).map_or_else(|| "a program".into(), |c| c.trim().into());
-            console.pane.with(|t| (t.runs_command() && console.pane.ended.is_none()).then(|| name(t)))
-        };
-        console.pane.running().filter(|_| !installed::waits(console)).or_else(typed)
     }
 
     /// Whether it can run without a window.
@@ -272,7 +309,33 @@ impl App {
         }
         self.closes();
         let (closed, _) = self.session.take_out(part)?;
-        self.keep(event_loop, closed);
+        self.keep(event_loop, vec![closed], None);
+        Ok(())
+    }
+
+    /// Closes all tabs of a group. They come back together, and the group with them.
+    pub fn shut_group(&mut self, event_loop: &ActiveEventLoop, group: GroupId) -> Result<()> {
+        let home = self.session.home_of(group).context(Refusal::NoSuchGroup)?;
+        let tabs = home.members(group).iter().map(Tab::id).collect();
+        self.shut_tabs(event_loop, tabs)
+    }
+
+    /// Closes tabs, which come back together.
+    pub fn shut_tabs(&mut self, event_loop: &ActiveEventLoop, mut tabs: Vec<TabId>) -> Result<()> {
+        // Those of tmux go once it says so.
+        tabs.retain(|tab| !self.shut_tmux(Part::Tab(*tab)));
+        // One that spoke with tmux may have taken others along.
+        tabs.retain(|tab| self.session.tab(*tab).is_some());
+        if tabs.is_empty() {
+            self.settle(event_loop);
+            return Ok(());
+        }
+        let last = self.session.windows().iter().flat_map(|w| w.recent()).copied().find(|t| tabs.contains(t));
+        self.closes();
+        let closed = self.session.take_out_tabs(&tabs)?;
+        // A window, or a tab alone, knows itself what was used last.
+        let last = last.filter(|_| closed.len() > 1);
+        self.keep(event_loop, closed, last);
         Ok(())
     }
 
@@ -285,11 +348,13 @@ impl App {
         }
         self.closes();
         let (closed, _) = self.session.take_out_window(id)?;
-        self.keep(event_loop, closed);
+        self.keep(event_loop, vec![closed], None);
         Ok(())
     }
 
-    fn keep(&mut self, event_loop: &ActiveEventLoop, closed: Closed) {
+    /// Has what was taken out wait for whoever wants it back. `last` is the tab used last, if there
+    /// were several.
+    pub fn keep(&mut self, event_loop: &ActiveEventLoop, closed: Vec<Closed>, last: Option<TabId>) {
         let again = |content: ContentId| {
             if let Some(was) = self.asleep.get(&content) {
                 return Some((content, Again { command: Vec::new(), directory: was.directory.clone(), profile: was.profile.clone(), host: was.host.clone() }));
@@ -298,13 +363,15 @@ impl App {
             let beside = self.beside(content);
             Some((content, Again { command: if self.edited.is_in(content) { Vec::new() } else { console.command.clone() }, directory: beside.directory, profile: console.profile.clone(), host: beside.host }))
         };
-        let again = closed.panes().filter_map(|p| again(p.content)).collect();
+        let again = closed.iter().flat_map(Closed::panes).filter_map(|p| again(p.content)).collect();
         // What nobody sees has no say in the size of a shell that others show.
-        closed.panes().filter_map(|p| self.consoles.get(&p.content)).filter(|c| c.pane.common().is_some()).for_each(|c| c.pane.set_aside(true));
+        closed.iter().flat_map(Closed::panes).filter_map(|p| self.consoles.get(&p.content)).filter(|c| c.pane.common().is_some()).for_each(|c| c.pane.set_aside(true));
         let length = self.settings.now.keep_closed;
         let until = (length > Duration::ZERO).then(|| Instant::now() + length);
-        self.shut.add(Shut { closed, until, again });
+        self.shut.add(Shut { closed, last, until, again });
         self.settle(event_loop);
+        // After a crash it must not stand there again.
+        self.arranged();
     }
 
     /// Ends the programs of what was closed long enough ago.
@@ -344,10 +411,10 @@ impl App {
     /// Brings back what was closed last. Programs that have ended meanwhile start anew
     /// where they were.
     fn reopen(&mut self, event_loop: &ActiveEventLoop) -> Result<Outcome> {
-        let Some(Shut { mut closed, again, .. }) = self.shut.all.pop() else { return Ok(Outcome::DONE) };
+        let Some(Shut { mut closed, last, again, .. }) = self.shut.all.pop() else { return Ok(Outcome::DONE) };
         let (before, consoles, mut opened) = (self.session.clone(), &self.consoles, self.opened);
         let (mut anew, mut back) = (Vec::new(), Vec::new());
-        closed.replace(|content| {
+        let mut renewed = |content| {
             if consoles.contains_key(&content) {
                 back.push(content);
                 return content;
@@ -356,9 +423,13 @@ impl App {
             opened += 1;
             anew.push((content, ContentId(opened)));
             ContentId(opened)
-        });
+        };
+        closed.iter_mut().for_each(|c| c.replace(&mut renewed));
         self.opened = opened;
-        let result = self.session.bring_back(closed).map_err(anyhow::Error::from).and_then(|_| {
+        // What went last comes first, as each knows its place from when the ones before it were gone.
+        let returned = closed.into_iter().rev().try_for_each(|c| self.session.bring_back(c).map(drop));
+        let returned = returned.and_then(|()| last.map_or(Ok(()), |tab| self.session.focus_tab(tab).map(drop)));
+        let result = returned.map_err(anyhow::Error::from).and_then(|()| {
             self.make_windows(event_loop)?;
             anew.iter().try_for_each(|(old, new)| {
                 let was = again.get(old).context("Could not reopen: the app lost track of what ran in one of the closed panes. Open a new tab or pane instead.")?;
@@ -402,6 +473,105 @@ mod tests {
         assert_eq!(names(&["vim", "cargo"]), "Close while vim and cargo are still running?");
         assert_eq!(names(&["vim", "cargo", "ssh"]), "Close while vim and 2 more are still running?");
         assert_eq!(question(Ends::Program, &["vim".into()]), "Stop \"vim\" and restart this pane? Unsaved work will be lost.");
+        assert_eq!(question(Ends::Program, &["v\u{202e}i\u{200b}m\u{2066}".into()]), question(Ends::Program, &["vim".into()]));
         assert_eq!(question(Ends::Program, &[]), "Restart this pane?");
+    }
+
+    #[cfg(unix)]
+    mod shells {
+        use crate::closing::at_work;
+        use crate::console::{Console, Site};
+        use crate::pane::{Begin, Rules};
+        use crate::quoting::in_front;
+        use crate::theme::Theme;
+        use ori_mux::Rect;
+        use ori_render::text::Cells;
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct Folder(PathBuf);
+
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn until(what: &str, holds: impl Fn() -> bool) {
+            let begun = Instant::now();
+            while !holds() {
+                assert!(begun.elapsed() < Duration::from_secs(60), "{what} never came");
+                std::thread::yield_now();
+            }
+        }
+
+        /// Runs a shell to which nobody has said how to tell of its commands. None if there is no
+        /// such shell here.
+        fn start(name: &str, command: &[&str]) -> Option<(Console, Folder)> {
+            if !["/bin", "/usr/bin"].iter().any(|d| Path::new(d).join(command[0]).exists()) {
+                eprintln!("there is no {} here", command[0]);
+                return None;
+            }
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../.local/test/closing-{name}-{}-{}", command[0], std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            let folder = Folder(path.canonicalize().unwrap());
+            let spec = ori_pty::Spec { command: command.iter().map(|w| w.to_string()).collect(), directory: Some(folder.0.clone()), ..Default::default() };
+            let cells = Cells { size: 16.0, width: 10, height: 20, baseline: 15, light: 1, underline: 17, under: 1, strike: 10 };
+            let site = Site { area: Rect { x: 0, y: 0, width: 800, height: 480 }, padding: 0, beside: 0, centered: false, cells, given: None, past: (0, 0) };
+            let console = Console::spawn(&ori_pty::Own, &Begin::from(&spec), site, Rules { scrollback: 100, ..Rules::default() }, &Arc::new(Theme::built_in()), |_| ()).unwrap();
+            until(command[0], || console.pane.pid().and_then(in_front).as_deref() == Some(command[0]));
+            Some((console, folder))
+        }
+
+        /// Has it run a loop in which it starts no other program, and waits until that is under way.
+        fn run_loop(console: &Console, folder: &Folder, line: &str) {
+            assert!(console.pane.give(line.into(), false).is_ok());
+            until("the loop", || folder.0.join("ran").exists());
+        }
+
+        const LOOP: &str = "while true; do echo x >ran; done\r";
+
+        #[test]
+        fn a_loop_in_a_shell_that_tells_nothing_is_at_work_and_its_prompt_is_not() {
+            for (command, line) in [
+                (&["bash", "--norc", "-i"][..], LOOP),
+                (&["zsh", "-f", "-i"], LOOP),
+                (&["tcsh", "-f", "-i"], "while (1)\recho x >ran\rend\r"),
+                (&["fish", "--no-config", "-i"], "while true; echo x >ran; end\r"),
+            ] {
+                let Some((console, folder)) = start("untold", command) else { continue };
+                let waits = || until("a prompt", || console.pane.hides().is_none());
+                waits();
+                assert_eq!(at_work(&console), None, "{command:?} at its first prompt");
+                run_loop(&console, &folder, line);
+                assert_eq!(at_work(&console).as_deref(), Some("a program"), "{command:?}");
+                assert!(console.pane.give(b"\x03".to_vec(), false).is_ok());
+                waits();
+                assert_eq!(at_work(&console), None, "{command:?} at its prompt again");
+            }
+        }
+
+        #[test]
+        fn a_shell_that_always_reads_whole_lines_is_never_taken_to_be_at_work() {
+            let Some((console, folder)) = start("lines", &["dash", "-i"]) else { return };
+            assert!(console.pane.hides().is_some());
+            assert_eq!(at_work(&console), None);
+            run_loop(&console, &folder, LOOP);
+            assert_eq!(at_work(&console), None);
+        }
+
+        #[test]
+        fn a_shell_that_tells_of_its_prompts_is_believed() {
+            let Some((console, folder)) = start("told", &["bash", "--norc", "-i"]) else { return };
+            until("a prompt", || console.pane.hides().is_none());
+            let tells = |mark: &str| console.pane.tell(|t| t.advance(format!("\x1b]133;{mark}\x07").as_bytes()));
+            tells("A");
+            tells("B");
+            run_loop(&console, &folder, LOOP);
+            assert_eq!(at_work(&console), None);
+            tells("C");
+            assert!(at_work(&console).is_some());
+        }
     }
 }

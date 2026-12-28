@@ -11,11 +11,12 @@ use crate::plugins::Done;
 use crate::screen::{Act, Screen};
 use crate::settings::Store;
 use crate::themes::live::{self as theming, Making};
+use crate::titles::Forming;
 use crate::views::{self, Preview};
 use anyhow::{Context, Result, bail};
 use ori_config::Change;
 use ori_core::{Command, Effect, Event, Kind, Registry, Schema, Values};
-use ori_mux::{Tab, TabId};
+use ori_mux::{Tab, TabId, Window};
 use ori_ui::Field;
 use serde_json::{Value, json};
 use winit::event_loop::ActiveEventLoop;
@@ -50,6 +51,8 @@ pub struct Overlay {
     trying: Option<Trying>,
     /// What was typed and which row was selected when whoever follows it heard last.
     told: Option<(String, Value)>,
+    /// It is the list in which the title format of a tab is written.
+    pub forming: Option<Forming>,
 }
 
 struct Trying {
@@ -174,24 +177,24 @@ impl App {
         let ends = |id: &str| self.registry.command(id).ok().and_then(|c| c.handler.traits().ends);
         items.sort_by_key(|i| (self.recent.iter().position(|r| *r == i.choice).unwrap_or(usize::MAX), ends(&i.also), place(&i.detail)));
         let active = self.session.window(self.windows[at].id).map(|w| w.active().id());
-        let others = self.session.windows().iter().flat_map(|w| w.tabs()).filter(|t| Some(t.id()) != active);
-        items.extend(others.filter_map(|tab| self.item_of(tab)).map(|i| Item { title: format!("Switch to tab: {}", i.title), ..i }));
+        let others = self.session.windows().iter().flat_map(|w| w.tabs().iter().map(move |t| (w, t))).filter(|(_, t)| Some(t.id()) != active);
+        items.extend(others.filter_map(|(window, tab)| self.item_of(window, tab)).map(|i| Item { title: format!("Switch to tab: {}", i.title), ..i }));
         Picker::new("Search actions and open tabs", items)
     }
 
-    fn item_of(&self, tab: &Tab) -> Option<Item> {
+    fn item_of(&self, window: &Window, tab: &Tab) -> Option<Item> {
         let was = self.was(tab.panes().into_iter().find(|p| p.id == tab.focused())?.content);
         let place = was.directory.map_or("Tab".into(), |d| d.display().to_string());
         let news = News::of(tab, &self.consoles).map(|n| n.words().to_string());
         let detail = together_in([tab].into_iter(), &self.together).into_iter().chain(news).chain([place]).collect::<Vec<_>>().join(", ");
-        let title = tab.name().unwrap_or(&was.title).to_string();
+        let title = self.names().of(window, tab, crate::titles::Where::List);
         Some(Item { title, detail, keys: String::new(), also: "tab.show".into(), choice: showing(tab.id()) })
     }
 
     /// The tabs of a window in their order, at the active one.
     fn tab_list(&self, at: usize) -> Option<Picker> {
         let window = self.session.window(self.windows[at].id)?;
-        let mut picker = Picker::new("Search tabs", window.tabs().iter().filter_map(|tab| self.item_of(tab)).collect());
+        let mut picker = Picker::new("Search tabs", window.tabs().iter().filter_map(|tab| self.item_of(window, tab)).collect());
         let active = showing(window.active().id());
         picker.point_at(|choice| *choice == active);
         Some(picker)
@@ -199,7 +202,7 @@ impl App {
 
     pub fn open_overlay(&mut self, at: usize, open: Open, done: Option<Done>) {
         self.close_overlay(at);
-        self.windows[at].overlay = Some(Overlay { open, done, trying: None, told: None });
+        self.windows[at].overlay = Some(Overlay { open, done, trying: None, told: None, forming: None });
         self.windows[at].refresh();
     }
 
@@ -254,6 +257,9 @@ impl App {
         if let Some(Overlay { open: Open::Settings(screen), .. }) = &mut self.windows[at].overlay {
             let act = screen.choose();
             return self.act(event_loop, at, act);
+        }
+        if self.write_format(at) {
+            return;
         }
         let Some(picker) = self.windows[at].overlay.as_ref().and_then(Overlay::picker) else { return };
         let choice = match picker.chosen() {
@@ -336,8 +342,12 @@ impl App {
     pub fn ask_for_name(&mut self, at: usize, tab: TabId) -> Result<()> {
         let now = self.session.tab(tab).ok_or(ori_mux::Refusal::NoSuchPart)?.name().unwrap_or_default().to_string();
         let given = Values::from_iter([("tab".to_string(), json!(tab.0))]);
-        let item = Item { title: "Rename tab".into(), detail: "Leave empty to let the running program set the title again".into(), keys: String::new(), also: String::new(), choice: Choice::Sure("tab.rename".into(), given) };
-        self.open_overlay(at, Open::list(Picker::ask("New name for current tab", &now, vec![item], "name")), None);
+        let item = Item { title: "Rename tab".into(), detail: "Leave empty to let the running program set the title again".into(), keys: String::new(), also: String::new(), choice: Choice::Sure("tab.rename".into(), given.clone()) };
+        // Whoever wants the folder or the program in it needs no name but a format. What is typed is
+        // no argument of this one.
+        let title = self.registry.command("tab.format")?.title.clone();
+        let format = Item { title, detail: String::new(), keys: self.keys_of("tab.format", &Values::new()), also: String::new(), choice: Choice::Command("tab.format".into(), given) };
+        self.open_overlay(at, Open::list(Picker::ask("New name for current tab", &now, vec![item, format], "name")), None);
         Ok(())
     }
 
@@ -351,6 +361,7 @@ impl App {
             Open::Theme(making) => drop(making.insert(text)),
         }
         window.refresh_overlay();
+        self.follow_format_typed(at);
         self.try_on(at);
         true
     }
@@ -376,6 +387,7 @@ impl App {
             Did::Nothing => return false,
             Did::Something => {
                 self.windows[at].refresh_overlay();
+                self.follow_format_typed(at);
                 self.try_on(at);
             }
             Did::Close => self.close_overlay(at),

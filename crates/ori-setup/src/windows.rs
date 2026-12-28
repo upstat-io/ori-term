@@ -1,6 +1,7 @@
 //! On Windows. The program keeps its place in `%LOCALAPPDATA%\Programs\Ori Term`, as a pin on
-//! the taskbar holds that path. All else that is written lies in the person's own part of the
-//! registry and their start menu.
+//! the taskbar, PATH and the updater of every copy that is out hold that path. That is why the
+//! folder has another name than the app. All else that is written lies in the person's own part
+//! of the registry and their start menu.
 
 mod registry;
 mod screen;
@@ -12,16 +13,18 @@ use crate::place::{self, consoles, exchange};
 use crate::{Asked, Result, words};
 use screen::Page;
 use std::fs::{self, File};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM};
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
 use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
-use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE};
+use windows_sys::core::BOOL;
 
 const APP: &str = "ori-term.exe";
 const SETUP: &str = "ori-setup.exe";
@@ -32,6 +35,8 @@ const LICENCES: &str = "LICENSES.txt";
 /// The name that the app gives itself for notices and the taskbar.
 const IDENTITY: &str = "ElucidSoft.OriTerm";
 const ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OriTerm";
+/// The first version whose installer knows the entry in the start menu by the name of today.
+const RENAMED: crate::update::Version = [0, 12, 0];
 const CLASSES: &str = r"Software\Classes";
 /// Folders, the empty space in one, and drives.
 const HERE: [&str; 3] = [r"Software\Classes\Directory\shell\OriTerm", r"Software\Classes\Directory\Background\shell\OriTerm", r"Software\Classes\Drive\shell\OriTerm"];
@@ -62,7 +67,10 @@ fn wide(text: &str) -> Vec<u16> {
 
 struct Places {
     root: PathBuf,
+    /// The entry in the start menu.
     link: PathBuf,
+    /// What that is called for versions before `RENAMED`.
+    older_link: PathBuf,
     /// What the app wrote for the person.
     own: [PathBuf; 2],
 }
@@ -71,11 +79,20 @@ impl Places {
     fn new() -> Result<Self> {
         let set = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_dir()).ok_or(words::NO_HOME);
         let (local, roaming) = (set("LOCALAPPDATA")?, set("APPDATA")?);
+        let menu = roaming.join(r"Microsoft\Windows\Start Menu\Programs");
         Ok(Self {
             root: local.join(r"Programs\Ori Term"),
-            link: roaming.join(r"Microsoft\Windows\Start Menu\Programs\Ori Term.lnk"),
+            link: menu.join(concat!(env!("ORI_NAME"), ".lnk")),
+            older_link: menu.join("Ori Term.lnk"),
             own: [roaming.join("ori-term"), local.join("ori-term")],
         })
+    }
+
+    /// The entry in the start menu for a version, and the one that must not be there beside it.
+    /// An older version has the name that its own installer takes away again.
+    fn links(&self, version: &str) -> [&Path; 2] {
+        let knows = version == env!("CARGO_PKG_VERSION") || crate::update::version(version).is_some_and(|v| v >= RENAMED);
+        if knows { [&self.link, &self.older_link] } else { [&self.older_link, &self.link] }
     }
 
     /// Lets nobody else work here until it is dropped.
@@ -204,11 +221,58 @@ fn install(places: &Places, asked: &Asked) -> Result<()> {
     if let Some(yes) = updates {
         crate::update::answer(&folder, yes)?;
     }
-    println!("{}", words::done("ori-term"));
+    let mut said = words::done("ori-term");
+    if !asked.quiet && old.is_some() && has_window(&places.root) {
+        said = format!("{}\n\n{said}", words::OPEN_WINDOW);
+    }
+    println!("{said}");
     if !asked.quiet {
-        tell(words::DONE_TITLE, &words::done("ori-term"));
+        tell(words::DONE_TITLE, &said);
     }
     Ok(())
+}
+
+/// Looks for a window that the person sees, of the app in this folder or in one below it, where the
+/// files lie that were put aside while they ran. What keeps shells is the same program, without one.
+fn has_window(root: &Path) -> bool {
+    struct Search {
+        root: PathBuf,
+        found: bool,
+    }
+
+    /// Goes on to the next window until one is found.
+    unsafe extern "system" fn look(window: HWND, search: LPARAM) -> BOOL {
+        // SAFETY: it is what `has_window` gave, which waits for the last of these calls.
+        let search = unsafe { &mut *(search as *mut Search) };
+        // SAFETY: a window that is gone meanwhile is none that shows.
+        if unsafe { IsWindowVisible(window) } != 0 && let Some(file) = file_of(window) {
+            search.found = file.file_name().is_some_and(|n| n.eq_ignore_ascii_case(APP)) && file.canonicalize().unwrap_or(file).starts_with(&search.root);
+        }
+        BOOL::from(!search.found)
+    }
+
+    let mut search = Search { root: root.canonicalize().unwrap_or_else(|_| root.into()), found: false };
+    // SAFETY: the search outlives the call. It says that it failed when it was ended early too.
+    unsafe { EnumWindows(Some(look), &raw mut search as LPARAM) };
+    search.found
+}
+
+/// The program that a window belongs to.
+fn file_of(window: HWND) -> Option<PathBuf> {
+    let (mut number, mut name, mut length) = (0, vec![0_u16; 32 << 10], 32 << 10);
+    // SAFETY: the system writes a number, and at most as many letters as there is room for. What was
+    // opened is closed again.
+    let done = unsafe {
+        GetWindowThreadProcessId(window, &mut number);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, number);
+        if process.is_null() {
+            return None;
+        }
+        let done = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut length);
+        CloseHandle(process);
+        done
+    };
+    (done != 0).then(|| std::ffi::OsString::from_wide(&name[..length as usize]).into())
 }
 
 /// Deletes what neither the version in use nor the one before it needs, nor one that runs.
@@ -243,7 +307,11 @@ fn list(places: &Places, version: &str, here: bool, path: bool) -> Result<()> {
     let (root, app, setup) = (places.root.display().to_string(), of(APP), of(SETUP));
     // A removal that was to go on at the next login would take the new files.
     registry::forget(ONCE, IDENTITY)?;
-    shortcut::write(&places.link, &places.root.join(APP))?;
+    let [link, other] = places.links(version);
+    shortcut::write(link, &places.root.join(APP))?;
+    // Only now, so that the menu has the app at every moment. One that cannot be deleted is no
+    // reason to take the new version back, and the next installation tries again.
+    let _ = fs::remove_file(other);
     let size: u64 = FILES.iter().filter_map(|f| fs::metadata(places.root.join(f)).ok()).map(|m| m.len()).sum();
     let size = size + consoles::size(&places.root);
     for (name, value) in [("DisplayName", words::NAME), ("DisplayVersion", version), ("Publisher", "Elucid Soft"), ("DisplayIcon", &app), ("InstallLocation", &root), ("UninstallString", &format!("\"{setup}\" --remove")), ("QuietUninstallString", &format!("\"{setup}\" --remove --quiet"))] {
@@ -272,8 +340,8 @@ fn list(places: &Places, version: &str, here: bool, path: bool) -> Result<()> {
 
 /// Takes back all that `list` wrote, and the name that the app gives itself for notices.
 fn unlist(places: &Places) -> Result<()> {
-    if places.link.exists() {
-        fs::remove_file(&places.link).map_err(|e| told(&places.link, e))?;
+    for link in [&places.link, &places.older_link].into_iter().filter(|l| l.exists()) {
+        fs::remove_file(link).map_err(|e| told(link, e))?;
     }
     let root = places.root.display().to_string();
     if registry::on_path(&root) {
@@ -366,4 +434,81 @@ fn rest(root: &Path, open: bool) -> Result<()> {
     // Its end closes with this program, and that is what the other waits for.
     std::mem::forget(child);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP, WS_VISIBLE};
+
+    /// Says to a copy of this program what it is to show.
+    const SHOWS: &str = "ORI_SETUP_TEST_SHOWS";
+
+    /// Stands for the app where it runs, and does nothing among the other tests.
+    #[test]
+    fn another_process() {
+        let Ok(shows) = std::env::var(SHOWS) else { return };
+        let (class, seen) = (wide("STATIC"), if shows == "window" { WS_VISIBLE } else { 0 });
+        // SAFETY: the texts end with a zero and outlive the call. The window goes with the process.
+        let window = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP | seen, 0, 0, 9, 9, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!window.is_null());
+        println!("\nready");
+        let _ = std::io::stdin().read(&mut [0]);
+    }
+
+    /// Whether windows show where this runs. What a service starts is in a session without a
+    /// desktop that anybody sees, and there no window counts as one that shows.
+    fn has_desktop() -> bool {
+        const UOI_FLAGS: i32 = 1;
+        const WSF_VISIBLE: u32 = 1;
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetProcessWindowStation() -> *mut std::ffi::c_void;
+            fn GetUserObjectInformationW(object: *mut std::ffi::c_void, index: i32, out: *mut u32, length: u32, needed: *mut u32) -> BOOL;
+        }
+
+        // Whether it is inherited, one that is reserved, and the flags.
+        let mut told = [0_u32; 3];
+        // SAFETY: the system writes no more than the length says. The station is the process's own
+        // and is not to be closed.
+        let done = unsafe { GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, told.as_mut_ptr(), size_of_val(&told) as u32, std::ptr::null_mut()) };
+        assert!(done != 0, "{}", std::io::Error::last_os_error());
+        told[2] & WSF_VISIBLE != 0
+    }
+
+    #[test]
+    fn the_app_has_a_window_only_where_one_shows() {
+        let desktop = has_desktop();
+        if !desktop {
+            println!("no window shows here, so only what must not be found is looked at");
+        }
+        let root = crate::Trial::new("window");
+        let older = root.join("older");
+        fs::create_dir_all(&older).unwrap();
+        fs::create_dir_all(root.join("beside")).unwrap();
+        for (place, name, shows, found) in [(root.join(""), APP, "nothing", false), (root.join(""), SETUP, "window", false), (root.join(""), APP, "window", true), (older, APP, "window", true)] {
+            let program = place.join(name);
+            fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+            let mut runs = Command::new(&program).args(["--exact", "windows::tests::another_process", "--nocapture"]).env(SHOWS, shows).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let ready = BufReader::new(runs.stdout.take().unwrap()).lines().map_while(std::result::Result::ok).any(|line| line == "ready");
+            let (there, beside) = (has_window(&root), has_window(&root.join("beside")));
+            // It ends once its input does.
+            drop(runs.stdin.take());
+            runs.wait().unwrap();
+            assert!(ready);
+            assert_eq!((there, beside), (found && desktop, false), "{} shows {shows}", program.display());
+            assert!(!has_window(&root), "it is closed");
+        }
+    }
+
+    #[test]
+    fn an_older_version_gets_the_entry_that_it_can_take_away() {
+        let places = Places { root: "root".into(), link: "new".into(), older_link: "old".into(), own: Default::default() };
+        let (new, old) = ([Path::new("new"), Path::new("old")], [Path::new("old"), Path::new("new")]);
+        for (version, links) in [(env!("CARGO_PKG_VERSION"), new), ("0.12.0", new), ("1.0.0", new), ("0.11.0", if env!("CARGO_PKG_VERSION") == "0.11.0" { new } else { old }), ("0.9.1", old)] {
+            assert_eq!(places.links(version), links, "{version}");
+        }
+    }
 }

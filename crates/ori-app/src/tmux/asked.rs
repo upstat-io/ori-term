@@ -64,7 +64,7 @@ impl App {
         let tab = match place {
             Place::Beside(pane, _) | Place::Swap(pane) => self.session.spot(pane).map(|s| s.tab),
             Place::Edge(tab, _) | Place::Over(tab, _) => Some(tab),
-            Place::Bar(..) | Place::NewWindow => None,
+            Place::Bar(..) | Place::Group(..) | Place::NewWindow => None,
         };
         let Some(tab) = tab.filter(|t| self.tmux.of_tab(*t).is_some()) else { return place };
         let home = self.session.windows().iter().find_map(|w| Some((w.id(), w.tabs().iter().position(|t| t.id() == tab)?)));
@@ -76,7 +76,7 @@ impl App {
         if self.tmux.is_empty() {
             return None;
         }
-        let local = matches!(place, Place::Bar(..) | Place::NewWindow);
+        let local = matches!(place, Place::Bar(..) | Place::Group(..) | Place::NewWindow);
         let of_tab = |tab: TabId| self.tmux.of_tab(tab).is_some();
         let (own, whole) = match part {
             // Which window and which place in the bar a whole tab has is ours to say.
@@ -97,7 +97,7 @@ impl App {
         let into = match place {
             Place::Beside(pane, _) | Place::Swap(pane) => self.is_of_tmux(pane),
             Place::Edge(tab, _) | Place::Over(tab, _) => of_tab(tab),
-            Place::Bar(..) | Place::NewWindow => false,
+            Place::Bar(..) | Place::Group(..) | Place::NewWindow => false,
         };
         if own.is_none() && !whole && !into {
             return None;
@@ -105,7 +105,7 @@ impl App {
         let moved = own.is_some_and(|own| match place {
             Place::Beside(other, side) => self.ask_tmux_both(own, other, move |talk, a, b| talk.join_pane(a, b, way(side))),
             Place::Swap(other) => self.ask_tmux_both(own, other, Talk::swap),
-            Place::Bar(..) | Place::NewWindow => self.ask_tmux(own, Talk::part_pane),
+            Place::Bar(..) | Place::Group(..) | Place::NewWindow => self.ask_tmux(own, Talk::part_pane),
             Place::Edge(..) | Place::Over(..) => false,
         });
         Some(if moved { Ok(()) } else { Err(anyhow!("Panes can only be moved within the same tmux session, not into or out of one")) })

@@ -357,6 +357,10 @@ impl App {
                 Goes::Run(command, arguments, None) => return self.command(event_loop, at, &command, arguments),
                 Goes::Program => {}
             }
+            // Whoever sees tabs marked and presses it means them. The program gets the next one.
+            if event.kind == Kind::Press && pressed.chords().next() == Chord::parse("escape") && self.end_choice(at) {
+                return self.keying.ours.push(event.key);
+            }
         }
         if let Some(gateway) = content.filter(|c| !self.hosts.is_cut(*c) && self.consoles.get(c).is_some_and(|c| c.pane.tmux().talks())) {
             // tmux would run what is typed.

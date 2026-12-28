@@ -118,6 +118,12 @@ fn own(id: &str, title: &str, help: &str, kind: Kind, default: Value) -> Row {
     row
 }
 
+/// One of the colours that tabs have by name.
+fn of_tabs(id: &str, title: &str) -> Row {
+    let named = [("none", "None", ""), ("red", "Red", ""), ("yellow", "Yellow", ""), ("green", "Green", ""), ("cyan", "Cyan", ""), ("blue", "Blue", ""), ("magenta", "Magenta", "")];
+    own(id, title, "", choice(&named.map(|n| n.0)), json!("none")).means(&named)
+}
+
 fn number(min: f64, max: f64) -> Kind {
     Kind::Number { min, max }
 }
@@ -162,7 +168,7 @@ type Groups = Vec<(&'static str, Vec<Row>)>;
 fn colors() -> Groups {
     vec![
         ("scheme", vec![
-            own("colors.scheme", "Main", "", Kind::Text, json!(theme::BUILT_IN_NAME)).also("theme color palette dark").docs("Click to pick from a list with a preview. Add more by putting color scheme files in the `themes` folder next to the settings file.", &[]),
+            own("colors.scheme", "Main", "", Kind::Text, json!(theme::BUILT_IN_NAME)).also("theme color palette dark").docs("Sets the color scheme for dark mode. Light mode uses `colors.light_scheme`. If that setting is empty, light mode picks the light version of this color scheme if one exists. Otherwise it uses this color scheme. Clicking opens a list with a preview. Put color scheme files in the `themes` folder next to the settings file to add more.", &[]),
             row("colors.mode", "Appearance", "", choice(Half::WORDS), json!("system")).also("theme color day night appearance follow desktop").means(&[
                 ("system", "System", ""),
                 ("dark", "Dark", ""),
@@ -174,7 +180,7 @@ fn colors() -> Groups {
             row("colors.contrast", "Minimum contrast", "1 for no change, 21 for black and white only", number(1.0, 21.0), json!(1)).unit(": 1").also("color readable accessibility wcag minimum least").docs("Strengthens faint text against its background. 1 changes nothing, 4.5 is readable for most people, and 21 allows only black and white.", &[]),
             row("colors.bold", "Bold text brightness", "Affects only the eight basic colors, such as red and blue", choice(Bold::WORDS), json!("same")).also("color intense brighten bright ansi palette").means(&[("same", "Normal", ""), ("bright", "Bright", "")]).docs("Older programs expect bold text to look brighter. When set to Bright, bold text in one of the eight basic colors uses its bright version from the color scheme and stays bold. All other colors and text without a color stay as they are.", &[("same", "Bold text keeps the exact color a program sets and is only drawn thicker. This is the default."), ("bright", "Bold text in one of the eight basic colors uses the lighter version of that color and stays bold.")]),
             row("colors.bold_text", "Bold text color", "Leave empty to use the regular text color", Kind::Color.optional(), Value::Null).also("color intense bright foreground").docs("Sets the color for bold text with no color of its own. Bold text colored by a program is not changed. Applies to every color scheme, including light ones. A bold color set by a program for its pane takes priority. Empty by default, so bold text uses the regular text color.", &[]),
-            row("text.highlights", "Word coloring", "Example: `errors = { pattern = 'error', text = \"red\" }`", map(Kind::Any), json!({})).also("color highlight triggers regex output rules").docs("Use a name, regular expression and `text`, `back` or both: `{ pattern = 'error', text = \"red\" }`. Does not apply in full-screen programs.", &[]),
+            row("text.highlights", "Word coloring", "Example: `errors = { pattern = 'error', text = \"red\" }`", map(Kind::Any), json!({})).also("color highlight triggers regex output rules").docs("Sets rules to color matching text in any program's output. Each rule has a name you pick, a regular expression in `pattern`, and one or both colors: `back` for the background and `text` for the letters. Both take a name from the color scheme, such as `red` or `bright red`, or a hex code such as `#1e2030`. Lowercase patterns match capital letters too. Rules do not apply in full-screen programs. Example: `errors = { pattern = 'error', text = \"red\" }`.", &[]),
         ]),
     ]
 }
@@ -195,7 +201,7 @@ fn text() -> Groups {
             row("text.bold_family", "Bold fonts", "Leave empty to use the main font's bold style.", Kind::Text.list(), json!([])).also("typeface face").docs("Panes use the first installed font in this list for bold text. If the list is empty or has no installed fonts, the main font's bold style is used. The bold weight setting still applies, even if that makes bold text no thicker than regular text.", &[]),
             row("text.italic", "Allow italics", "", Kind::Bool, json!(true)).also("slanted oblique cursive").docs("On by default. When off, text that programs print in italics appears upright with its colors unchanged, and the Italic fonts list is not used.", &[]),
             row("text.italic_family", "Italic fonts", "Leave empty to use the main font's italic style.", Kind::Text.list(), json!([])).also("typeface face slanted oblique cursive").docs("Panes use the first installed font in this list for italic and bold italic text. If the list is empty or has no installed fonts, the main font's italic style is used. In that case, if a bold font is set, bold italic text uses that font, slanted.", &[]),
-            row("text.ranges", "Per-character fonts", "Write each entry like `U+E0A0-U+E0D4 = \"Hack\"`.", map(Kind::Text), json!({})).also("typeface face unicode code points symbols icons nerd powerline emoji chinese japanese korean cjk").docs("Put hexadecimal code points, ranges with a hyphen, or single characters on the left. Separate parts with commas, like `U+E0A0-U+E0D4, U+2665`. Those characters use the font on the right even if the main font has them. When entries overlap, the narrower one wins. Character width in columns does not change. Any character the font lacks is drawn as usual. The table allows up to 256 parts. This applies to panes only.", &[]),
+            row("text.ranges", "Per-character fonts", "Write each entry like `U+E0A0-U+E0D4 = \"Hack\"`.", map(Kind::Text), json!({})).also("typeface face unicode code points symbols icons nerd powerline emoji chinese japanese korean cjk").docs("Draws chosen characters in another font, even if the main font has them. Pair characters before `=` with a font name after (`U+E0A0-U+E0D4 = \"Hack\"`). Use hex code points, hyphenated ranges, or single characters, comma-separated (`U+E0A0-U+E0D4, U+2665`), up to 256 parts total. If entries overlap, the narrower one wins. Characters the font lacks are drawn as usual; width in columns stays the same. Applies only to pane text, not the tab bar or status bar.", &[]),
             row("text.ligatures", "Ligatures", "Example: `->` drawn as a single arrow", Kind::Bool, json!(true)).docs("Joins characters such as `->` and `!=` into one shape if the font includes them.", &[]),
             row("text.features", "OpenType features", "Example: `ss01 = 1`", map(whole(0, 65_535)), json!({})).also("opentype stylistic zero").docs("Use a four-character code and number, such as `ss01 = 1` (on) or `ss01 = 0` (off). The font's maker lists the codes.", &[]),
             row("text.ambiguous_width", "Ambiguous width", "Use 2 only if programs do, or cursor and text misalign", choice(Columns::WORDS), json!("one")).also("ambiguous width unicode cjk east asian double").means(&[("one", "1 column", ""), ("two", "2 columns", "")]).docs("Characters like Greek and Cyrillic letters and symbols have no fixed Unicode width; old Chinese, Japanese, and Korean fonts drew them twice as wide. They take one column by default, or two. If programs count differently, the cursor and text will not line up.", &[("one", "Characters with no fixed Unicode width take one column, matching how most modern programs count them. This is the default."), ("two", "Characters with no fixed width take two columns, matching programs set up for languages that use wide characters.")]),
@@ -206,7 +212,7 @@ fn text() -> Groups {
                 ("program", "Follow program", ""),
                 ("always", "On", ""),
                 ("never", "Off", ""),
-            ]).docs("Stops on its own after a while without typing.", &[("program", "Stays steady unless a program asks it to blink."), ("always", "Blinks unless a program asks it to stay steady."), ("never", "Stays steady, even when a program asks it to blink.")]),
+            ]).docs("Follow program: blinking pauses to save power after 15 idle seconds, until the next key or click. On: it never pauses in the active window.",&[("program", "Stays steady unless a program asks it to blink."), ("always", "Keeps blinking even when you are not typing, unless a program sets a steady cursor."), ("never", "Stays steady, even when a program asks it to blink.")]),
             row("cursor.blink_time", "Blink interval", "", whole(100, 5_000), json!(530)).unit("ms").also("caret speed rate").docs("Milliseconds it stays visible, then the same time hidden. 1000 is one second.", &[]),
             row("cursor.thickness", "Line thickness", "0 scales with font size", number(0.0, 50.0), json!(0)).unit("px").also("caret width").docs("Applies to vertical bar and underline, in pixels at 100% display scaling. At 0, it adjusts to the font size.", &[]),
             row("cursor.hollow", "Outline when inactive", "", Kind::Bool, json!(true)).also("caret unfocused hollow without keyboard").docs("Makes it clear which pane you are typing in.", &[]),
@@ -233,7 +239,7 @@ fn background() -> Groups {
             row("window.picture_dim", "Fade", "Hides the image completely at 100%", whole(0, 100), json!(75)).unit("%").also("background image opacity").docs("Higher values blend the image into the background color, making text easier to read. 0% is full strength; 100% hides it.", &[]),
         ]),
         ("effects", vec![
-            row("window.effects", "Files", "GLSL file paths; needs a GPU", Kind::Path.list(), json!([])).also("shader glsl crt custom").docs("Uses GLSL files in Shadertoy or Ghostty format, applied in order, each on top of the last. Needs a GPU.", &[]),
+            row("window.effects", "Files", "Paths to GLSL shaders for the window", Kind::Path.list(), json!([])).also("shader glsl crt custom gpu").docs("Use GLSL shader files in Shadertoy or Ghostty format. They are applied in order, each on top of the previous one. Shaders run on the GPU. Without a GPU, they run more slowly on the CPU if a graphics driver supports it. If not, the window shows without them.", &[]),
             row("window.effects_move", "Animation", "", choice(crate::effects::Move::WORDS), json!("changes")).also("shader animation battery moving pane").means(&[
                 ("changes", "On change", ""),
                 ("focused", "Active window", "Drains battery: draws nonstop while the window is in use"),
@@ -252,11 +258,11 @@ fn window() -> Groups {
                 ("ours", "With tabs", ""),
                 ("system", "System", ""),
                 ("none", "None", "Cannot move or close the window with the mouse"),
-            ]).docs("Not used on macOS. The system always draws it.", &[("ours", "Shows tabs and the window buttons in one bar, saving a row."), ("system", "Shows the usual system title bar above the tab bar."), ("none", "Shows no title bar or buttons, for window managers that move and close windows with keys.")]),
+            ]).docs("Linux and Windows only. Choose whether tabs and the title bar share one row, the system draws its usual title bar, or the window has none.", &[("ours", "Shows tabs and the window buttons in one bar, saving a row."), ("system", "Shows the usual system title bar above the tab bar."), ("none", "Shows no title bar or buttons, for window managers that move and close windows with keys.")]),
             row("window.buttons", "Title bar buttons", "", choice(Whose::WORDS), json!("system")).on(system::FRAME).also("close minimize maximize decorations style desktop").means(&[
                 ("system", "System", ""),
                 ("ours", "Plain", ""),
-            ]).docs("Applies only when the title bar is combined with the tab bar. Not used on macOS.", &[("system", "Matches the buttons and side of other windows, and their look on GNOME, KDE and Windows."), ("ours", "Uses simple line symbols, always on the right.")]),
+            ]).docs("Linux and Windows only. Choose whether the window's close, minimize, and maximize buttons match the system style or look plain. This has an effect only when tabs and the title bar share one row.", &[("system", "Matches the buttons and side of other windows, and their look on GNOME, KDE and Windows."), ("ours", "Uses simple line symbols, always on the right.")]),
             row("window.status_bar", "Status bar", "", Kind::Bool, json!(true)).also("statusline hide").docs("Shows the folder, pane size, and messages. When off, it still appears for errors, an active key mode, or a link under the pointer.", &[]),
             row("window.full_screen_bars", "Full-screen bars", "Applies only to the tab bar and status bar", choice(Full::WORDS), json!("same")).also("fullscreen zen hide autohide tab bar status bar hover").means(&[
                 ("same", "Show", ""),
@@ -276,7 +282,7 @@ fn window() -> Groups {
             row("window.remember", "Remember last window", "", Kind::Bool, json!(false)).later(Later::Windows).also("launch restore last place maximized initial opening").docs("When on, new windows open with the size, state (maximized or full screen), and position of the last closed window. The other opening settings are not used. On Wayland, only size and state can be restored, not position.", &[]),
         ]),
         ("dropdown", vec![
-            row("dropdown.key", "Shortcut", "Works in every program; written like `ctrl+alt+j`", Kind::Text.optional(), Value::Null).also("quake global hotkey summon dropdown show").docs("Works in any program if the app is running (like `ctrl+alt+j`, not F12 on Windows). Run `{app} --dropdown --hidden` at login so it is ready.", &[]),
+            row("dropdown.key", "Shortcut", "Works in every program; written like `ctrl+alt+j`", Kind::Text.optional(), Value::Null).also("quake global hotkey summon dropdown show").docs("Shows and hides the quick terminal from any program while the app is running. Use a format like `ctrl+alt+j`. F12 alone cannot be used on Windows, which reserves it for debuggers. Run `{app} --dropdown --hidden` at login so the quick terminal is ready.", &[]),
             row("dropdown.edge", "Position", "On Wayland, works only in KDE", choice(crate::dropdown::Edge::WORDS), json!("top")).also("quake position dropdown side middle hang").means(&[("top", "Top", ""), ("bottom", "Bottom", ""), ("left", "Left", ""), ("right", "Right", ""), ("middle", "Center", "")]).docs("On Wayland, only KDE supports this; other desktops place the quick terminal themselves.", &[("middle", "Opens in the center of the monitor.")]),
             row("dropdown.width", "Width", "", whole(10, 100), json!(100)).unit("%").also("quake size dropdown").docs("Share of the monitor's width. Dragging to resize is remembered per monitor; changing this clears the saved size.", &[]),
             row("dropdown.height", "Height", "", whole(10, 100), json!(50)).unit("%").also("quake size dropdown").docs("50 covers half the monitor's height. Dragging to resize overrides this, as with width.", &[]),
@@ -293,17 +299,14 @@ fn tabs() -> Groups {
             row("tabs.bar", "Show", "", choice(Bar::WORDS), json!("always")).also("hide visibility hidden several").means(&[("always", "Always", ""), ("several", "Multiple tabs", ""), ("never", "Never", "")]).docs("When hidden, switch tabs with shortcuts or the command palette. Always shown on macOS, where the tab bar holds the window buttons.", &[("several", "Hides the tab bar while the window has a single tab.")]),
             row("tabs.width", "Width when vertical", "", whole(LEAST_LIST as i64, MOST_LIST as i64), json!(200)).unit("px").also("vertical sidebar list").docs("80 to 600 pixels at 100% display scaling. Applies only when the tab bar is on the left or right.", &[]),
             row("tabs.preview", "Hover preview", "", Kind::Bool, json!(true)).also("hover preview thumbnail picture").docs("Resting the pointer on another tab shows a small live preview of its panes.", &[]),
-            own("tabs.color", "Default tab color", "", choice(&["none", "red", "yellow", "green", "cyan", "blue", "magenta"]), json!("none")).also("colour stripe profile tell apart").means(&[
-                ("none", "None", ""),
-                ("red", "Red", ""),
-                ("yellow", "Yellow", ""),
-                ("green", "Green", ""),
-                ("cyan", "Cyan", ""),
-                ("blue", "Blue", ""),
-                ("magenta", "Magenta", ""),
-            ]).docs("Adds a colored stripe to each tab. Set this in a profile so its tabs are easy to find. Colors come from the color scheme and change with it. A color set by a program overrides this, and the Set tab color action overrides both. Changes apply to open tabs right away.", &[]),
-            row("tabs.progress", "Progress", "", Kind::Bool, json!(true)).also("percent osc 9").docs("Shown only for programs that report it.", &[]),
+            own("tabs.title", "Tab title format", "Example: `%d : %n`.", Kind::Text, json!("")).also("name label placeholder folder program konsole profile").docs("Sets the title format for tabs on this computer. Use `%d` for the current folder, `%n` for the running program, `%w` for the program's title, and `%#` for the tab number. Run the Set tab title format action to see every placeholder. The default is empty, which keeps the usual tab titles. A renamed tab comes first, then a tab's own format, then this setting. Empty placeholders drop the punctuation and spaces around them. Each profile can set its own.", &[]),
+            own("tabs.title_remote", "SSH title format", "Example: `(%u) %H` (empty uses Tab title format)", Kind::Text, json!("")).also("name label placeholder remote host user konsole profile").docs("Sets the title format while ssh runs in a tab, or while the shell reports a remote host. Use `%u` for the user, `%h` for the short host name, and `%H` for the full host name with its port. The default is empty, which uses Tab title format instead. Each profile can set its own. Warning: `%c` shows the command typed after the host address. Anyone who sees the screen can read passwords or keys in it.", &[]),
+            of_tabs("tabs.color", "Default tab color").also("colour stripe profile tell apart").docs("Adds a colored stripe to each tab. Set this in a profile so its tabs are easy to find. Colors come from the color scheme and change with it. A color set by a program overrides this, and the Set tab color action overrides both. Changes apply to open tabs right away.", &[]),
+            of_tabs("tabs.background", "Tab background color").also("colour fill bg profile tell apart").docs("Colors the whole tab, not just the stripe. The current tab shows the full color. Other tabs are fainter so the current one stands out. Colors come from the color scheme and update with it. Text and icons lighten or darken to stay readable. A color set for one tab takes priority. Changes apply to open tabs right away.", &[]),
+            of_tabs("tabs.text", "Tab text color").also("colour title name foreground fg profile").docs("Colors the text on each tab. The color comes from the color scheme and updates with it. The text lightens or darkens to stay readable against the tab background. A color set for one tab takes priority. Changes apply to open tabs right away.", &[]),
+            row("tabs.progress", "Progress", "", Kind::Bool, json!(true)).also("percent osc 9").docs("Shows reported progress beside the tab name, in percent or as three dots if a program does not say how much is left. Errors appear in the danger color. Programs that report nothing show nothing.", &[]),
             row("tabs.numbers", "Shortcut numbers", "", choice(Numbers::WORDS), json!("never")).also("digit index badge keys position").means(&[("never", "Never", ""), ("always", "Always", "")]).docs("Tabs 1 to 8 show their shortcut number; with nine or more, the last shows 9. Tabs in between have no shortcut. Narrow tabs show no number.", &[]),
+            row("tabs.new_tab_in_group", "Inherit tab group", "", Kind::Bool, json!(false)).also("join current plus button").docs("When on, a new tab joins the current tab's tab group as its last tab. When off, it opens at the end of the tab bar, outside all tab groups. The same happens if the current tab is not in a tab group. You can still open tabs in a tab group from its header menu.", &[]),
             row("tabs.tear_off", "Drag to detach", "", Kind::Bool, json!(true)).also("detach drag window").docs("When off, dragging only reorders tabs.", &[]),
         ]),
         ("panes", vec![
@@ -323,7 +326,7 @@ fn tabs() -> Groups {
                 ("failed", "On failure", ""),
                 ("always", "Always", ""),
                 ("never", "Never", ""),
-            ]).docs("When a pane is kept after its program exits, it shows the last output, the exit code, and two keys: Enter to run the program again and Ctrl+D to close. A failure is an exit code other than 0. A shell you typed in and then exited does not count as a failure, whatever its exit code.", &[("failed", "The pane stays open if the program fails, and closes otherwise."), ("always", "The pane stays open every time the program exits."), ("never", "The pane closes every time the program exits.")]),
+            ]).docs("Sets what happens to a pane when its program ends. A kept pane shows the last output, the exit code, and two keys. Enter runs the program again. Ctrl+D closes the pane. A failure is an exit code other than 0. \"On failure\" works only if you typed nothing in the pane. Once you type, it closes even on failure. That applies to any program, not just a shell.", &[("failed", "The pane stays open if its program exits with a code other than 0 and you typed nothing. Otherwise it closes."), ("always", "The pane stays open every time the program exits."), ("never", "The pane closes every time the program exits.")]),
             row("panes.fade", "Inactive pane dimming", "Fades panes you are not typing in, up to 60%", whole(0, 60), json!(0)).unit("%").also("dim fade pale unfocused split opacity brightness focus").docs("Fades text and images in inactive panes toward the background color by this amount. 0 turns it off. Fading stops at 3:1 contrast for regular text, or Minimum contrast in Colors if higher. Colored text and programs with their own background can go lower. Higher values may do no more, soonest on low-contrast color schemes. The pane last typed in and panes in input broadcast never fade, even if another app is in front.", &[]),
             row("panes.grips", "Drag grip", "", Kind::Bool, json!(true)).also("drag handle dots move marks pull").docs("Shows dots at the top of split panes to drag one beside another, onto the tab bar, or out as a window. When off, drag with Ctrl+Alt.", &[]),
             row("panes.status_line", "Program bottom line", "", Kind::Bool, json!(true)).also("decssdt decsasd status display host writable bottom").docs("By default, a program can draw one line of its own at the bottom of the pane, such as its state, that does not scroll with the rest of the text. This is not the app's status bar, which is set elsewhere. Turning it off hides that line.", &[]),
@@ -372,7 +375,7 @@ fn start() -> Groups {
                 ("text", "With output", "Writes pane output to disk, including sensitive text"),
                 ("nothing", "Nothing", ""),
             ]).docs("Applies when opened without a command or folder.", &[("layout", "Keeps folders and names. Any running command is typed at the prompt; press Enter to run."), ("text", "Also saves up to 2,000 lines per pane in files only you can read."), ("nothing", "Opens a single empty window.")]),
-            row("app.default_terminal", "Default terminal", "Opens .command and .tool files, and ssh links", Kind::Bool, json!(false)).on(system::HANDS).also("default terminal macos command tool ssh link double click handler").docs("On macOS, turning this off restores the previous app for these files and links, except where another app has been chosen since.", &[]),
+            row("app.default_terminal", "Default terminal", "Opens .command and .tool files, and ssh links", Kind::Bool, json!(false)).on(system::HANDS).also("default terminal macos command tool ssh link double click handler").docs("macOS only. When on, the system opens .command files, .tool files, and ssh: links in this app. When turned off again, each returns to the app that opened it before, except where you have since chosen another app.", &[]),
             row("app.new_start", "When already running", "", choice(NewStart::WORDS), json!("window")).also("instance single one reuse launch open tab window startup").means(&[
                 ("window", "New window", ""),
                 ("tab", "New tab", "Any program under your account can run commands in new tabs"),
@@ -482,7 +485,7 @@ fn keys() -> Groups {
             ]).docs("Applies only while a program asks for the numeric keypad codes used by old hardware terminals. Other programs are not affected.", &[("characters", "Works with shells and editors."), ("application", "For games and older software made for hardware terminals.")]),
         ]),
         // Every command stands beneath it, so that nobody would see what came after.
-        ("own", vec![row("input.keys", "Custom keys", "", map(Kind::Any), json!({})).secret().also("shortcuts hotkeys keybindings bindings actions keymap").docs("Override built-in ones. Settings file: `\"ctrl+shift+d\" = \"tab.close\"`. `ctrl+a c` is a key sequence; `false` sends a key to the program.", &[])]),
+        ("own", vec![row("input.keys", "Custom keys", "", map(Kind::Any), json!({})).secret().also("shortcuts hotkeys keybindings bindings actions keymap").docs("Your shortcuts override the defaults. In the settings file, each is on its own line, keys first and action second: `\"ctrl+shift+d\" = \"tab.close\"`. A shortcut can be a two-step key sequence, written with a space between steps, such as `ctrl+a c`. Setting a default shortcut to `false` removes it, so the program in the pane gets the key.", &[])]),
     ]
 }
 
@@ -490,7 +493,7 @@ fn mouse() -> Groups {
     vec![
         ("pointer", vec![
             row("mouse.click", "Click moves cursor", "Requires shell integration", Kind::Bool, json!(true)).also("prompt position").docs("Jump within the command you are typing without arrow keys. Requires shell integration.", &[]),
-            row("mouse.focus", "Focus on hover", "", Kind::Bool, json!(false)).also("focus follows mouse hover keyboard pane").docs("Type without clicking. Only happens when the mouse moves.", &[]),
+            row("mouse.focus", "Focus on hover", "", Kind::Bool, json!(false)).also("focus follows mouse hover keyboard pane").docs("Sends keyboard input to a pane when you move the pointer over it, without clicking. A pane does not take input if it ends up under a pointer that is not moving, for example when the layout changes. Off by default.", &[]),
             row("mouse.hide_while_typing", "Hide while typing", "", Kind::Bool, json!(false)).also("cursor").docs("Moving the mouse shows it again.", &[]),
         ]),
         ("right-button", vec![row("mouse.menu", "Menu items", "Action IDs, such as `edit.copy`", Kind::Text.list(), json!(["edit.copy", "edit.paste", "select.all", "find.open", "pane.split right", "pane.split down", "pane.zoom", "pane.close", "palette.open"])).also("context menu click button").docs("List action IDs in menu order (`edit.copy`, or with a direction, `pane.split right`). Use Shift+right-click when a program uses the mouse.", &[])]),

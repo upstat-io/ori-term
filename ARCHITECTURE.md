@@ -203,6 +203,13 @@ windows, so `crates/ori-app/src/system/mac/frame.rs` answers the system no and r
 not held up. A tab's name belongs to the tab and not to a console, so
 it survives moves, merges and a restart.
 
+What is closed and still runs is written down beside the windows, at once and apart from them (`shut` in
+`crates/ori-app/src/restore.rs`), and its programs' owner is told as well. After a crash it does not stand
+there again: the next start takes its programs up without a window for them, and it waits to be brought back
+as before, for `tabs.keep_closed` seconds from then. A tab then comes back at the end of the bar, and one of a
+group in a group of its own with the same name, as the numbers of windows and groups are new after a start. A
+pane of a split comes back as a tab. A program that is written down nowhere gets a tab, so that none runs unseen.
+
 `crates/ori-app/src/sending.rs` is the one way for what the person types and pastes. Panes typed into
 together are a set of consoles, so a pane stays in it wherever it is dragged, and a new
 one is never in it by itself. A key is written anew for each of them, since two
@@ -327,6 +334,29 @@ measured in the font, no longer fit beside it; a tab that shows progress needs r
 too. Narrow tabs without a key keep the same indent while a tab in sight has a number. The count
 of tabs out of sight has a plus sign, so that it is not taken for such a digit. The widths are
 measured only while numbers are on.
+
+A **group** is a name, a colour and whether it is folded; each tab names the group it is in, and the
+tabs of one always stand together (`crates/ori-mux/src/groups.rs`). Only the
+person makes one. It goes with its last tab and comes back with it. Tabs that are folded away
+are passed over by keys and by numbers, as in iTerm2, but the active one stays in sight, and a new
+tab joins no group unless `tabs.new_tab_in_group` says so (part 3). In the file on what is open, and in
+workspaces, every pane carries the whole of its tab's group. So neither can be lost without the
+other, a version without groups still reads the tabs, and a file opened twice makes two groups. tmux
+knows nothing of groups, so they end when it is left.
+
+A group is dragged by its id as a tab is, on the session itself, so a tab of it that ends meanwhile
+takes no other along. Its place is found among the headers and tabs in sight
+(`Session::target_in_bar`), and `crates/ori-app/src/tabgroup.rs` says where it goes as a page turns.
+
+A tab's **title** can be put together by a format with the letters of Konsole (`tabs.title`, and
+`tabs.title_remote` for work on another machine). `crates/ori-mux/src/title.rs` has no system in it: it
+reads a format once into its parts and fills them from what is known, so what a program says is never
+read as a format. No format language is needed, since the one condition
+people want is a fixed rule: a separator goes with its empty part. `crates/ori-app/src/titles.rs`
+says which format counts, a typed name before all of them, and finds out what goes in. A format
+says which facts it needs, and the system is asked for no others; without a format it is asked nothing.
+Of the arguments of a program only those of ssh are read. The command among them can hold a secret, so
+it is left out of titles that go outside the app.
 
 While something is dragged, nothing has moved yet. The same operation runs on a
 copy to show where it would land, and dropping it does the same to the session;
@@ -886,6 +916,11 @@ been asked, and that it leaves them without a terminal.
 - After an update the sign says once which version is there, and what it brought. A look that
   fails without having been asked for says nothing on the screen; `app.show_update` has the day
   of the last one that succeeded.
+- **The earlier name on a Mac**: whoever drags the app to the others replaces only one that is called the same, so
+  "Ori Term.app" would stay beside it, and its icon in the Dock would go on opening the old version. The app looks for
+  it once at a plain start (`crates/ori-app/src/oldapp.rs`), only in its own folder, and asks whether it is to go to the Trash. A no
+  holds for good. One that is open is left alone and asked about at the next start. The Dock is the
+  person's, so the app only says what is to be done there.
 
 
 ## tmux
@@ -1719,7 +1754,9 @@ new window can be typed in.
 
 - Nothing is drawn unless something changed. A cursor stops blinking 15 seconds
   after the last input, the time kitty and Windows Terminal use; then no timer
-  is left. Program output wakes the main thread once however much arrives.
+  is left. Only where somebody chose that it always blinks does it go on, two
+  pictures a second while the window has the keyboard, as a rest looks like a
+  fault to them. Program output wakes the main thread once however much arrives.
 - A window has at most one picture for each that its screen shows, as people ask to follow the screen and warn of the
   power that more takes. Wayland asks for each picture itself, and on a Mac the
   system holds them back; under X11 and Windows `pace::Pictures` says when the next may go out, by the screen's own

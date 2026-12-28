@@ -95,12 +95,20 @@ impl Budget {
     }
 }
 
+/// How many entries a text counts for, beside the one that holds it.
+fn weight(text: &str) -> usize {
+    text.len() / 16
+}
+
 impl Node {
+    /// What a copy costs. A long text costs more than a short one, or a file could name one
+    /// thousands of times and fill the memory.
     fn count(&self) -> usize {
         1 + match self {
+            Self::Text(text) => weight(text),
             Self::List(items) => items.iter().map(Self::count).sum(),
-            Self::Map(entries) => entries.iter().map(|(_, n)| n.count()).sum(),
-            _ => 0,
+            Self::Map(entries) => entries.iter().map(|(name, n)| weight(name) + n.count()).sum(),
+            Self::Nothing | Self::Color(..) => 0,
         }
     }
 

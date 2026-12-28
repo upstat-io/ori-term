@@ -6,7 +6,7 @@ Oriterm is a terminal emulator written in Rust for Linux, Windows, and macOS. It
 
 ## Installation
 
-Once installed, Oriterm appears as Ori Term in Linux and Windows menus and in Applications on macOS. The `ori-term` command starts it. Downloads and checksums for each release are on the website's Install page.
+Once installed, the app appears as Oriterm in application menus on Linux and Windows and in Applications on macOS. The command `ori-term` starts it from a shell. Downloads and checksums for each release are on the website's Install page.
 
 [Install page on oriterm.com](https://oriterm.com/install/)
 
@@ -16,7 +16,7 @@ Oriterm does not check for newer versions, contact a server about them, or updat
 
 ## Features
 
-- **Panes, tabs, and windows**: Tabs, splits, floating panes, and a quick terminal that one shortcut shows and hides from any program. Any tab or pane can be dragged into another window or out into a new one. [Docs](https://oriterm.com/features/multiplexer/)
+- **Panes, tabs, and windows**: Tabs hold splits and floating panes, tab groups have a name and color, and one shortcut shows and hides a quick terminal from any program. Drag a tab or pane into another window or out into its own. [Docs](https://oriterm.com/features/multiplexer/)
 - **Background sessions**: Programs survive crashes and can keep running after a window closes; windows come back. Workspaces save by name, panes run on remote hosts over ssh, and tmux session windows show as tabs and splits. [Docs](https://oriterm.com/docs/daemon/)
 - **Keyboard and search**: A command palette lists every action. Search the scrollback, select and open links from the keyboard, and move from prompt to prompt. [Docs](https://oriterm.com/docs/keybindings/)
 - **Appearance and settings**: A settings screen shows a preview, color schemes can be imported from other terminals, and light and dark follow the desktop. Text supports ligatures, right-to-left and Indic scripts, and color emoji. [Docs](https://oriterm.com/docs/theming/)

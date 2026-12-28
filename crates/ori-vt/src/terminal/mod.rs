@@ -241,6 +241,13 @@ impl Terminal {
         &self.state.view().grid
     }
 
+    /// The screen that the shell writes on, with its cursor. While a program such as an editor
+    /// fills the window with another, this is the one behind it, where the program was started.
+    pub fn shell_screen(&self) -> (&Grid, Point) {
+        let screen = self.state.primary();
+        (&screen.grid, screen.cursor.point)
+    }
+
     pub fn graphics(&self) -> &Graphics {
         &self.state.view().graphics
     }

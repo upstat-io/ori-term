@@ -1,14 +1,14 @@
 //! Apple's property lists, as XML and in their binary form. Entities that a file
 //! defines itself are not expanded, for that is how a small file becomes a huge one.
 
-use super::{Budget, DEPTH, Node};
+use super::{Budget, DEPTH, Node, weight};
 use crate::color::Space;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
 pub fn read(bytes: &[u8], text: &str) -> Result<Node, String> {
     if bytes.starts_with(b"bplist00") {
-        return Binary::read(bytes, true);
+        return Binary::read(bytes, true, &mut Budget::default());
     }
     if !text.trim_start().starts_with('<') || !text.contains("<plist") {
         return Err("file looks like a macOS property list, but is missing the outer `plist` element".into());
@@ -98,7 +98,7 @@ impl<'a> Xml<'a> {
             "data" => {
                 let mut code = self.text()?;
                 code.retain(|c| !c.is_whitespace());
-                Ok(STANDARD.decode(code).map_or(Node::Nothing, |bytes| data(&bytes)))
+                Ok(STANDARD.decode(code).map_or(Node::Nothing, |bytes| data(&bytes, &mut self.budget)))
             }
             "true/" | "true" => Ok(Node::Text("true".into())),
             "false/" | "false" => Ok(Node::Text("false".into())),
@@ -130,10 +130,11 @@ fn unescape(text: &str, out: &mut String) {
     }
 }
 
-/// Bytes inside a list are a colour that Apple's Terminal archived, or plain text.
-fn data(bytes: &[u8]) -> Node {
+/// Bytes inside a list are a colour that Apple's Terminal archived, or plain text. An archive is
+/// paid for by the file that it is in, which may name the same one thousands of times.
+fn data(bytes: &[u8], budget: &mut Budget) -> Node {
     if bytes.starts_with(b"bplist00") {
-        return Binary::read(bytes, false).ok().and_then(|archive| archived(&archive)).unwrap_or_default();
+        return Binary::read(bytes, false, budget).ok().and_then(|archive| archived(&archive)).unwrap_or_default();
     }
     if bytes.get(2..13) == Some(b"streamtyped") {
         return streamed(bytes).unwrap_or_default();
@@ -178,7 +179,7 @@ fn archived(archive: &Node) -> Option<Node> {
     })
 }
 
-struct Binary<'a> {
+struct Binary<'a, 'b> {
     bytes: &'a [u8],
     /// Where the table of places begins, and how wide its numbers are.
     table: usize,
@@ -188,11 +189,11 @@ struct Binary<'a> {
     count: usize,
     /// Whether bytes in it may be a list again. One level of that is enough.
     outer: bool,
-    budget: Budget,
+    budget: &'b mut Budget,
 }
 
-impl<'a> Binary<'a> {
-    fn read(bytes: &'a [u8], outer: bool) -> Result<Node, String> {
+impl<'a, 'b> Binary<'a, 'b> {
+    fn read(bytes: &'a [u8], outer: bool, budget: &'b mut Budget) -> Result<Node, String> {
         let end = bytes.len().checked_sub(32).ok_or("the file ends unexpectedly")?;
         let number = |at: usize| big(&bytes[at..at + 8]);
         let mut reader = Self {
@@ -202,7 +203,7 @@ impl<'a> Binary<'a> {
             count: number(end + 8),
             table: number(end + 24),
             outer,
-            budget: Budget::default(),
+            budget,
         };
         reader.object(number(end + 16), 0)
     }
@@ -241,7 +242,7 @@ impl<'a> Binary<'a> {
             2 if low == 3 => Node::Text(f64::from_bits(big(self.slice(at, 8)?) as u64).to_string()),
             4 => {
                 let bytes = self.slice(at, length)?;
-                if self.outer || !bytes.starts_with(b"bplist") { data(bytes) } else { Node::Nothing }
+                if self.outer || !bytes.starts_with(b"bplist") { data(bytes, self.budget) } else { Node::Nothing }
             }
             5 => self.string(String::from_utf8_lossy(self.slice(at, length)?).into_owned())?,
             6 => {
@@ -269,7 +270,7 @@ impl<'a> Binary<'a> {
 
     /// Many objects may point to one long text, so its length counts each time.
     fn string(&mut self, text: String) -> Result<Node, String> {
-        self.budget.spend(text.len() / 16)?;
+        self.budget.spend(weight(&text))?;
         Ok(Node::Text(text))
     }
 

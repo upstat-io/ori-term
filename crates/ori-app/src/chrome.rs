@@ -1,18 +1,22 @@
 //! What is drawn around the panes, as views made from plain data.
 
+pub mod groups;
+
+use self::groups::{GroupLook, on_page, paged, woven};
 pub use crate::system::{BAR, Buttons};
-use crate::buttons::{Button, Controls, Ink, Layer};
+use crate::buttons::{self, Button, Controls, Ink, Layer};
 use crate::console::Consoles;
 use crate::screen::Spot;
-use crate::theme::Chrome;
-use ori_mux::{ContentId, Side, Tab, TabId};
-use ori_render::quad::{Rgba, opaque};
+use crate::theme::{Chrome, Dress, Worn};
+use ori_mux::{ContentId, GroupId, Row, Side, Tab, TabId};
+use ori_render::ori_font::Drawing;
+use ori_render::quad::Rgba;
 use ori_render::text::Text;
-use ori_vt::palette::Rgb;
 use ori_ui::{Border, Icon, Length, Sketch, View};
 use ori_vt::terminal::{Progress, ProgressState};
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::sync::{Arc, LazyLock};
 
 pub const STATUS: f64 = 22.0;
 pub const LINE: f64 = 2.0;
@@ -36,12 +40,27 @@ const CONTROL: f64 = 46.0;
 const STRIPE: f64 = 4.0;
 /// A tab in a list at the side.
 const LISTED: f64 = 30.0;
+/// What is free above and below the block of a chosen tab, and the side of the check mark in it.
+/// The lines of that lie on whole pixels then at a scale of 1.
+const BLOCK: f64 = 6.0;
+const CHECK: f64 = 9.0;
+/// What lies free before the first part of a tab in a bar, and in a list.
+const START: f64 = 14.0;
+const LISTED_START: f64 = 12.0;
+/// The header of a group in a bar is as wide as its name, from the first to the second of these,
+/// with this much free at both ends.
+const HEADER: [f64; 2] = [24.0, 120.0];
+const HEADER_ENDS: f64 = 10.0;
+/// How far the tabs of a group stand in from the edge of a list.
+const INDENT: f64 = 12.0;
 
 /// What the pointer can be on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Area {
     Tab(TabId),
     CloseTab(TabId),
+    /// The header of a group.
+    Group(GroupId),
     /// Runs a command.
     Button(&'static str),
     /// Says something, and runs a command.
@@ -66,12 +85,21 @@ pub enum Area {
 }
 
 impl Area {
+    pub fn of(row: Row) -> Self {
+        match row {
+            Row::Header(id) => Self::Group(id),
+            Row::Tab(id) => Self::Tab(id),
+        }
+    }
+
     pub fn name(self) -> String {
         match self {
             Self::Tab(id) => format!("tab {}", id.0),
             Self::CloseTab(id) => format!("close {}", id.0),
+            Self::Group(id) => format!("group {}", id.0),
             Self::Button(command) => command.into(),
-            Self::Notice(notice) => notice.leads().into(),
+            // Not as the button that leads to the same, or that one could not be told from it.
+            Self::Notice(notice) => format!("notice {}", notice.leads()),
             Self::Bar => "bar".into(),
             Self::Row(row) => format!("row {row}"),
             Self::Setting(spot) => crate::screen::name(spot),
@@ -110,30 +138,42 @@ pub struct TabLook {
     pub id: TabId,
     pub title: String,
     pub active: bool,
+    /// It is one of several that are chosen, as the active one is too then.
+    pub chosen: bool,
     pub news: bool,
     /// A long command failed there while nobody looked.
     pub failed: bool,
     /// How far a program in it says it is.
     pub progress: Option<Progress>,
-    /// The colour that the person or its program gave it.
-    pub color: Option<Rgb>,
+    /// Its colours in the state that it is in.
+    pub dress: Dress,
     pub zoomed: bool,
-    /// Words that others put on its panes.
+    /// Words that others put on its panes, in those colours.
     pub flags: Vec<View<Area>>,
     /// Keys typed elsewhere go to it too.
     pub receives: bool,
     /// The digit of the key that leads to it, if it is to be seen and there is one.
     pub number: Option<usize>,
+    /// The group that it stands in, and the colour of that.
+    pub group: Option<(GroupId, Rgba)>,
 }
 
 pub struct Look<'a> {
+    pub groups: &'a [GroupLook],
     pub colors: &'a Chrome,
     pub hover: Option<Area>,
+    /// The tab that is dragged, which has a frame.
+    pub held: Option<TabId>,
+    /// The group that something dragged is in if it is let go now.
+    pub joins: Option<GroupId>,
     /// The width of the bar, or of the list at the side, in logical pixels.
     pub width: f64,
     pub buttons: Buttons,
     /// Which they are and what they look like, if we draw them.
     pub controls: &'a Controls,
+    /// Whether this bar has the button for the settings. It is for the whole app, so of a title
+    /// bar and one for tabs it is in the first, beside the buttons of the window.
+    pub gear: bool,
     /// What others show there, with its width.
     pub more: (Vec<View<Area>>, f64),
     /// What `numbered` says.
@@ -154,12 +194,71 @@ fn line(width: f64, color: Rgba) -> Option<Border> {
     Some(Border { width, color })
 }
 
-/// The page with the active one, of tabs of which so many show at a time. Whole pages keep
-/// them in their places while one goes from tab to tab. The last one may be shorter: filled up
-/// with tabs of the one before, it would turn when one of those is clicked.
-fn page(count: usize, active: usize, most: usize) -> Range<usize> {
-    let first = active / most * most;
-    first..(first + most).min(count)
+impl GroupLook {
+    /// Finds out how wide it is in a bar.
+    pub fn measured(mut self, scale: f64, text: &mut Text) -> Self {
+        let parts = self.parts([0; 4], [0; 4]);
+        let gaps = BETWEEN * parts.len().saturating_sub(1) as f64;
+        let [least, most] = HEADER;
+        self.width = (parts.iter().map(|p| ori_ui::width(p, scale, text)).sum::<f64>() + gaps + 2.0 * HEADER_ENDS).ceil().clamp(least, most);
+        self
+    }
+
+    /// Its name, or its colour where it has none, and what is folded away.
+    fn parts(&self, ink: Rgba, muted: Rgba) -> Vec<View<Area>> {
+        let mut parts = vec![if self.name.is_empty() { View::icon(Icon::Dot, 8.0, self.color) } else { View::text(self.name.clone(), 12.0, ink) }];
+        if self.hidden > 0 {
+            parts.push(View::text(self.hidden.to_string(), 11.0, muted).fixed());
+        }
+        parts
+    }
+
+    /// How it is while it takes in what is dragged: its colour is the ground. That tells it by
+    /// shape too, to who cannot tell the colours.
+    fn dress(&self, look: &Look) -> Option<Dress> {
+        let worn = Worn { back: Some(rgb(self.color)), ..Worn::default() };
+        (look.joins == Some(self.id)).then(|| Dress::new(look.colors, &worn, true, false))
+    }
+
+    fn row(&self, look: &Look) -> Vec<View<Area>> {
+        let dress = self.dress(look);
+        let c = dress.as_ref().map_or(look.colors, |d| &d.colors);
+        let lit = dress.is_some() || look.hover == Some(Area::Group(self.id));
+        let mut parts = self.parts(if lit { c.text_bright } else { c.text }, c.text_muted);
+        let name = parts.remove(0);
+        let name = match (self.name.is_empty(), &dress) {
+            // In its own colour nobody would see it there.
+            (true, Some(_)) => View::icon(Icon::Dot, 8.0, c.text_bright),
+            (true, None) => name,
+            (false, _) => name.length(Length::Share(1.0)),
+        };
+        parts.insert(0, if self.receives { receiving(name, c) } else { name });
+        if self.news {
+            parts.push(news(c, self.failed));
+        }
+        parts
+    }
+
+    fn fill(&self, look: &Look) -> Rgba {
+        let plain = if look.hover == Some(Area::Group(self.id)) { look.colors.hover } else { look.colors.surface };
+        self.dress(look).map_or(plain, |d| d.fill)
+    }
+
+    /// It stands beside its tabs, with the line that runs on along them towards the panes.
+    fn in_bar(&self, look: &Look, side: Side, width: f64) -> View<Area> {
+        let strip = line(LINE, self.color);
+        let ends = HEADER_ENDS;
+        let (borders, padding) = if side == Side::Bottom { ([strip, None, None, None], [0.0, ends, LINE, ends]) } else { ([None, None, strip, None], [LINE, ends, 0.0, ends]) };
+        View::row(self.row(look)).gap(BETWEEN).id(Area::Group(self.id)).fill(self.fill(look)).padding(padding).borders(borders).length(Length::Fixed(width))
+    }
+
+    /// It stands above its tabs, with the sign of whether they show.
+    fn in_list(&self, look: &Look) -> View<Area> {
+        let ink = self.dress(look).map_or(look.colors.text_muted, |d| d.colors.text_muted);
+        let sign = View::icon(if self.folded { Icon::Plus } else { Icon::Minus }, 9.0, ink);
+        let row = std::iter::once(sign).chain(self.row(look)).collect();
+        View::row(row).gap(BETWEEN).id(Area::Group(self.id)).fill(self.fill(look)).padding([0.0, 9.0, 0.0, 12.0]).borders([None, None, None, line(LINE, self.color)])
+    }
 }
 
 /// The digit of the key that leads to the tab at this place. The last digit is for the last tab,
@@ -168,22 +267,28 @@ pub fn digit(count: usize, index: usize) -> Option<usize> {
     if index < 8 { Some(index + 1) } else { (index + 1 == count).then_some(9) }
 }
 
-/// The place that a dragged tab gets on the page after the one that shows, or before it: the
-/// last there. Once the pointer moves on into the bar the tab is under it.
-pub fn turned(count: usize, shown: &Range<usize>, onwards: bool) -> usize {
-    if onwards { (shown.end + shown.len()).min(count) - 1 } else { shown.start.saturating_sub(1) }
+/// The part of the tabs there is room for, always with the active one, how wide each is, and
+/// how much of its width a header gets.
+fn fitting(groups: &[GroupLook], count: usize, active: usize, group: impl Fn(usize) -> Option<GroupId>, room: f64) -> (Range<usize>, f64, f64) {
+    let fits = |room: f64| paged(groups, count, active, &group, |h| h.width, (room, SMALLEST_TAB));
+    let (all, most) = fits(room);
+    let (range, most, room) = if all.len() < count {
+        let room = room - COUNT;
+        let (range, most) = fits(room);
+        (range, most, room)
+    } else {
+        (all, most, room)
+    };
+    let wanted: f64 = on_page(groups, group(range.start), count, &range).map(|h| h.width).sum();
+    let given = wanted.min((room - range.len() as f64 * SMALLEST_TAB).max(0.0));
+    (range, ((room - given) / most as f64).floor().clamp(0.0, TAB), if wanted > 0.0 { given / wanted } else { 1.0 })
 }
 
-/// The part of the tabs there is room for, always with the active one, and how wide each is.
-fn fitting(count: usize, active: usize, room: f64) -> (Range<usize>, f64) {
-    let fits = |room: f64| ((room / SMALLEST_TAB) as usize).clamp(1, count.max(1));
-    let room = if fits(room) < count { room - COUNT } else { room };
-    let most = fits(room);
-    (page(count, active, most), (room / most as f64).floor().clamp(0.0, TAB))
-}
-
-/// How many tabs are not in sight, with the mark of news if one of them has some.
-fn others(look: &Look, tabs: &[TabLook], shown: &Range<usize>, side: Side) -> Option<View<Area>> {
+/// How many tabs are not in sight, with the mark of news if one of them has some. What is
+/// folded away is not counted: its header does that, and tells of it unless that is out of
+/// sight too.
+fn others(look: &Look, tabs: &[TabLook], shown: &Range<usize>, on: &[&GroupLook], side: Side) -> Option<View<Area>> {
+    let away = || look.groups.iter().filter(|g| !on.iter().any(|o| o.id == g.id));
     let hidden = || tabs[..shown.start].iter().chain(&tabs[shown.end..]);
     let count = hidden().count();
     let ink = if look.hover == Some(Area::Button("tab.list")) { look.colors.text } else { look.colors.text_muted };
@@ -195,9 +300,10 @@ fn others(look: &Look, tabs: &[TabLook], shown: &Range<usize>, side: Side) -> Op
         Side::Left | Side::Right => (number, [0.0, 9.0, 0.0, 14.0]),
     };
     // Without it, it would seem that only the tabs in sight get what is typed.
-    let mut row = vec![if hidden().any(|t| t.receives) { receiving(number, look.colors) } else { number }];
-    if hidden().any(|t| t.news) {
-        row.push(news(look.colors, hidden().any(|t| t.news && t.failed)));
+    let receives = hidden().any(|t| t.receives) || away().any(|g| g.receives);
+    let mut row = vec![if receives { receiving(number, look.colors) } else { number }];
+    if hidden().any(|t| t.news) || away().any(|g| g.news) {
+        row.push(news(look.colors, hidden().any(|t| t.news && t.failed) || away().any(|g| g.news && g.failed)));
     }
     (count > 0).then(|| button(look, "tab.list", View::row(row).padding(padding), COUNT, look.colors.hover))
 }
@@ -221,16 +327,26 @@ fn button(look: &Look, command: &'static str, body: View<Area>, width: f64, hove
 }
 
 fn icon(look: &Look, command: &'static str, icon: Icon, width: f64) -> View<Area> {
-    let c = look.colors;
-    let ink = if look.hover == Some(Area::Button(command)) { c.text } else { c.text_muted };
-    button(look, command, View::icon(icon, 11.0, ink), width, c.hover)
+    button(look, command, View::icon(icon, 11.0, ink(look, command)), width, look.colors.hover)
 }
 
+fn ink(look: &Look, command: &'static str) -> Rgba {
+    if look.hover == Some(Area::Button(command)) { look.colors.text } else { look.colors.text_muted }
+}
+
+const SETTINGS: &str = "settings.open";
+
 /// What the bar offers beside the tabs.
-const OFFERS: [(&str, Icon); 3] = [("tab.new", Icon::Plus), ("pane.split", Icon::Split), ("settings.open", Icon::Adjust)];
+const OFFERS: [(&str, Icon); 2] = [("tab.new", Icon::Plus), ("pane.split", Icon::Split)];
 
 fn offers(look: &Look, width: f64) -> impl Iterator<Item = View<Area>> {
     OFFERS.into_iter().map(move |(command, drawing)| icon(look, command, drawing, width))
+}
+
+/// The settings, if this is the bar for them.
+fn gear(look: &Look, width: f64) -> Option<View<Area>> {
+    let sketch = |tint| Sketch { drawing: buttons::gear(), side: buttons::GEAR, tint: Some(tint) };
+    look.gear.then(|| button(look, SETTINGS, View::sketches(vec![sketch(ink(look, SETTINGS))]), width, look.colors.hover))
 }
 
 /// The buttons at the left end and at the right end, if we draw them, with their widths.
@@ -316,23 +432,38 @@ pub fn title(look: &Look, name: &str) -> View<Area> {
         row.push(View::row(look.more.0.clone()).gap(GAP).padding([0.0, GAP / 2.0, 0.0, GAP / 2.0]));
     }
     let [(before, _), (after, _)] = controls(look);
-    let row = before.into_iter().chain(row).chain(after).collect();
+    let row = before.into_iter().chain(row).chain(gear(look, ACTION)).chain(after).collect();
     View::row(row).id(Area::Bar).fill(c.surface).padding([0.0, right, 0.0, left]).borders([None, None, line(LINE, c.border), None])
+}
+
+fn group_of(tabs: &[TabLook]) -> impl Fn(usize) -> Option<GroupId> {
+    |place| tabs.get(place)?.group.map(|g| g.0)
 }
 
 /// The tabs one below the other, for the left or right side, as many as this height has
 /// room for, and always the active one.
 pub fn list(look: &Look, tabs: &[TabLook], height: f64, side: Side) -> View<Area> {
     let c = look.colors;
-    let most = (((height - ACTION) / LISTED) as usize).max(1);
+    let most = ((height - ACTION) / LISTED).floor().max(1.0);
+    let (active, group) = (tabs.iter().position(|t| t.active).unwrap_or(0), group_of(tabs));
+    let fits = |rows: f64| paged(look.groups, tabs.len(), active, &group, |_| 1.0, (rows, 1.0)).0;
+    let shown = fits(most);
     // The count of the others is a row as well.
-    let most = if most < tabs.len() { (most - 1).max(1) } else { most };
-    let shown = page(tabs.len(), tabs.iter().position(|t| t.active).unwrap_or(0), most);
+    let shown = if shown.len() < tabs.len() { fits(most - 1.0) } else { shown };
     let numbers = tabs[shown.clone()].iter().any(|t| t.number.is_some());
-    let mut rows: Vec<_> = tabs[shown.clone()].iter().map(|t| tab(look, t, side, look.width, numbers).length(Length::Fixed(LISTED))).collect();
-    rows.extend(others(look, tabs, &shown, side).map(|view| view.length(Length::Fixed(LISTED))));
+    let on: Vec<_> = on_page(look.groups, group(shown.start), tabs.len(), &shown).collect();
+    let listed = |place: usize| {
+        let one = &tabs[place];
+        let Some((_, color)) = one.group else { return tab(look, one, side, look.width, numbers).length(Length::Fixed(LISTED)) };
+        // It stands in a little, and the line of its group runs along it.
+        let before = View::empty().length(Length::Fixed(INDENT)).borders([None, None, None, line(LINE, color)]);
+        View::row(vec![before, tab(look, one, side, look.width - INDENT, numbers).length(Length::Share(1.0))]).id(Area::Tab(one.id)).fill(c.surface).length(Length::Fixed(LISTED))
+    };
+    let mut rows = woven(&on, &shown, |h| h.in_list(look).length(Length::Fixed(LISTED)), listed);
+    rows.extend(others(look, tabs, &shown, &on, side).map(|view| view.length(Length::Fixed(LISTED))));
     // The narrowest list has no room for whole buttons.
-    let mut under: Vec<_> = offers(look, (look.width / OFFERS.len() as f64).floor().min(ACTION)).collect();
+    let width = (look.width / (OFFERS.len() + look.gear as usize) as f64).floor().min(ACTION);
+    let mut under: Vec<_> = offers(look, width).chain(gear(look, width)).collect();
     if !look.more.0.is_empty() {
         under.push(View::row(look.more.0.clone()).gap(GAP).padding([0.0, GAP / 2.0, 0.0, GAP / 2.0]));
     }
@@ -350,35 +481,52 @@ pub fn bar(look: &Look, tabs: &[TabLook], side: Side) -> View<Area> {
     };
     let [(before, wide), (after, broad)] = controls(look);
     let taken = wide + broad;
-    let room = look.width - OFFERS.len() as f64 * ACTION - taken - left - right - look.more.1;
-    let (range, width) = fitting(tabs.len(), tabs.iter().position(|t| t.active).unwrap_or(0), room);
+    let room = look.width - (OFFERS.len() + look.gear as usize) as f64 * ACTION - taken - left - right - look.more.1;
+    let group = group_of(tabs);
+    let (range, width, much) = fitting(look.groups, tabs.len(), tabs.iter().position(|t| t.active).unwrap_or(0), &group, room);
     let edge = line(LINE, c.border);
     let under = if side == Side::Bottom { [edge, None, None, None] } else { [None, None, edge, None] };
     let free = |width| (width > 0.0).then(|| View::empty().length(Length::Fixed(width)).borders(under));
     let mut row: Vec<_> = free(left).into_iter().chain(before.into_iter().map(|b| b.borders(under))).collect();
     let numbers = tabs[range.clone()].iter().any(|t| t.number.is_some());
-    row.extend(tabs[range.clone()].iter().map(|t| tab(look, t, side, width, numbers).length(Length::Fixed(width))));
-    row.extend(others(look, tabs, &range, side).map(|view| view.borders(under)));
+    let on: Vec<_> = on_page(look.groups, group(range.start), tabs.len(), &range).collect();
+    let one = |place: usize| tab(look, &tabs[place], side, width, numbers).length(Length::Fixed(width));
+    row.extend(woven(&on, &range, |h| h.in_bar(look, side, (h.width * much).floor()), one));
+    row.extend(others(look, tabs, &range, &on, side).map(|view| view.borders(under)));
     row.extend(offers(look, ACTION).map(|b| b.borders(under)));
     if !look.more.0.is_empty() {
         row.push(View::row(look.more.0.clone()).gap(GAP).padding([0.0, GAP / 2.0, 0.0, GAP / 2.0]).borders(under));
     }
     row.push(View::empty().length(Length::Share(1.0)).borders(under));
-    row.extend(after.into_iter().map(|b| b.borders(under)));
+    row.extend(gear(look, ACTION).into_iter().chain(after).map(|b| b.borders(under)));
     row.extend(free(right));
     View::row(row).id(Area::Bar).fill(c.surface).length(Length::Fixed(BAR))
 }
 
+/// Whether the pointer is on a tab.
+pub fn is_on(hover: Option<Area>, tab: TabId) -> bool {
+    matches!(hover, Some(Area::Tab(id) | Area::CloseTab(id)) if id == tab)
+}
+
+/// The sign of a chosen tab. A filled block is seen without telling colours apart, and nothing
+/// else in a bar is one. The check mark says that it is no cursor and no letter that is missing.
+fn check(tab: &TabLook) -> View<Area> {
+    static MADE: LazyLock<Arc<Drawing>> = LazyLock::new(|| {
+        let svg = r##"<svg viewBox="0 0 9 9"><path fill="none" stroke="#000" stroke-width="1.5" d="M1.5 4.5l2 2l4-4"/></svg>"##;
+        Arc::new(Drawing::parse(svg).expect("it is one of those that are read"))
+    });
+    let sketch = Sketch { drawing: MADE.clone(), side: CHECK, tint: Some(tab.dress.fill) };
+    // As wide as any mark that may stand there otherwise: the blanks have a width, but no height.
+    let wide = View::text("  ", 11.0, tab.dress.fill).fixed().length(Length::Fixed(0.0));
+    let block = View::column(vec![wide, View::sketches(vec![sketch]).length(Length::Share(1.0))]).fill(tab.dress.colors.text);
+    View::row(vec![block]).padding([BLOCK, 0.0, BLOCK, 0.0])
+}
+
 /// One tab. `numbers` says whether one of those in sight has a number.
 fn tab(look: &Look, tab: &TabLook, side: Side, width: f64, numbers: bool) -> View<Area> {
-    let c = look.colors;
-    let hovered = matches!(look.hover, Some(Area::Tab(id) | Area::CloseTab(id)) if id == tab.id);
-    let (fill, ink) = match (tab.active, hovered) {
-        (true, _) => (c.base, c.text_bright),
-        (false, true) => (c.hover, c.text),
-        (false, false) => (c.surface, c.text_muted),
-    };
-    let title = View::text(tab.title.clone(), 12.0, ink).ending(tab.title.starts_with(['/', '~'])).length(Length::Share(1.0));
+    let c = &tab.dress.colors;
+    let hovered = is_on(look.hover, tab.id);
+    let title = View::text(tab.title.clone(), 12.0, tab.dress.title).ending(tab.title.starts_with(['/', '~'])).length(Length::Share(1.0));
     let mut row = vec![if tab.receives { receiving(title, c) } else { title }];
     // The name is what tells tabs apart, so the mark goes first where room is short.
     // All that may stand there is equally wide, blanks too, so that names stand in line.
@@ -389,7 +537,12 @@ fn tab(look: &Look, tab: &TabLook, side: Side, width: f64, numbers: bool) -> Vie
         None if counted && numbers => Some("  ".into()),
         _ => None,
     };
-    if let Some(mark) = mark {
+    // Without a mark its sign stands in what is free before the name, which neither moves then nor
+    // loses a letter.
+    let tucked = tab.chosen && mark.is_none();
+    if tab.chosen && !tucked {
+        row.insert(0, check(tab));
+    } else if let Some(mark) = mark {
         row.insert(0, View::text(mark, 11.0, if tab.receives { c.danger } else if tab.active { c.accent } else { c.text_muted }).fixed());
     }
     if let Some(Progress { state, percent }) = tab.progress {
@@ -419,18 +572,29 @@ fn tab(look: &Look, tab: &TabLook, side: Side, width: f64, numbers: bool) -> Vie
         let room = if width >= ROOMY { TO_CLOSE } else { 16.0 };
         row.push(cross.id(Area::CloseTab(tab.id)).length(Length::Fixed(room)));
     }
-    let (lit, edge) = (line(LINE, c.accent).filter(|_| tab.active), line(LINE, c.border).filter(|_| !tab.active));
+    // Towards the panes the line of a group runs along its tabs.
+    // One with a frame has no other line: it would stick out where that is shorter than the tab.
+    let (lit, edge) = (line(LINE, c.accent).filter(|_| tab.active && look.held != Some(tab.id)),line(LINE, tab.group.map_or(c.border, |g| g.1)).filter(|_| !tab.active));
     // The lines come out of the padding, so the text stays where it is.
     let gap = |line: Option<Border>| if line.is_some() { 0.0 } else { LINE };
-    let view = View::row(row).id(Area::Tab(tab.id)).fill(fill).gap(BETWEEN);
     // A stripe where no other line is, so that the active one stays as plain as ever.
-    let stripe = tab.color.and_then(|color| line(STRIPE, opaque(color)));
+    let stripe = tab.dress.stripe.and_then(|color| line(STRIPE, color));
     let room = if stripe.is_some() { STRIPE } else { 0.0 };
-    let across = |top, bottom| ([gap(top), 9.0, gap(bottom), 14.0 - room], [top, line(1.0, c.border), bottom, stripe]);
+    let start = if matches!(side, Side::Top | Side::Bottom) { START - room } else { LISTED_START };
+    let (row, before) = if tucked {
+        let free = |share| View::empty().length(Length::Share(share));
+        // As wide as what it stands in. Beside a stripe that leaves one pixel, before the name.
+        let sign = View::row(vec![free(1.0), check(tab).length(Length::Fixed(CHECK)), free(2.0)]).length(Length::Fixed(start));
+        (vec![sign, View::row(row).gap(BETWEEN).length(Length::Share(1.0))], 0.0)
+    } else {
+        (row, start)
+    };
+    let view = View::row(row).id(Area::Tab(tab.id)).fill(tab.dress.fill).gap(if tucked { 0.0 } else { BETWEEN });
+    let across = |top, bottom| ([gap(top), 9.0, gap(bottom), before], [top, line(1.0, c.border), bottom, stripe]);
     let (padding, borders) = match side {
         Side::Top => across(lit, edge),
         Side::Bottom => across(edge, lit),
-        Side::Left | Side::Right => ([0.0, 9.0 - room, 0.0, 12.0 + gap(lit)], [None, stripe, None, lit]),
+        Side::Left | Side::Right => ([0.0, 9.0 - room, 0.0, before + gap(lit)], [None, stripe, None, lit]),
     };
     view.padding(padding).borders(borders)
 }
@@ -602,6 +766,7 @@ pub const CARD: f64 = 52.0;
 
 #[cfg(test)]
 mod tests {
+    use super::groups::page;
     use super::*;
     use crate::theme::Theme;
     use ori_render::quad::Rect;
@@ -610,6 +775,10 @@ mod tests {
 
     #[test]
     fn the_active_tab_always_has_a_place_in_the_bar() {
+        let fitting = |count, active, room| {
+            let (range, width, _) = fitting(&[], count, active, |_| None, room);
+            (range, width)
+        };
         assert_eq!(fitting(2, 0, 700.0), (0..2, 200.0));
         assert_eq!(fitting(5, 4, 700.0), (0..5, 140.0));
         // The count of the others has its room beside them.
@@ -623,39 +792,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_dragged_tab_comes_to_every_page_and_back() {
-        for (count, most) in [(40, 11), (40, 3), (12, 11), (22, 11), (3, 1)] {
-            let (mut shown, mut seen) = (page(count, 0, most), vec![0]);
-            while shown.end < count {
-                let to = turned(count, &shown, true);
-                shown = page(count, to, most);
-                assert_eq!(to, shown.end - 1);
-                seen.push(shown.start);
-            }
-            assert_eq!(seen.len(), count.div_ceil(most));
-            while shown.start > 0 {
-                let to = turned(count, &shown, false);
-                shown = page(count, to, most);
-                assert_eq!((to, shown.len()), (shown.end - 1, most));
-                seen.pop();
-            }
-            assert_eq!(seen, [0], "as many back as onwards");
-        }
+    fn plain(id: u64, title: &str, active: bool) -> TabLook {
+        let dress = Dress::new(&Theme::built_in().chrome, &Worn::default(), active, false);
+        TabLook { id: TabId(id), title: title.into(), active, chosen: false, news: false, failed: false, progress: None, dress, zoomed: false, flags: vec![], receives: false, number: None, group: None }
     }
 
     fn looks(count: usize, active: usize) -> Vec<TabLook> {
-        let one = |id| TabLook { id: TabId(id as u64), title: "a name".into(), active: id == active, news: false, failed: false, progress: None, color: None, zoomed: false, flags: vec![], receives: false, number: None };
+        let one = |id| plain(id as u64, "a name", id == active);
         (0..count).map(one).collect()
     }
 
     fn painted(tabs: &[TabLook], side: Side, width: i32, height: i32) -> Painted<Area> {
+        grouped(&[], tabs, side, width, height)
+    }
+
+    fn grouped(groups: &[GroupLook], tabs: &[TabLook], side: Side, width: i32, height: i32) -> Painted<Area> {
+        scaled(groups, tabs, side, (width, height), 1.0)
+    }
+
+    fn scaled(groups: &[GroupLook], tabs: &[TabLook], side: Side, (width, height): (i32, i32), scale: f64) -> Painted<Area> {
         let (theme, controls) = (Theme::built_in(), Controls::default());
         let mut text = Text::new(TextOptions::default(), 2048);
-        let look = Look { colors: &theme.chrome, hover: None, width: width as f64, buttons: Buttons::Ours { maximized: false }, controls: &controls, more: (vec![], 0.0), numbered: numbered(1.0, &mut text) };
+        let look = Look { groups, colors: &theme.chrome, hover: None, held: None, joins: None, width: width as f64, buttons: Buttons::Ours { maximized: false }, controls: &controls, gear: true, more: (vec![], 0.0), numbered:numbered(scale, &mut text) };
         let view = if matches!(side, Side::Left | Side::Right) { list(&look, tabs, height as f64, side) } else { bar(&look, tabs, side) };
         let mut out = Painted::default();
-        paint(&view, Rect { x: 0, y: 0, width, height }, theme.chrome.base, 1.0, &mut text, &mut out);
+        let [width, height] = [width, height].map(|length| (length as f64 * scale).round() as i32);
+        paint(&view, Rect { x: 0, y: 0, width, height }, theme.chrome.base, scale, &mut text, &mut out);
         out
     }
 
@@ -763,7 +925,6 @@ mod tests {
 
     #[test]
     fn a_button_of_the_desktop_is_never_lost_on_our_bar() {
-        use ori_render::ori_font::Drawing;
         let c = &Theme::built_in().chrome;
         let layer = |colors: [&str; 2], ink| {
             let [a, b] = colors.map(|c| format!("<path fill=\"{c}\" d=\"M0 0h9v9z\"/>"));
@@ -779,8 +940,8 @@ mod tests {
     fn a_tab_shows_the_colour_that_its_program_gave_it() {
         let (theme, controls) = (Theme::built_in(), Controls::default());
         let colors = &theme.chrome;
-        let look = Look { colors, hover: None, width: 600.0, buttons: Buttons::Native { left: 0.0, right: 0.0 }, controls: &controls, more: (vec![], 0.0), numbered: Default::default() };
-        let tabs = |color| [true, false].map(|active| TabLook { id: TabId(active as u64), title: "a".into(), active, news: false, failed: false, progress: None, color, zoomed: false, flags: vec![], receives: false, number: None });
+        let look = Look { groups: &[], colors, hover: None, held: None, joins: None, width: 600.0, buttons: Buttons::Native { left: 0.0, right: 0.0 }, controls: &controls, gear: true, more: (vec![], 0.0), numbered:Default::default() };
+        let tabs = |stripe| [true, false].map(|active| TabLook { dress: Dress::new(colors, &Worn { stripe, ..Worn::default() }, active, false), ..plain(active as u64, "a", active) });
         let quads = |tabs: &[TabLook], side| {
             let mut out = Painted::default();
             let (view, height) = if side == Side::Left { (list(&look, tabs, 400.0, side), 400) } else { (bar(&look, tabs, side), 36) };
@@ -797,16 +958,155 @@ mod tests {
     }
 
     #[test]
+    fn a_ground_fills_its_tab_and_moves_nothing() {
+        let colors = Theme::built_in().chrome;
+        let progress = Some(Progress { state: ProgressState::Error, percent: 40 });
+        let of = |worn: Worn| [true, false].map(|active| TabLook { dress: Dress::new(&colors, &worn, active, false), news: true, zoomed: true, receives: true, progress, number: Some(1), ..plain(active as u64, "a name", active) });
+        let worn = Worn { stripe: None, back: Some([200, 40, 40]), text: Some([200, 40, 40]) };
+        for (side, width, height) in [(Side::Top, 920, 36), (Side::Bottom, 920, 36), (Side::Left, 200, 400), (Side::Right, 200, 400)] {
+            let (before, after) = (painted(&of(Worn::default()), side, width, height), painted(&of(worn), side, width, height));
+            let places = |out: &Painted<Area>| out.quads.iter().map(|q| (q.x, q.y, q.width, q.height)).collect::<Vec<_>>();
+            assert_eq!(places(&before), places(&after), "{side:?}");
+            for tab in of(worn) {
+                let letters: Vec<_> = within(&after, Area::Tab(tab.id)).filter(|q| q.under != q.color).collect();
+                assert!(!letters.is_empty() && letters.iter().all(|q| q.under == tab.dress.fill), "{side:?}: text is drawn for the ground it stands on");
+            }
+        }
+    }
+
+    #[test]
+    fn a_chosen_tab_has_a_block_that_no_other_has_and_nothing_moves_for_it() {
+        let colors = Theme::built_in().chrome;
+        let green = [9, 200, 9, 255];
+        let stripe = Some([40, 40, 200]);
+        for (back, stripe, group) in [(None, None, None), (Some([200, 40, 40]), None, None), (None, stripe, None), (None, None, Some((GroupId(9), green)))] {
+            // The active one, one more, and one that is not chosen, which looks as it did.
+            let of = |choice: bool, number: Option<usize>| [0, 1, 2].map(|id| {
+                let (active, chosen) = (id == 0, choice && id < 2);
+                let dress = Dress::new(&colors, &Worn { back, stripe, ..Worn::default() }, active, chosen);
+                TabLook { chosen, dress, group, number, ..plain(id, "a name", active) }
+            });
+            for (side, width, height) in [(Side::Top, 920, 36), (Side::Bottom, 920, 36), (Side::Left, 200, 400), (Side::Right, 200, 400), (Side::Left, 80, 400), (Side::Top, 520, 36)] {
+                for (number, scale) in [None, Some(4)].into_iter().flat_map(|number| [1.0, 1.25, 1.5, 2.0].map(|scale| (number, scale))) {
+                    let what = format!("{side:?} {width} {number:?} {back:?} {stripe:?} at {scale}");
+                    let tabs = of(true, number);
+                    let [before, after] = [&of(false, number), &tabs].map(|tabs| scaled(&[], tabs, side, (width, height), scale));
+                    let least = |length: f64| (length * scale) as u16;
+                    let blocks = tabs.each_ref().map(|tab| within(&after, Area::Tab(tab.id)).filter(|q| q.color == tab.dress.colors.text && q.width >= least(CHECK) && q.height >= least(16.0)).collect::<Vec<_>>());
+                    assert_eq!(blocks.each_ref().map(Vec::len), [1, 1, 0], "{what}");
+                    let in_block = |q: &&ori_render::quad::Quad| blocks.iter().flatten().any(|b| (b.x..b.x + b.width as i16).contains(&q.x) && (b.y..b.y + b.height as i16).contains(&q.y));
+                    let checks: Vec<_> = after.quads.iter().filter(|q| in_block(q) && q.under != q.color && blocks.iter().flatten().any(|b| b.color == q.under)).map(|q| (q.width, q.height)).collect();
+                    let whole = (CHECK * scale).round() as u16;
+                    assert_eq!(checks, [(whole, whole); 2], "{what}: each has its check mark, and all of it");
+                    let line = least(2.0).max(2);
+                    let lines = |out: &Painted<Area>| out.quads.iter().filter(|q| q.color == tabs[0].dress.colors.accent && (q.width.abs_diff(line) <= 1 || q.height.abs_diff(line) <= 1) && q.width.max(q.height) >= least(20.0)).count();
+                    assert_eq!((lines(&before), lines(&after)), (1, 1), "{what}: only the active one has its line");
+                    // The mark before the name made room for the sign. All else is where it was.
+                    let places = |out: &Painted<Area>| out.quads.iter().filter(|q| !in_block(q)).map(|q| (q.x, q.y, q.width, q.height)).collect::<Vec<_>>();
+                    assert_eq!(places(&before), places(&after), "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chosen_tab_can_be_read_in_every_theme() {
+        for name in crate::theme::built_in_names() {
+            let theme = Theme::from(&crate::theme::built_in(name).unwrap());
+            let backs = crate::theme::TAB_COLORS.map(|c| theme.of_tab(c.0));
+            for back in backs.into_iter().chain([None, Some([119, 119, 119])]) {
+                for active in [true, false] {
+                    let dress = Dress::new(&theme.chrome, &Worn { back, ..Worn::default() }, active, true);
+                    for ink in [dress.title, dress.colors.text] {
+                        let contrast = ori_vt::palette::contrast(rgb(ink), rgb(dress.fill));
+                        assert!(contrast >= ori_theme::READABLE, "{name}, {back:?}, active {active}: {contrast}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_has_a_header_and_a_line_along_its_tabs_at_every_side() {
+        let color = [9, 200, 9, 255];
+        let group = |name: &str, hidden, news| {
+            let look = GroupLook { id: GroupId(9), name: name.into(), color, before: 1, folded: hidden > 0, hidden, news, failed: false, receives: false, width: 0.0 };
+            [look.measured(1.0, &mut Text::new(TextOptions::default(), 2048))]
+        };
+        // The first is outside, the second inside, and the third as well and the active one.
+        let mut tabs = looks(3, 2);
+        tabs[1].group = Some((GroupId(9), color));
+        tabs[2].group = Some((GroupId(9), color));
+        for (side, width, height) in [(Side::Top, 920, 36), (Side::Bottom, 920, 36), (Side::Left, 200, 400), (Side::Right, 200, 400)] {
+            let out = grouped(&group("work", 0, false), &tabs, side, width, height);
+            let place = |area| out.areas.iter().find(|a| a.0 == area).map(|a| if matches!(side, Side::Top | Side::Bottom) { a.1.x } else { a.1.y }).unwrap();
+            let order = [Area::Tab(TabId(0)), Area::Group(GroupId(9)), Area::Tab(TabId(1)), Area::Tab(TabId(2))].map(place);
+            assert!(order.is_sorted_by(|a, b| a < b), "{side:?}: {order:?}");
+            let lined = |area| within(&out, area).any(|q| q.color == color);
+            assert_eq!([lined(Area::Tab(TabId(0))), lined(Area::Group(GroupId(9))), lined(Area::Tab(TabId(1)))], [false, true, true], "{side:?}");
+            // One without a name can still be seen and clicked.
+            let bare = grouped(&group("", 0, false), &tabs, side, width, height);
+            let r = bare.areas.iter().find(|a| a.0 == Area::Group(GroupId(9))).unwrap().1;
+            assert!(r.width >= 24 && r.height >= 24, "{side:?}: {r:?}");
+        }
+        // Folded, it says how many there are, and that one of them has news.
+        let accent = Theme::built_in().chrome.accent;
+        let out = grouped(&group("work", 12, true), &looks(1, 0), Side::Top, 920, 36);
+        assert_eq!(within(&out, Area::Group(GroupId(9))).filter(|q| q.color == accent).count(), 1);
+        assert!(group("work", 12, false)[0].width > group("work", 0, false)[0].width);
+    }
+
+    #[test]
+    fn a_header_that_takes_something_in_is_filled_and_can_be_read() {
+        let controls = Controls::default();
+        let themes: Vec<_> = crate::theme::built_in_names().map(|name| (name, Theme::from(&crate::theme::built_in(name).unwrap()))).collect();
+        let cases = themes.iter().flat_map(|(of, theme)| {
+            let named = crate::theme::TAB_COLORS.map(|c| theme.of_tab(c.0).unwrap());
+            let colors = named.into_iter().chain([[9, 200, 9], [240, 240, 90], [119, 119, 119]]).map(ori_render::quad::opaque);
+            colors.chain([theme.chrome.border_strong]).flat_map(move |color| ["work", ""].map(|name| (*of, theme, color, name)))
+        });
+        for (of, theme, color, name) in cases {
+            let header = GroupLook { id: GroupId(9), name: name.into(), color, before: 0, folded: true, hidden: 3, news: true, failed: false, receives: true, width: 80.0 };
+            let look = Look { groups: &[], colors: &theme.chrome, hover: Some(Area::Group(GroupId(9))), held: None, joins: Some(GroupId(9)), width: 200.0, buttons: Buttons::Native { left: 0.0, right: 0.0 }, controls: &controls, gear: true, more: (vec![], 0.0), numbered:Default::default() };
+            for view in [header.in_bar(&look, Side::Top, 80.0), header.in_bar(&look, Side::Bottom, 80.0), header.in_list(&look)] {
+                let mut out = Painted::default();
+                paint(&view, Rect { x: 0, y: 0, width: 80, height: 30 }, theme.chrome.surface, 1.0, &mut Text::new(TextOptions::default(), 2048), &mut out);
+                assert_eq!(out.quads[0].color, color, "all of it has the colour");
+                let inks: Vec<_> = out.quads.iter().filter(|q| q.color != color).collect();
+                assert!(!inks.is_empty() && inks.iter().all(|q| ori_vt::palette::contrast(rgb(q.color), rgb(color)) >= ori_theme::READABLE), "{of}, {name:?} on {color:?}: {inks:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn headers_leave_tabs_their_room_and_all_stay_within_the_bar() {
+        let header = |id: u64, before| GroupLook { id: GroupId(id), name: "a long name".into(), color: [9, 9, 9, 255], before, folded: true, hidden: 3, news: id == 7, failed: false, receives: false, width: 110.0 };
+        for (count, width) in [(3, 920.0), (30, 920.0), (30, 300.0), (1, 60.0)] {
+            let headers: Vec<_> = (0..8).map(|id| header(id, id as usize % (count + 1))).collect();
+            let mut headers = headers;
+            headers.sort_by_key(|h| h.before);
+            for active in 0..count {
+                let (range, tab, much) = fitting(&headers, count, active, |_| None, width);
+                assert!(range.contains(&active));
+                let heads: f64 = on_page(&headers, None, count, &range).map(|h| (h.width * much).floor()).sum();
+                assert!(heads + tab * range.len() as f64 <= width.max(SMALLEST_TAB), "{count} tabs in {width}: {heads} and {tab} for {range:?}");
+            }
+        }
+    }
+
+    #[test]
     fn every_part_of_the_bar_can_be_reached_with_the_pointer() {
         let (theme, controls) = (Theme::built_in(), Controls::default());
-        let tab = |id, active| TabLook { id: TabId(id), title: "a title that is far too long".into(), active, news: true, failed: false, progress: None, color: None, zoomed: true, flags: vec![], receives: false, number: None };
-        let look = Look { colors: &theme.chrome, hover: None, width: 920.0, buttons: Buttons::Ours { maximized: false }, controls: &controls, more: (vec![], 0.0), numbered: Default::default() };
+        let tab = |id, active| TabLook { news: true, zoomed: true, ..plain(id, "a title that is far too long", active) };
+        let look = Look { groups: &[], colors: &theme.chrome, hover: None, held: None, joins: None, width: 920.0, buttons: Buttons::Ours { maximized: false }, controls: &controls, gear: true, more: (vec![], 0.0), numbered:Default::default() };
         let mut out = Painted::default();
         let area = Rect { x: 0, y: 0, width: 1380, height: 54 };
         paint(&bar(&look, &[tab(1, true), tab(2, false)], Side::Top), area, theme.chrome.base, 1.5, &mut Text::new(TextOptions::default(), 2048), &mut out);
         let at = |x| out.at(x, 30).copied();
         assert_eq!([at(10), at(270), at(310), at(570)], [Area::Tab(TabId(1)), Area::CloseTab(TabId(1)), Area::Tab(TabId(2)), Area::CloseTab(TabId(2))].map(Some));
-        assert_eq!([at(620), at(680), at(730), at(900), at(1379)], [Area::Button("tab.new"), Area::Button("pane.split"), Area::Button("settings.open"), Area::Bar, Area::Button("window.close")].map(Some));
+        assert_eq!([at(620), at(680), at(730), at(900), at(1379)], [Area::Button("tab.new"), Area::Button("pane.split"), Area::Bar, Area::Bar, Area::Button("window.close")].map(Some));
+        // The settings are beside the buttons of the window, of which each is 69 pixels wide here.
+        assert_eq!([at(1118), at(1120), at(1172), at(1174)], [Area::Bar, Area::Button("settings.open"), Area::Button("settings.open"), Area::Button("window.minimize")].map(Some));
 
         // A desktop may have them at the left, and not all three.
         let controls = Controls { order: crate::buttons::Order::parse("close:minimize"), faces: None };
@@ -822,11 +1122,20 @@ mod tests {
         paint(&bar(&look, &[tab(1, true)], Side::Top), area, theme.chrome.base, 1.5, &mut Text::new(TextOptions::default(), 2048), &mut out);
         let at = |x| out.at(x, 30).copied();
         assert_eq!([at(10), at(119), at(121), at(1379)], [Area::Bar, Area::Bar, Area::Tab(TabId(1)), Area::Bar].map(Some));
+        assert_eq!([at(1264), at(1267), at(1318), at(1321)], [Area::Bar, Area::Button("settings.open"), Area::Button("settings.open"), Area::Bar].map(Some));
+
+        // A title bar has them at the same place, and then the bar for the tabs has none.
+        let mut out = Painted::default();
+        paint(&title(&look, "a name"), area, theme.chrome.base, 1.5, &mut Text::new(TextOptions::default(), 2048), &mut out);
+        assert_eq!([1264, 1267, 1318, 1321].map(|x| out.at(x, 30).copied()), [Area::Bar, Area::Button("settings.open"), Area::Button("settings.open"), Area::Bar].map(Some));
+        let mut out = Painted::default();
+        paint(&bar(&Look { gear: false, more: (vec![], 0.0), ..look }, &[tab(1, true)], Side::Bottom), area, theme.chrome.base, 1.5, &mut Text::new(TextOptions::default(), 2048), &mut out);
+        assert!(!out.areas.iter().any(|a| a.0 == Area::Button("settings.open")));
 
         // The narrowest list has all of them too, one beside the other.
         let mut out = Painted::default();
         let narrow = Look { width: 80.0, more: (vec![], 0.0), ..look };
         paint(&list(&narrow, &[tab(1, true)], 400.0, Side::Left), Rect { x: 0, y: 0, width: 80, height: 400 }, theme.chrome.base, 1.0, &mut Text::new(TextOptions::default(), 2048), &mut out);
-        assert_eq!([5, 31, 57].map(|x| out.at(x, 45).copied()), OFFERS.map(|o| Some(Area::Button(o.0))));
+        assert_eq!([5, 31, 57].map(|x| out.at(x, 45).copied()), ["tab.new", "pane.split", "settings.open"].map(|name| Some(Area::Button(name))));
     }
 }

@@ -9,6 +9,8 @@ const LEFT_CTRL: u16 = 0x08;
 const SHIFT: u16 = 0x10;
 /// A key that the first keyboards did not have, such as an arrow that is not on the keypad.
 const ENHANCED: u16 = 0x100;
+/// The number and the place of Pause while Ctrl is held.
+const BREAK: (u16, u16) = (0x03, 0x46 | ENHANCED);
 
 /// What a US keyboard has at each place, in the order of the scan codes from the one given,
 /// with the numbers of the keys that are not their own characters.
@@ -104,7 +106,10 @@ pub fn key(event: &KeyEvent, out: &mut Vec<u8>) {
                 Named::Backspace => "\x08",
                 _ => "",
             };
-            (named(key), typed.to_string())
+            // Windows has a number of its own for this, and only that one is the break to a console.
+            // Sent as Pause it would halt the output, and the next key would be lost on going on.
+            let found = if key == Named::Pause && ctrl { Some(BREAK) } else { named(key) };
+            (found, typed.to_string())
         }
         Key::Char(c) | Key::Keypad(c) => {
             let on_pad = || PAD.iter().find(|k| k.0 == c).map(|k| (k.1, k.2));
@@ -178,5 +183,40 @@ mod tests {
         out.clear();
         key(&named(Named::MediaPlay, none), &mut out);
         assert!(out.is_empty());
+    }
+
+    #[track_caller]
+    fn pause_is(mods: Mods, kind: Kind, expected: &str) {
+        let mut out = Vec::new();
+        key(&KeyEvent { kind, ..KeyEvent::new(Key::Named(Named::Pause), mods) }, &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), format!("\x1b[{expected}_"));
+    }
+
+    #[test]
+    fn pause_alone_is_the_key_that_halts_the_output() {
+        pause_is(Mods::default(), Kind::Press, "19;69;0;1;0;1");
+        pause_is(Mods::default(), Kind::Release, "19;69;0;0;0;1");
+        pause_is(Mods::SHIFT, Kind::Press, "19;69;0;1;16;1");
+        pause_is(Mods::ALT, Kind::Press, "19;69;0;1;2;1");
+    }
+
+    #[test]
+    fn ctrl_makes_pause_the_break_key() {
+        pause_is(Mods::CTRL, Kind::Press, "3;70;0;1;264;1");
+    }
+
+    #[test]
+    fn the_break_key_comes_up_as_itself() {
+        pause_is(Mods::CTRL, Kind::Release, "3;70;0;0;264;1");
+    }
+
+    #[test]
+    fn shift_leaves_the_break_key_as_it_is() {
+        pause_is(Mods::CTRL.with(Mods::SHIFT), Kind::Press, "3;70;0;1;280;1");
+    }
+
+    #[test]
+    fn ctrl_and_alt_do_not_halt_the_output_either() {
+        pause_is(Mods::CTRL.with(Mods::ALT), Kind::Press, "3;70;0;1;266;1");
     }
 }

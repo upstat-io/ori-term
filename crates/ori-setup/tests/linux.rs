@@ -12,7 +12,7 @@ const SETUP: &str = env!("CARGO_BIN_EXE_ori-setup");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A part of the question that is asked once.
 const ASKED: &str = "default terminal?";
-const ENTRY: &str = "[Desktop Entry]\nName=Ori Term\nTryExec=ori-term\nExec=ori-term\n";
+const ENTRY: &str = "[Desktop Entry]\nName=Oriterm\nTryExec=ori-term\nExec=ori-term\n";
 
 /// Held while a program is written and while one is started: a process that another test begins
 /// at that moment has the open file too, and the system runs no file that is open for writing.
@@ -306,6 +306,28 @@ fn one_that_runs_keeps_its_files(home: &Home) {
     drop(runs);
     good(&home.run(&home.pack("f", &app("f")), &["--quiet"]));
     assert_eq!(home.versions(), 2);
+}
+
+#[test]
+fn an_update_says_that_open_windows_have_the_previous_version_and_only_then() {
+    let home = Home::new("windows open");
+    let says = |said: &str| said.contains("Close and reopen the app");
+    // The shell of the system runs what it is given as a file, or waits for lines of its own. So it
+    // has the words of the app and its place, and stays as long as its input is open.
+    let shell = fs::read("/bin/sh").unwrap();
+    let packed = home.pack("a", &app("a"));
+    assert!(!says(&typed(&home, &packed, "", "y\nn\n")), "nothing was there before");
+    let current = home.at(".local/lib/ori-term/current/ori-term");
+    fs::write(home.at("keep-shells"), "read line\n").unwrap();
+    for (words, open) in [(&["keep-shells"][..], false), (&["-s"], true), (&[], true)] {
+        write_program(&current, &shell);
+        let runs = Running(start(home.command(&current, words).current_dir(home.at("")).stdin(Stdio::piped()).stdout(Stdio::null())));
+        assert!(!says(&good(&home.run(&packed, &["--quiet"]))), "a script is told nothing new");
+        let said = typed(&home, &packed, "", "y\n");
+        assert_eq!(says(&said), open, "{words:?}: {said}");
+        drop(runs);
+        assert!(!says(&typed(&home, &packed, "", "y\n")), "it is closed");
+    }
 }
 
 #[test]

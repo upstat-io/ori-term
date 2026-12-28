@@ -73,9 +73,11 @@ struct Place(PathBuf);
 
 impl Place {
     fn new(name: &str) -> Self {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../.local/test/d{}-{name}", std::process::id()));
-        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
-        Self(folder.parent().unwrap().canonicalize().unwrap().join(folder.file_name().unwrap()))
+        // Not by its real path, which can be longer, and that of a socket has to be short.
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+        let all = checkout.join(".local/test");
+        std::fs::create_dir_all(&all).unwrap();
+        Self(all.join(format!("d{}-{name}", std::process::id())))
     }
 
     fn socket(&self) -> PathBuf {
@@ -132,7 +134,7 @@ fn start(host: &dyn Host, spec: &Spec) -> (Box<dyn Source>, Receiver<Got>) {
 
 fn until(receiver: &Receiver<Got>, seen: &mut String, wanted: &str) {
     while !seen.contains(wanted) {
-        match receiver.recv_timeout(LIMIT).unwrap() {
+        match receiver.recv_timeout(LIMIT).unwrap_or_else(|why| panic!("{why} before {wanted:?}; saw {seen:?}")) {
             Got::Output(bytes) => seen.push_str(&String::from_utf8_lossy(&bytes)),
             Got::Exited(code) => panic!("exited with {code} before {wanted:?}; saw {seen:?}"),
         }
@@ -316,7 +318,8 @@ fn a_shell_has_the_folder_and_the_variables_of_its_window() {
         command
     })
     .unwrap();
-    let mut spec = shell("echo [${MARK-none}] [$ADDED] [$PWD] [${PATH+ours}]; exec cat");
+    // Quoted, or the brackets stand for any file whose name is one of the letters.
+    let mut spec = shell(r#"echo "[${MARK-none}] [$ADDED] [$PWD] [${PATH+ours}]"; exec cat"#);
     // Some systems have a link in the place of `/etc`, and a shell says where it leads.
     spec.directory = Some("/dev".into());
     spec.environment = [("ADDED".into(), Some("yes".into()))].into();
@@ -325,7 +328,7 @@ fn a_shell_has_the_folder_and_the_variables_of_its_window() {
     // Those of another start take the place of the window's, but for what names its terminal.
     let given = [("KITTY_WINDOW_ID", "1"), ("TMUX", "/x,1,0"), ("TERM_PROGRAM", "WezTerm"), ("TERM", "dumb"), ("THEIRS", "yes")];
     let inherited = ori_pty::Inherited(given.map(|(name, value)| (name.into(), value.into())).into());
-    let spec = Spec { inherited: Some(std::sync::Arc::new(inherited)), ..shell("echo [${KITTY_WINDOW_ID-none}] [${TMUX-none}] [$TERM_PROGRAM] [$TERM] [$THEIRS] [${CARGO_PKG_NAME-none}]; exec cat") };
+    let spec = Spec { inherited: Some(std::sync::Arc::new(inherited)), ..shell(r#"echo "[${KITTY_WINDOW_ID-none}] [${TMUX-none}] [$TERM_PROGRAM] [$TERM] [$THEIRS] [${CARGO_PKG_NAME-none}]"; exec cat"#) };
     let (other, heard) = start(&daemon, &spec);
     until(&heard, &mut String::new(), "[none] [none] [ori-term] [xterm-256color] [yes] [none]");
     drop((running, other, daemon));

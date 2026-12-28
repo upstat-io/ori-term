@@ -4,7 +4,7 @@ use ori_mux::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 const HISTORIES: u64 = 520;
-const STEPS: usize = 250;
+const STEPS: usize = 330;
 
 /// xorshift64*
 struct Random(u64);
@@ -41,6 +41,7 @@ struct Things {
     splits: Vec<SplitId>,
     panes: Vec<PaneId>,
     floats: Vec<FloatId>,
+    groups: Vec<GroupId>,
 }
 
 impl Things {
@@ -51,6 +52,7 @@ impl Things {
         Self {
             windows: session.windows().iter().map(|w| w.id()).chain([WindowId(0)]).collect(),
             splits: nodes,
+            groups: session.windows().iter().flat_map(|w| w.groups()).map(|g| g.id()).chain([GroupId(0)]).collect(),
             floats: tabs.iter().flat_map(|t| t.floats()).map(|f| f.id()).chain([FloatId(0)]).collect(),
             panes: session.panes().map(|(p, _)| p.id).chain([PaneId(0)]).collect(),
             tabs: tabs.iter().map(|t| t.id()).chain([TabId(0)]).collect(),
@@ -67,8 +69,9 @@ impl Things {
 
     fn place(&self, random: &mut Random) -> Place {
         let side = Side::ALL[random.below(4)];
-        match random.below(10) {
+        match random.below(12) {
             0 => Place::NewWindow,
+            10 | 11 if self.groups.len() > 1 => Place::Group(random.pick(&self.groups).unwrap(), random.below(4)),
             8 | 9 => Place::Over(random.pick(&self.tabs).unwrap(), room(random)),
             1 => Place::Bar(random.pick(&self.windows).unwrap(), random.below(5)),
             2 => Place::Edge(random.pick(&self.tabs).unwrap(), side),
@@ -134,6 +137,15 @@ fn assert_sound(session: &Session) -> Vec<u64> {
         ids.push(window.id().0);
         assert_eq!(sorted(window.recent().iter().copied()), sorted(window.tabs().iter().map(|t| t.id())), "tabs in order of use");
         assert_eq!(window.active().id(), window.recent()[0]);
+        ids.extend(window.groups().iter().map(|g| g.id().0));
+        // Each run of tabs of one group is the whole of it, so its members stand together, and
+        // with the ids used once no group is empty or in two windows.
+        let runs = window.tabs().chunk_by(|a, b| a.group() == b.group()).filter_map(|run| run[0].group());
+        assert_eq!(runs.collect::<Vec<_>>(), window.groups().iter().map(|g| g.id()).collect::<Vec<_>>(), "groups and their members");
+        assert!(window.shown().any(|t| t.id() == window.active().id()), "the active tab is folded away");
+        let chosen: Vec<_> = window.chosen().collect();
+        assert_eq!(window.has_choice(), !chosen.is_empty());
+        assert!(chosen.is_empty() || chosen.len() > 1 && window.is_chosen(window.active().id()) && chosen.iter().all(|t| window.shows(t)), "a choice without the active tab, of one tab, or of what is not seen");
         for tab in window.tabs() {
             ids.push(tab.id().0);
             trees(tab).for_each(|n| assert_normal(n, &mut ids));
@@ -171,6 +183,47 @@ fn assert_reported(before: &Session, after: &Session, change: &Change) {
     let tabs = |s: &Session| s.windows().iter().flat_map(|w| w.tabs()).map(|t| t.id()).collect::<BTreeSet<_>>();
     assert_eq!(change.tabs.opened, tabs(after).difference(&tabs(before)).copied().collect::<Vec<_>>());
     assert_eq!(change.tabs.closed, tabs(before).difference(&tabs(after)).copied().collect::<Vec<_>>());
+    let groups = |s: &Session| s.windows().iter().flat_map(|w| w.groups().iter().map(|g| (g.id(), w.id()))).collect::<BTreeMap<_, _>>();
+    let (old, new) = (groups(before), groups(after));
+    assert_eq!(change.groups.opened, new.keys().filter(|g| !old.contains_key(g)).copied().collect::<Vec<_>>());
+    assert_eq!(change.groups.closed, old.keys().filter(|g| !new.contains_key(g)).copied().collect::<Vec<_>>());
+    let moved = new.iter().filter_map(|(g, to)| old.get(g).filter(|from| *from != to).map(|from| (*g, *from, *to)));
+    assert_eq!(change.groups.moved, moved.collect::<Vec<_>>());
+}
+
+/// The groups without ids: the place of the window, how the group is, and the places of its tabs.
+fn grouped(session: &Session) -> Vec<(usize, String, Vec<usize>)> {
+    let of = |w: &Window, g: &Group| {
+        let own = w.tabs().iter().enumerate().filter(|(_, t)| t.group() == Some(g.id())).map(|(at, _)| at);
+        (format!("{} {:?} {}", g.name(), g.color(), g.is_folded()), own.collect())
+    };
+    let windows = session.windows().iter().enumerate();
+    windows.flat_map(|(at, w)| w.groups().iter().map(move |g| of(w, g)).map(move |(how, own)| (at, how, own))).collect()
+}
+
+/// What is dropped on a bar is in the group that the place names, or in none.
+fn assert_bar_says_in_or_out(session: &Session, things: &Things, random: &mut Random) -> bool {
+    let window = &session.windows()[random.below(session.windows().len())];
+    let area = Rect { x: 0, y: 0, width: 200, height: 300 };
+    let rows: Vec<_> = window.rows().enumerate().map(|(at, row)| (row, Rect { y: at as i32 * 20, height: 20, ..area })).collect();
+    let bar = Bar { window: window.id(), area, along: Axis::Column, rows: &rows };
+    let y = random.below(300) as i32;
+    let mut after = session.clone();
+    if random.below(3) == 0 {
+        let group = random.pick(&things.groups).unwrap();
+        let Some(target) = session.target_in_bar(Carried::Group(group), &bar, 9, y) else { return false };
+        let count = |s: &Session| s.home_of(group).unwrap().members(group).len();
+        assert!(matches!(after.move_group(group, target.place), Ok(_) | Err(Refusal::AlreadyThere)));
+        assert_eq!((count(&after), after.home_of(group).unwrap().id()), (count(session), window.id()));
+    } else {
+        let tab = random.pick(&things.tabs).unwrap();
+        let Some(target) = session.target_in_bar(Carried::Part(Part::Tab(tab)), &bar, 9, y) else { return false };
+        assert!(matches!(after.rearrange(Part::Tab(tab), target.place), Ok(_) | Err(Refusal::AlreadyThere)));
+        let meant = if let Place::Group(group, _) = target.place { Some(group) } else { None };
+        assert_eq!(after.tab(tab).unwrap().group(), meant);
+    }
+    assert_sound(&after);
+    true
 }
 
 /// A pane taken out into a window and put back beside its old neighbour leaves
@@ -243,6 +296,7 @@ fn child_of(tab: &Tab, id: DividerId, pane: PaneId) -> bool {
 fn everything_holds_through_random_histories() {
     let (mut done, mut refused, mut returned, mut outlined, mut dragged) = (0, 0, 0, 0, 0);
     let (mut reopened, mut hidden) = (0, 0);
+    let (mut made, mut carried, mut dropped) = (0, 0, 0);
     for seed in 1..=HISTORIES {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut session = Session::default();
@@ -259,7 +313,8 @@ fn everything_holds_through_random_histories() {
                 contents += 1;
                 ContentId(contents)
             };
-            let step = random.below(26);
+            // Groups come on top, so that all else stays in balance.
+            let step = if random.below(6) == 0 { 26 + random.below(12) } else { random.below(26) };
             let result: Result<Option<Change>, Refusal> = match step {
                 0..=5 if !crowded => session.open(fresh(), things.place(&mut random)).map(|r| Some(r.1)),
                 6 if !crowded => {
@@ -296,6 +351,62 @@ fn everything_holds_through_random_histories() {
                     if random.below(2) == 0 { session.move_float(id, (x, y), &frame) } else { session.stretch_float(id, Side::ALL[random.below(4)], x, &frame) }.map(|()| None)
                 }
                 25 => session.name_float(random.pick(&things.floats).unwrap(), Some("scratch".into())).map(|()| None),
+                26 | 27 => {
+                    // Mostly of one window, as others are refused.
+                    let window = random.pick(&things.windows).and_then(|w| session.window(w));
+                    let own: Vec<_> = window.map_or_else(|| things.tabs.clone(), |w| w.tabs().iter().map(|t| t.id()).collect());
+                    let tabs: Vec<_> = (0..random.below(4)).filter_map(|_| random.pick(&own)).collect();
+                    let active = window.map(|w| (w.id(), w.active().id()));
+                    session.make_group(&tabs, step.to_string(), None).map(|(id, change)| {
+                        made += 1;
+                        assert!(session.home_of(id).unwrap().members(id).iter().all(|t| tabs.contains(&t.id())));
+                        assert!(active.is_none_or(|(w, t)| session.window(w).unwrap().active().id() == t));
+                        Some(change)
+                    })
+                }
+                28 => session.add_to_group(&[random.pick(&things.tabs).unwrap()], random.pick(&things.groups).unwrap()).map(Some),
+                29 => session.leave_group(&[random.pick(&things.tabs).unwrap()]).map(Some),
+                34 => session.choose(random.pick(&things.tabs).unwrap()).map(|()| None),
+                35 => session.choose_through(random.pick(&things.tabs).unwrap()).map(|()| None),
+                36 | 37 => {
+                    let held = session.windows().iter().find(|w| w.has_choice()).map_or_else(|| random.pick(&things.tabs).unwrap(), |w| w.active().id());
+                    let tabs = session.held_with(held);
+                    let order = |s: &Session| s.windows().iter().flat_map(|w| w.tabs()).map(|t| t.id()).filter(|t| tabs.contains(t)).collect::<Vec<_>>();
+                    let place = match random.below(4) {
+                        0 => Place::NewWindow,
+                        1 => Place::Group(random.pick(&things.groups).unwrap(), random.below(4)),
+                        _ => Place::Bar(random.pick(&things.windows).unwrap(), random.below(6)),
+                    };
+                    session.move_tabs(&tabs, place).map(|change| {
+                        assert_eq!(order(&session), tabs, "tabs that move together keep their order");
+                        let seen = session.windows().iter().flat_map(|w| w.shown()).filter(|t| tabs.contains(&t.id())).count() == tabs.len();
+                        assert!(!seen || session.held_with(held) == tabs, "and stay chosen");
+                        Some(change)
+                    })
+                }
+                30 => {
+                    let id = random.pick(&things.groups).unwrap();
+                    match random.below(3) {
+                        0 => session.name_group(id, contents.to_string()).map(|()| None),
+                        1 => session.color_group(id, Some("red".into())).map(|()| None),
+                        _ => session.dissolve_group(id).map(Some),
+                    }
+                }
+                31 => session.fold_group(random.pick(&things.groups).unwrap(), random.below(3) > 0).map(|()| None),
+                32 | 33 => {
+                    let place = match random.below(8) {
+                        0 => things.place(&mut random),
+                        1 => Place::NewWindow,
+                        _ => {
+                            let window = session.windows().get(random.below(session.windows().len()));
+                            window.map_or(Place::NewWindow, |w| Place::Bar(w.id(), random.below(w.tabs().len() + 1)))
+                        }
+                    };
+                    session.move_group(random.pick(&things.groups).unwrap(), place).map(|change| {
+                        carried += 1;
+                        Some(change)
+                    })
+                }
                 7 => session.close(Part::Pane(random.pick(&things.panes).unwrap())).map(Some),
                 8 => session.focus_pane(random.pick(&things.panes).unwrap()).map(|()| None),
                 9 => session.toggle_zoom(random.pick(&things.tabs).unwrap()).map(|_| None),
@@ -347,7 +458,11 @@ fn everything_holds_through_random_histories() {
             let saved = SavedSession::from(&session);
             let text = serde_json::to_string(&saved.clone().map(|c| c.0)).unwrap();
             let read = serde_json::from_str::<SavedSession<u64>>(&text).unwrap().map(ContentId);
-            let restored = Session::try_from(read).unwrap();
+            let mut restored = Session::try_from(read).unwrap();
+            let groups = serde_json::to_string(&session.saved_groups().into_iter().map(|(c, g)| (c.0, g)).collect::<Vec<_>>()).unwrap();
+            let groups: Vec<(u64, SavedGroup)> = serde_json::from_str(&groups).unwrap();
+            restored.regroup(&groups.into_iter().map(|(c, g)| (ContentId(c), g)).collect::<Vec<_>>()).unwrap();
+            assert_eq!(grouped(&restored), grouped(&session));
             assert_sound(&restored);
             assert_eq!(SavedSession::from(&restored), saved);
 
@@ -372,8 +487,11 @@ fn everything_holds_through_random_histories() {
             }
             returned += usize::from(assert_there_and_back(&session, &mut random));
             outlined += usize::from(assert_outline_is_true(&session, &Things::of(&session), &mut random));
+            dropped += usize::from(assert_bar_says_in_or_out(&session, &Things::of(&session), &mut random));
         }
     }
+    println!("{made} groups made, {carried} moved, {dropped} drops on a bar");
+    assert!(made > 1_000 && carried > 500 && dropped > 20_000);
     println!("{done} done, {refused} refused, {returned} there and back, {outlined} outlines, {dragged} dividers, {reopened} brought back, {hidden} hidden");
     assert!(done > 20_000 && refused > 5_000 && returned > 20_000 && outlined > 20_000 && dragged > 2_000 && reopened > 500 && hidden > 1_000);
 }

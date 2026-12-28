@@ -62,9 +62,9 @@ struct Place(PathBuf);
 
 impl Place {
     fn new(name: &str) -> Self {
-        let all = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/test");
-        std::fs::create_dir_all(&all).unwrap();
-        let folder = all.canonicalize().unwrap().join(format!("h{}-{name}", std::process::id()));
+        // Not by its real path, which can be longer.
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+        let folder = checkout.join(".local/test").join(format!("h{}-{name}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
@@ -301,6 +301,7 @@ fn a_gate_that_stays_shut_is_waited_for_no_longer_than_an_answer() {
 mod stopped {
     use super::*;
     use ori_pty::{HearOn, Sink, Size, Source, Spec};
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
     use std::sync::mpsc::{Receiver, Sender};
 
     const SOCKET: &str = "HANGS_SOCKET";
@@ -339,6 +340,14 @@ mod stopped {
 
         fn signal(&self, name: &str) {
             assert!(Command::new("kill").args([name, &self.pid.to_string()]).status().unwrap().success());
+        }
+
+        /// Its threads stop one after the other, and until the last has, one of them may still answer.
+        fn stop(&self) {
+            self.signal("-STOP");
+            let pid = Pid::from_raw(self.pid.try_into().unwrap()).unwrap();
+            let seen = waitid(WaitId::Pid(pid), WaitIdOptions::STOPPED).unwrap().unwrap();
+            assert!(seen.stopped(), "it ended");
         }
 
         /// Until it answers again, all of its shells.
@@ -401,7 +410,7 @@ mod stopped {
         let (shell, heard) = start(&real.daemon, REPEATS).unwrap();
         let mut seen = String::new();
         until(&heard, &mut seen, "ready");
-        real.signal("-STOP");
+        real.stop();
         let asks = real.daemon.clone();
         let (failed, _) = in_time("starting another", move || start(&asks, "exec cat").is_err());
         assert!(failed);
@@ -434,7 +443,7 @@ mod stopped {
         let (stays, heard) = start(&real.daemon, REPEATS).unwrap();
         until(&heard, &mut String::new(), "ready");
         let (goes, _heard) = start(&real.daemon, "exec cat").unwrap();
-        real.signal("-STOP");
+        real.stop();
         let asks = real.daemon.clone();
         assert!(in_time("asking for shells", move || asks.list().is_err()).0);
         let (_, took) = in_time("closing one", move || drop(goes));
@@ -451,7 +460,7 @@ mod stopped {
         let number = shell.number().unwrap();
         assert!(shell.leave(&mut || b"what it showed".to_vec()));
         assert!(!real.until_awake()[0].held);
-        real.signal("-STOP");
+        real.stop();
         let asks = real.daemon.clone();
         let none: HearOn = Box::new(|_, _| panic!("it is shown"));
         assert!(in_time("taking it up", move || asks.take(number, none).is_err()).0);
@@ -472,7 +481,7 @@ mod stopped {
         let real = Real::new("next");
         let (shell, heard) = start(&real.daemon, REPEATS).unwrap();
         until(&heard, &mut String::new(), "ready");
-        real.signal("-STOP");
+        real.stop();
         let socket = real.place.socket();
         assert!(in_time("another window", move || Daemon::connect(&socket, nobody).is_err()).0);
         real.signal("-CONT");
@@ -491,7 +500,7 @@ mod stopped {
         let beside = other.join(number, SIZE, false, Box::new(move |_, _| Box::new(Forward(sender)))).unwrap();
         shell.writer().write("both\n");
         until(&seen, &mut String::new(), "got both.");
-        real.signal("-STOP");
+        real.stop();
         let joins = other.clone();
         let none: HearOn = Box::new(|_, _| panic!("it is shown"));
         assert!(in_time("showing it once more", move || joins.join(number, SIZE, false, none).is_err()).0);
@@ -514,7 +523,7 @@ mod stopped {
         let other = Arc::new(Daemon::connect(&real.place.socket(), nobody).unwrap());
         let (sender, seen) = channel();
         let beside = other.join(number, SIZE, false, Box::new(move |_, _| Box::new(Forward(sender)))).unwrap();
-        real.signal("-STOP");
+        real.stop();
         for daemon in [&real.daemon, &other] {
             let asks = daemon.clone();
             assert!(in_time("asking for shells", move || asks.list().is_err()).0 && daemon.is_silent());
@@ -535,7 +544,10 @@ mod stopped {
             thread::spawn(move || from.iter().for_each(|bytes| drop(both.send(bytes))));
         }
         until(&reads, &mut String::new(), "got ");
-        assert!(real.daemon.is_gone() && other.is_gone());
+        // The shell has a line of its own, whose end may be heard of before that of the window's line.
+        for daemon in [real.daemon.clone(), other] {
+            in_time("hearing of its end", move || while !daemon.is_gone() { thread::yield_now() });
+        }
         let _ = std::fs::remove_file(real.place.socket());
     }
 

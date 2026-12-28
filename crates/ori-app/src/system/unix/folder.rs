@@ -44,7 +44,7 @@ impl Folder {
         {
             // Flags of a download that nobody has opened yet, when it came, and through what.
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let _ = rustix::fs::fsetxattr(file, "com.apple.quarantine", format!("0081;{now:08x};ori-term;").as_bytes(), rustix::fs::XattrFlags::empty());
+            let _ = rustix::fs::fsetxattr(file, "com.apple.quarantine", format!("0081;{now:08x};{};", env!("ORI_NAME")).as_bytes(), rustix::fs::XattrFlags::empty());
         }
         #[cfg(not(target_os = "macos"))]
         let _ = file;

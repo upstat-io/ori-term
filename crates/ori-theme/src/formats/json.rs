@@ -47,6 +47,11 @@ impl<'a> Reader<'a> {
     }
 
     fn problem(&self, what: &str) -> String {
+        // A script goes on after a mistake, and nobody sees the line. Counting to it each time
+        // would take the square of the file's length.
+        if self.script {
+            return what.to_string();
+        }
         let line = self.text.as_bytes()[..self.at.min(self.text.len())].iter().filter(|b| **b == b'\n').count() + 1;
         format!("{what} on line {line}")
     }

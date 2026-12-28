@@ -190,7 +190,7 @@ macro_rules! layouts {
 }
 
 layouts! {
-    OriTerm "Ori Term", ["ori"], [Json], [at("terminal")], [PLAIN, NAMED, &[
+    OriTerm "Oriterm", ["ori"], [Json], [at("terminal")], [PLAIN, NAMED, &[
         One("cursor", Cursor),
         One("cursortext", CursorText),
         One("selectionbackground", SelectionBackground),

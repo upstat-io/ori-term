@@ -2,6 +2,27 @@
 
 What changed in each version of Oriterm, newest first.
 
+## 0.12.0 (2026-12-27)
+
+Version 0.12.0 of Oriterm centers on tabs. They can now be grouped, selected several at once, given their own background and text colors, and titled from a format.
+
+- Tabs can be grouped with a name and a color in the tab bar and the list on the side; groups are created only by hand. Click a group header to collapse or expand it, right-click for its menu, drag the header to move the whole group, or drag tabs into or out of a group. With `tabs.new_tab_in_group`, off by default, new tabs open in the current tab's group.
+- Select several tabs at once with Ctrl+click (Command+click on a Mac) to add or remove a tab, or Shift+click to select all tabs up to the clicked one. Once selected, those tabs can be closed, colored, grouped, dragged, or moved to a new window together. Escape ends the selection.
+- A tab now supports its own background color and text color in addition to the existing stripe, and text stays readable on the tab. For all tabs of a profile, `tabs.background` and `tabs.text` set both colors.
+- Tab title formats now combine parts such as the folder, the running program, the user, and the host using Konsole's format letters. Use `tabs.title` for local shells, `tabs.title_remote` for ssh, or `Set tab title format` in a tab's menu for one tab. A tab name given by hand overrides any format, and the window title follows the tab title.
+- Duplicating a tab keeps the copy in the same group as the original tab. When the original tab runs a program that fills the screen, such as an editor, its command now waits at the copy's prompt too. Before, that prompt stayed empty.
+- Tabs, panes, and windows closed shortly before a crash can still be reopened afterward, with their name, color, and shell.
+- When Oriterm is closed with its programs left running, the windows and tabs from that moment come back even if the computer restarts before Oriterm is opened again.
+- On Linux and macOS, Oriterm now asks before closing a tab, closing a window, or quitting, even when a loop is running in a shell that does not report its commands. Such shells include the old bash shipped with macOS. In those shells, loops using only the shell's own commands were previously ended without asking.
+- Windows that reopen on startup are shifted slightly if they would sit directly behind another window, so each one can be seen.
+- The settings button is now a gear icon next to the window buttons, replacing the three-slider icon after the last tab.
+- The cursor now keeps blinking in the active window when `cursor.blink` is set to `always`. Previously, it stopped after 15 seconds without a key press.
+- Menus, windows, and messages now show Oriterm instead of Ori Term. The command `ori-term`, the settings folder, and the names of downloaded files are unchanged.
+- On Linux and Windows, the installer now shows a notice after an update if a window from the previous version is still open. That window keeps running the older version until it is closed and reopened. Passing `--quiet` omits this notice.
+- macOS: The app is now `Oriterm.app`, so it does not replace an older `Ori Term.app`; both sit side by side. The new app uses existing settings and takes over running shells. Links and `.command` files open in it. On launch, `Oriterm.app` asks once whether to move `Ori Term.app` to the Trash. A Dock icon for the older app is not updated. Add `Oriterm.app` to the Dock manually.
+- Windows: An existing taskbar pin still works and opens the new version, but keeps the old name.
+- Windows: Ctrl+Break now reaches the program in the pane instead of holding up the output and swallowing the next key. In a Git Bash tab, it ends the shell and closes the tab, as in the Windows console.
+
 ## 0.11.1 (2026-12-27)
 
 Oriterm 0.11.1 is a small release: Ctrl+C stops programs on Windows again.
@@ -15,7 +36,7 @@ Oriterm 0.11.1 is a small release: Ctrl+C stops programs on Windows again.
 
 ## 0.11.0 (2026-12-27)
 
-Oriterm 0.11.0 can duplicate tabs, open a tab instead of a window when started again, and be set as the default terminal on Linux and macOS (not Windows). CPU time is lower, and limits are tighter for scripts, AI assistants, plugins, and file transfers.
+In version 0.11.0, you can duplicate tabs, open a tab instead of a window when starting Oriterm again, and make it the default terminal on Linux and macOS (not Windows). Oriterm uses less CPU time, and scripts, language models, plugins, and file transfers have tighter limits.
 
 - Set `app.new_start` to `tab` to open a tab in the last window when started again (`--new-window` opens a window). Programs in your account can then run commands in tabs.
 - `Duplicate tab` in a tab's menu and the command palette opens a copy right beside the original tab with the same splits, folders, profile, name, and color. Output is not copied. If a pane is running a program, its command appears at the prompt in the new pane and waits for Enter, except in `cmd` or for programs that fill the screen. Tabs from a tmux session cannot be duplicated.
@@ -26,10 +47,10 @@ Oriterm 0.11.0 can duplicate tabs, open a tab instead of a window when started a
 - Screen readers now announce each setting with its group, report the window title, and read only the lines of output that changed.
 - CPU use is lower when lists or bars update, when searching settings, with multi-character emoji, with thousands of small images, and with `colors.contrast` set.
 - In scripts, `tab.show` now requires a `tab` argument and `pane.show` requires `pane`, failing and naming what is missing when omitted. `tab.duplicate` is new.
-- Quit Oriterm and start it again after updating so the new limits for scripts, AI assistants, and plugins take effect; already open windows stay on the older version.
-- For scripts and AI assistants, `files.read`, `files.list`, `settings.list`, `shell.list`, and `settings.get` for `shell.environment`, `input.keys`, and `input.modes` now require Full instead of Read only. Read only still gives window text, pictures, and other single settings; choose Full on the settings screen under Permissions, External control (not in the settings file; resets on quit).
-- Rearrange now covers only moving, resizing, and switching tabs and panes; `keys.enter`, `view.show`, `picker.open`, `picker.items`, `picker.preview`, `input.wheel`, `input.focus`, `pane.watch`, and `settings.cancel` require Full. Choose Full on the settings screen under Permissions, External control after each start, and pass `--allow everything` to `ori-term mcp` for AI assistants.
-- Plugins need `screens` for screen text; removing a permission ends it at once. Plugins unable to run programs, like `recent` and `snippets`, cannot open lists during password entry.
+- Security: Quit Oriterm and start it again after updating. If Oriterm was open during the update, it keeps running the older version. The new limits for scripts, language models, and plugins apply only from the next start.
+- Security: Read only bars scripts or language models from files, environment variables, and all shortcuts (not only text-typing). Window text/images and other single settings stay open. `files.read`, `files.list`, `settings.list`, `shell.list`, and `settings.get` (`shell.environment`, `input.keys`, and `input.modes`) need Full (set after each start in settings: Permissions, External control; the settings file cannot).
+- Security: Rearrange lets scripts and language models move, resize, and switch tabs and panes. Nine actions now need Full: `keys.enter`, `view.show`, `picker.open`, `picker.items`, `picker.preview`, `input.wheel`, `input.focus`, `pane.watch`, and `settings.cancel`. Set Full in settings (Permissions, External control) after each start; for language models, also start `ori-term mcp` with `--allow everything`.
+- Security: Plugins get text from the screen only with the `screens` permission, in every action and event. Removing a permission takes effect at once, even for code still running. While a program asks for a password, lists from plugins without permission to run programs do not open, and a message says why.
 - Dropped file names are escaped for the pane's shell, or skipped with a message if no safe form exists. Commands offered again after a restart follow the same rule.
 - When a program requests a file transfer, approval now covers only the files named in the question. Oriterm asks again for later files. If no file name is known, approval covers the whole transfer, and the question says so. Long file names in the question are shortened in the middle so their endings stay readable.
 - Windows: files received through a file transfer are marked as coming from elsewhere, so Windows can ask before running them.

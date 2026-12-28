@@ -494,3 +494,45 @@ fn a_colour_stays_with_its_tab_wherever_that_goes() {
     assert_eq!(color(&session, tabs[0]), None);
     assert!(session.color_tab(tabs[1], Some("red".into())).is_err(), "it is gone");
 }
+
+#[test]
+fn the_formats_of_a_tab_go_with_it_and_not_with_its_panes() {
+    use ori_mux::title::{Format, Formats};
+    let mut session = Session::default();
+    let one = session.open(ContentId(1), Place::NewWindow).unwrap().0;
+    let window = session.windows()[0].id();
+    let two = session.open(ContentId(2), Place::Bar(window, 1)).unwrap().0;
+    let tabs = [0, 1].map(|n| session.windows()[0].tabs()[n].id());
+    let own = Formats { local: Format::read("%d : %n"), remote: Format::read("%H") };
+    session.format_tab(tabs[1], own.clone()).unwrap();
+    session.rearrange(Part::Tab(tabs[1]), Place::NewWindow).unwrap();
+    assert_eq!((session.tab(tabs[0]).unwrap().formats(), session.tab(tabs[1]).unwrap().formats()), (&Formats::default(), &own));
+
+    session.rearrange(Part::Tab(tabs[1]), Place::Beside(one, Side::Right)).unwrap();
+    session.rearrange(Part::Pane(two), Place::NewWindow).unwrap();
+    assert!(session.windows().iter().flat_map(|w| w.tabs()).all(|t| t.formats().is_empty()));
+    assert!(session.format_tab(tabs[1], own).is_err(), "it is gone");
+}
+
+#[test]
+fn the_stripe_the_ground_and_the_text_of_a_tab_go_together_and_change_one_by_one() {
+    let mut session = Session::default();
+    let one = session.open(ContentId(1), Place::NewWindow).unwrap().0;
+    let window = session.windows()[0].id();
+    let two = session.open(ContentId(2), Place::Bar(window, 1)).unwrap().0;
+    let tabs = [0, 1].map(|n| session.windows()[0].tabs()[n].id());
+    let colors = |session: &Session, tab: TabId| session.tab(tab).unwrap().colors().clone();
+    let worn = TabColors { stripe: None, back: Some("blue".into()), text: Some("#ffffff".into()) };
+    session.dress_tab(tabs[1], worn.clone()).unwrap();
+    session.rearrange(Part::Tab(tabs[1]), Place::NewWindow).unwrap();
+    assert_eq!([colors(&session, tabs[0]), colors(&session, tabs[1])], [TabColors::default(), worn.clone()]);
+
+    session.color_tab(tabs[1], Some("red".into())).unwrap();
+    assert_eq!(colors(&session, tabs[1]), TabColors { stripe: Some("red".into()), ..worn });
+
+    // Joined to a tab without colours, it leaves its own behind.
+    session.rearrange(Part::Tab(tabs[1]), Place::Beside(one, Side::Right)).unwrap();
+    session.rearrange(Part::Pane(two), Place::NewWindow).unwrap();
+    assert!(session.windows().iter().flat_map(|w| w.tabs()).all(|t| *t.colors() == TabColors::default()));
+    assert!(session.dress_tab(tabs[1], TabColors::default()).is_err(), "it is gone");
+}

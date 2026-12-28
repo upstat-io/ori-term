@@ -3,8 +3,10 @@
 
 pub use crate::system::Shown;
 use crate::app::{App, Signal};
+use crate::choosing::naming_tabs;
 use crate::commands::{act, Declared, Ends, Outcome};
 use crate::pane::Begin;
+use crate::placing::{inside, placed, screens};
 use crate::restore::Look;
 use crate::console::{Console, Site};
 use crate::control;
@@ -45,35 +47,6 @@ fn fitted(attributes: WindowAttributes, opening: LogicalSize<f64>, screen: &Moni
     }
     let place = PhysicalPosition::new(corner.x + (room.width - size.width) / 2.0, corner.y + (room.height - size.height) / 2.0);
     attributes.with_inner_size(size).with_position(place.cast::<i32>())
-}
-
-/// Where a window goes so that no edge of it lies outside the free part of the screen, as
-/// far as it has room there. Its upper left corner counts most.
-fn inside(place: PhysicalPosition<i32>, size: PhysicalSize<u32>, (corner, room): (PhysicalPosition<f64>, PhysicalSize<f64>)) -> PhysicalPosition<i32> {
-    let within = |at: i32, long: u32, from: f64, free: f64| f64::from(at).min(from + free - f64::from(long)).max(from) as i32;
-    PhysicalPosition::new(within(place.x, size.width, corner.x, room.width), within(place.y, size.height, corner.y, room.height))
-}
-
-/// Where a screen is, how large, and its scale.
-type Screen = (PhysicalPosition<i32>, PhysicalSize<u32>, f64);
-
-fn screens(event_loop: &ActiveEventLoop) -> Vec<Screen> {
-    event_loop.available_monitors().map(|s| (s.position(), s.size(), s.scale_factor())).collect()
-}
-
-/// A place from before, or from the settings, as far as there is still a screen there. All of
-/// the window is on it then.
-fn placed((x, y): (i32, i32), size: LogicalSize<f64>, screens: &[Screen]) -> Option<PhysicalPosition<i32>> {
-    let holds = |from: i32, long: u32, at: i32| (i64::from(from)..i64::from(from) + i64::from(long)).contains(&i64::from(at));
-    let on = |x: i32, y: i32| screens.iter().find(|(corner, room, _)| holds(corner.x, room.width, x) && holds(corner.y, room.height, y));
-    // One that hung over the left or the upper edge has its middle on the screen.
-    let (corner, room, scale) = on(x, y).or_else(|| {
-        screens.iter().find(|(corner, room, scale)| {
-            let size = size.to_physical::<i32>(*scale);
-            holds(corner.x, room.width, x.saturating_add(size.width / 2)) && holds(corner.y, room.height, y.saturating_add(size.height / 2))
-        })
-    })?;
-    Some(inside(PhysicalPosition::new(x, y), size.to_physical(*scale), (corner.cast(), room.cast())))
 }
 
 /// Whether everything beside a pane in its row or column has the same share.
@@ -252,7 +225,7 @@ impl App {
         let scale = event_loop.primary_monitor().map_or(1.0, |s| s.scale_factor());
         let opening = look.size.map_or_else(|| window::opening(&self.settings.now, &self.text, scale), |(width, height)| LogicalSize::new(width, height));
         let opens = look.size.is_none() && !drops && self.pulled_size().is_none();
-        let attributes = winit::window::Window::default_attributes().with_title("ori-term").with_decorations(self.settings.now.style.frame == Edge::System);
+        let attributes = winit::window::Window::default_attributes().with_title(env!("ORI_NAME")).with_decorations(self.settings.now.style.frame == Edge::System);
         let attributes = attributes.with_inner_size(opening).with_min_inner_size(SMALLEST).with_transparent(self.settings.now.style.opacity < u8::MAX);
         let attributes = match event_loop.primary_monitor() {
             Some(screen) => fitted(attributes, opening, &screen),
@@ -463,7 +436,7 @@ impl App {
         self.wake_shown(event_loop);
         // Shells that began just now may be in any window.
         let only = only.filter(|_| Console::made() == made);
-        self.changed();
+        self.session_changed();
         self.tell_where();
         self.together.retain(|c| self.session.panes().any(|(p, _)| p.content == *c));
         let dropped = self.dropdown.window;
@@ -622,12 +595,26 @@ impl App {
         Ok(())
     }
 
-    /// The tab that is `by` further along the bar, going round at its ends.
+    /// The tab that is `by` further along the bar, going round at its ends. Those that are folded
+    /// away are passed over.
     fn tab_after(&self, at: usize, by: i64) -> Option<TabId> {
         let window = self.session.window(self.windows[at].id)?;
-        let place = window.tabs().iter().position(|t| t.id() == window.active().id())? as i64;
-        Some(window.tabs()[(place + by).rem_euclid(window.tabs().len() as i64) as usize].id())
+        let tabs: Vec<_> = window.shown().map(|t| t.id()).collect();
+        let place = tabs.iter().position(|t| *t == window.active().id())? as i64;
+        Some(tabs[(place + by).rem_euclid(tabs.len() as i64) as usize])
     }
+}
+
+/// The gap for a tab that moves one way along the bar: past a folded group and not into it, where
+/// nobody would see it go.
+fn past_folded(window: &ori_mux::Window, gap: usize, onwards: bool) -> usize {
+    let group = |at: usize| window.tabs().get(at).and_then(|t| t.group());
+    let Some(id) = gap.checked_sub(1).and_then(group).filter(|id| group(gap) == Some(*id)) else { return gap };
+    if !window.group(id).is_some_and(|g| g.is_folded()) {
+        return gap;
+    }
+    let first = window.tabs().iter().position(|t| t.group() == Some(id)).unwrap_or(gap);
+    if onwards { first + window.members(id).len() } else { first }
 }
 
 /// Where the first shell starts: in the folder the app was started in if somebody chose that.
@@ -732,12 +719,18 @@ pub fn commands() -> Vec<Declared> {
             let beside = if app.settings.now.follows.tab { Some(app.beside_meant(at, &Values::new())?) } else { None };
             let (spec, profile) = app.spec(given, beside, None)?;
             let window = app.session.window(app.windows[at].id).context("The window was not found. It may have been closed.")?;
-            let place = Place::Bar(window.id(), window.tabs().len());
+            let place = match window.active().group().filter(|_| app.settings.now.new_in_group) {
+                Some(group) => Place::Group(group, window.members(group).len()),
+                None => Place::Bar(window.id(), window.tabs().len()),
+            };
             let pane = app.open(event_loop, place, &spec, profile)?;
             Ok(json!(app.session.spot(pane).map(|s| s.tab.0)).into())
         }),
-        act("tab.close", "Close tab", "Tabs", Effect::Risks, tab(), |app, event_loop, at, given| {
-            app.shut(event_loop, Part::Tab(app.tab_meant(at, given)?))?;
+        act("tab.close", "Close tab", "Tabs", Effect::Risks, naming_tabs(tab()), |app, event_loop, at, given| {
+            match app.tabs_meant(at, given)?[..] {
+                [tab] => app.shut(event_loop, Part::Tab(tab))?,
+                ref tabs => app.shut_tabs(event_loop, tabs.to_vec())?,
+            }
             Ok(Outcome::DONE)
         }).ends(Ends::Tab),
         act(
@@ -781,12 +774,13 @@ pub fn commands() -> Vec<Declared> {
             Effect::Arranges,
             none().required("number", Kind::Integer { min: -1000, max: 1000 }, "Position in the tab bar, starting at 1. Use -1 for the last position."),
             |app, event_loop, at, given| {
-                let tabs = app.session.window(app.windows[at].id).context("The window was not found. It may have been closed.")?.tabs();
+                // Those that one sees, as the digits on them count.
+                let tabs: Vec<_> = app.session.window(app.windows[at].id).context("The window was not found. It may have been closed.")?.shown().map(|t| t.id()).collect();
                 let number = given["number"].as_i64().unwrap_or(1);
                 let index = if number < 0 { tabs.len() as i64 + number } else { number - 1 };
                 // A key for a tab that is not there does nothing.
-                if let Some(id) = usize::try_from(index).ok().and_then(|i| tabs.get(i)).map(|t| t.id()) {
-                    app.session.focus_tab(id)?;
+                if let Some(id) = usize::try_from(index).ok().and_then(|i| tabs.get(i)) {
+                    app.session.focus_tab(*id)?;
                     app.settle_chosen(event_loop);
                 }
                 Ok(Outcome::DONE)
@@ -805,7 +799,7 @@ pub fn commands() -> Vec<Declared> {
             let to = (place + given["by"].as_i64().unwrap_or(1)).clamp(0, window.tabs().len() as i64 - 1);
             if to != place {
                 // Places are counted before the tab is taken out.
-                let before = if to > place { to + 1 } else { to } as usize;
+                let before = past_folded(window, if to > place { to + 1 } else { to } as usize, to > place);
                 app.session.rearrange(Part::Tab(window.active().id()), Place::Bar(window.id(), before))?;
                 app.settle(event_loop);
             }
@@ -857,14 +851,22 @@ pub fn commands() -> Vec<Declared> {
             "Move tab to new window",
             "Tabs",
             Effect::Arranges,
-            tab().with_default("window", id(), Value::Null, "ID of the window to move it to. If omitted, a new window opens."),
+            naming_tabs(tab()).with_default("window", id(), Value::Null, "ID of the window to move it to. If omitted, a new window opens."),
             |app, event_loop, at, given| {
                 let to = given["window"].as_u64().map(WindowId);
                 let place = match to {
                     Some(id) => Place::Bar(id, app.session.window(id).context("The window was not found. It may have been closed.")?.tabs().len()),
                     None => Place::NewWindow,
                 };
-                app.rearrange(event_loop, Part::Tab(app.tab_meant(at, given)?), place)?;
+                match app.tabs_meant(at, given)?[..] {
+                    [tab] => app.rearrange(event_loop, Part::Tab(tab), place)?,
+                    ref tabs => {
+                        let mut session = app.session.clone();
+                        session.move_tabs(tabs, place)?;
+                        session.end_choice_moved(tabs[0], &app.session);
+                        app.turn_to(event_loop, session)?;
+                    }
+                }
                 Ok(Outcome::DONE)
             },
         ),
@@ -978,15 +980,20 @@ mod tests {
     }
 
     #[test]
-    fn a_place_from_before_counts_only_while_a_screen_is_there() {
-        let screens = [(PhysicalPosition::new(0, 0), PhysicalSize::new(1920, 1080), 1.0), (PhysicalPosition::new(1920, 0), PhysicalSize::new(3840, 2160), 2.0)];
-        let at = |x, y| placed((x, y), LogicalSize::new(800.0, 600.0), &screens).map(<(i32, i32)>::from);
-        assert_eq!(at(100, 50), Some((100, 50)));
-        assert_eq!(at(1900, 900), Some((1120, 480)), "all of it is on the screen that has its corner");
-        assert_eq!(at(-200, -10), Some((0, 0)), "it hung over the edge");
-        assert_eq!(at(5000, 2000), Some((4160, 960)), "it is larger where the scale is");
-        assert_eq!(at(-900, 50), None, "that screen is gone");
-        assert_eq!(at(i32::MAX, i32::MIN), None);
+    fn a_tab_moves_past_a_folded_group_and_into_an_open_one() {
+        let mut session = ori_mux::Session::default();
+        session.open(ContentId(1), Place::NewWindow).unwrap();
+        let home = session.windows()[0].id();
+        for at in 1..5 {
+            session.open(ContentId(at + 1), Place::Bar(home, at as usize)).unwrap();
+        }
+        let tabs: Vec<_> = session.windows()[0].tabs().iter().map(|t| t.id()).collect();
+        let (group, _) = session.make_group(&tabs[1..4], String::new(), None).unwrap();
+        let gaps = |session: &ori_mux::Session, onwards| (0..=5).map(|gap| past_folded(&session.windows()[0], gap, onwards)).collect::<Vec<_>>();
+        assert_eq!(gaps(&session, true), [0, 1, 2, 3, 4, 5]);
+        session.fold_group(group, true).unwrap();
+        assert_eq!(gaps(&session, true), [0, 1, 4, 4, 4, 5]);
+        assert_eq!(gaps(&session, false), [0, 1, 1, 1, 4, 5]);
     }
 
     #[test]

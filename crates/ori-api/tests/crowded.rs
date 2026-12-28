@@ -88,7 +88,11 @@ fn answered(socket: &Path, open: &mut Vec<File>, stat: Option<&File>) -> Option<
             Err(why) => panic!("{why}"),
         }
     };
-    caller.set_read_timeout(Some(LIMIT)).unwrap();
+    // macOS refuses this for a line that the other side has closed already, and then the read ends at once.
+    if let Err(why) = caller.set_read_timeout(Some(LIMIT)) {
+        let known = cfg!(target_os = "macos") && why.kind() == ErrorKind::InvalidInput;
+        assert!(known, "{why}");
+    }
     // It answers what it does not understand. Whoever is turned away may not get this far.
     let _ = caller.write_all(b"nothing\n");
     let (began, used) = (Instant::now(), at_work(stat));

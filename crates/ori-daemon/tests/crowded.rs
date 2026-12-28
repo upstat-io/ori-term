@@ -47,7 +47,11 @@ fn serves() {
         // The caller is in this process too and needs one.
         open.pop();
         let mut turned_away = UnixStream::connect(&socket).unwrap();
-        turned_away.set_read_timeout(Some(LIMIT)).unwrap();
+        // macOS refuses this for a line that the other side has closed already, and then the read ends at once.
+        if let Err(why) = turned_away.set_read_timeout(Some(LIMIT)) {
+            let known = cfg!(target_os = "macos") && why.kind() == ErrorKind::InvalidInput;
+            assert!(known, "{why}");
+        }
         let (began, used) = (Instant::now(), at_work(stat.as_ref()));
         let heard = turned_away.read(&mut [0]).map_err(|e| e.kind());
         let used = at_work(stat.as_ref()).zip(used).map(|(now, before)| now - before);

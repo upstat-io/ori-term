@@ -115,20 +115,23 @@ impl Screen {
             let press = View::row(vec![label.length(Length::Share(1.0))]).fill(c.base).borders(edge).id(Area::Setting(Spot::Press));
             parts.push(middle(press.length(Length::Fixed(HIGH))).length(Length::Fixed(width)));
         }
+        let framed = matches!(self.at, Spot::Half(_));
         let mut halves = Vec::new();
         let mut width = 4.0;
         for more in [false, true] {
             let (on, spot, name) = (more == self.finder.more, Spot::Half(more), half(more));
             let (near, focus) = (pen.hover == Some(spot), self.at == spot);
             let ink = if on { c.accent } else if near || focus { c.text_bright } else { c.text_muted };
-            let line = border(2.0, if on || focus { c.accent } else if near { c.hover } else { c.base });
+            // A line of the frame's color right beside it would make one thick edge of both.
+            let ground = if on || near || focus { c.hover } else { c.base };
+            let line = border(2.0, if on && !framed { c.accent } else { ground });
             let between = if more { border(1.0, c.border) } else { None };
             let wide = ruler.wide(name, 12.0) + 20.0;
             width += wide;
             let label = View::text(name, 12.0, ink).centered().length(Length::Share(1.0));
-            halves.push(View::row(vec![label]).fill(if on || near { c.hover } else { c.base }).borders([None, None, line, between]).id(Area::Setting(spot)).length(Length::Share(wide)));
+            halves.push(View::row(vec![label]).fill(ground).borders([None, None, line, between]).id(Area::Setting(spot)).length(Length::Share(wide)));
         }
-        let edge = if matches!(self.at, Spot::Half(_)) { c.accent } else { c.border };
+        let edge = if framed { c.accent } else { c.border };
         let halves = middle(View::row(halves).borders([border(2.0, edge); 4]).length(Length::Fixed(HIGH)));
         // They stay where they are whichever is on show. A narrow window has no room beside them.
         let mut lines = if room < NARROW {

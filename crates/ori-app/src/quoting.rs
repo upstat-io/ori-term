@@ -232,7 +232,7 @@ fn quotes_twice(text: &str) -> String {
 /// The name of what has the terminal of this process now, which may be a shell in a shell. Unlike
 /// its command line that is at hand even for one that is stuck.
 #[cfg(target_os = "linux")]
-fn in_front(first: u32) -> Option<String> {
+pub fn in_front(first: u32) -> Option<String> {
     let of = |pid: &str, what: &str| std::fs::read(format!("/proc/{pid}/{what}")).ok();
     let state = of(&first.to_string(), "stat")?;
     // The name of the program comes before, and may have anything in it.
@@ -244,7 +244,7 @@ fn in_front(first: u32) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn in_front(first: u32) -> Option<String> {
+pub fn in_front(first: u32) -> Option<String> {
     let of = |pid: u32| {
         // SAFETY: plain numbers and bytes, for which zeros are valid.
         let mut all: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -259,7 +259,7 @@ fn in_front(first: u32) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn in_front(_: u32) -> Option<String> {
+pub fn in_front(_: u32) -> Option<String> {
     None
 }
 
@@ -583,15 +583,30 @@ mod tests {
             let (sender, ended) = channel();
             let session = ori_pty::Session::spawn(&spec, ori_pty::Size { rows: 30, columns: 80, width: 0, height: 0 }, |w| Out(sender, w)).unwrap();
             let first = session.pid().unwrap();
-            let until = |name: &str| while in_front(first).as_deref() != Some(name) { std::thread::yield_now() };
+            let until = |name: &str| {
+                let begun = std::time::Instant::now();
+                loop {
+                    let front = in_front(first);
+                    if front.as_deref() == Some(name) {
+                        break;
+                    }
+                    assert!(begun.elapsed() < Duration::from_secs(60), "{name} never came to the front, where {front:?} is");
+                    std::thread::yield_now();
+                }
+            };
             until("bash");
             session.write("cat\r");
             until("cat");
             session.write("\x04");
             until("bash");
-            session.write("sh\r");
-            until("sh");
-            session.write("exit\rexit\r");
+            // The sh of a Mac only starts another shell in its place, and has the name of that one.
+            let (inner, name) = if cfg!(target_os = "macos") { ("zsh -f\r", "zsh") } else { ("sh\r", "sh") };
+            session.write(inner);
+            until(name);
+            session.write("exit\r");
+            // What is typed before the inner one has ended may be lost with it.
+            until("bash");
+            session.write("exit\r");
             ended.recv_timeout(Duration::from_secs(60)).unwrap();
         }
     }

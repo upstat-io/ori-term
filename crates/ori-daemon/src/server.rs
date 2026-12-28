@@ -76,6 +76,8 @@ struct View {
     shell: ShellId,
     /// Goes out in this order, by a thread of its own.
     line: Sender<Out>,
+    /// Ends once all that is out, or cannot be.
+    writes: thread::JoinHandle<()>,
     /// While others show it too. That may be longer than the shell is known here, as it is with
     /// a window that has one alone: what it started may print on.
     shared: Option<Arc<Shared>>,
@@ -373,6 +375,7 @@ impl Server {
         };
         let mut next = Some(first);
         while let Some(received) = next {
+            let lets_go = matches!(received.message, Ok(Ask::End { .. } | Ask::Leave { .. }));
             let done = match received.message {
                 Ok(ask) => self.answer(id, &client, ask, &received.rest),
                 Err(error) => Err(error.into()),
@@ -384,6 +387,19 @@ impl Server {
             }
             // The next may come after days, and the state of a shell is long.
             drop(received.rest);
+            // Nothing more is asked on the line of one shell after this. The window shuts it too,
+            // but a Mac does not always wake one who begins to read just then, and both sides would
+            // wait for each other for good.
+            let view = if lets_go { self.state().views.remove(&id) } else { None };
+            if let Some(View { line, writes, .. }) = view {
+                drop(line);
+                let _ = writes.join();
+                let _ = stream.shutdown(Shutdown::Both);
+                // Closed with something unread in it, it would take from the window what that has
+                // not read yet either.
+                let _ = std::io::copy(&mut &stream, &mut std::io::sink());
+                break;
+            }
             next = receive(&stream).unwrap_or(None);
         }
         // Or it would still be open for a moment when the next daemon begins.
@@ -736,7 +752,7 @@ impl Server {
             return Ok(());
         }
         let ((line, outs), client) = (channel::<Out>(), client.clone());
-        thread::Builder::new().name("view".into()).stack_size(128 << 10).spawn(move || {
+        let writes = thread::Builder::new().name("view".into()).stack_size(128 << 10).spawn(move || {
             for Out { tell, rest, handed } in outs {
                 let client = lock(&client);
                 if send(&client, &tell, With { rest: &rest, handed: handed.as_ref() }).is_err() {
@@ -747,7 +763,7 @@ impl Server {
                 }
             }
         })?;
-        state.views.insert(id, View { shell, line, shared: None });
+        state.views.insert(id, View { shell, line, writes, shared: None });
         Ok(())
     }
 
@@ -1178,6 +1194,42 @@ mod tests {
         assert!(shell.leave(&mut Vec::new));
         scene.until(|all| all.iter().all(|s| s.shell.0 != number));
         scene.end();
+    }
+
+    /// The window does not shut its side here, as if nobody had woken the daemon for that.
+    #[test]
+    fn the_line_of_one_shell_ends_once_its_window_lets_go_and_all_that_was_printed_is_on_it() {
+        for lets_go in [|shell| Ask::End { shell }, |shell| Ask::Leave { shell }] {
+            // More than a line holds, and less than one may be behind.
+            let scene = Scene::new("lets-go", "stty -echo -onlcr; echo go; read a; read b; seq 1 40000; echo end; exec cat");
+            let (slow, quick) = (scene.beside(), scene.beside());
+            for line in [&slow, &quick] {
+                line.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+            }
+            // Whoever has read all of it shows that the other has it on its way.
+            let mut all = Vec::new();
+            while !all.ends_with(b"end\n") {
+                all.extend(printed(&quick).unwrap());
+            }
+            let shell = ShellId(scene.shell.number().unwrap());
+            send(&slow, &lets_go(shell), With::default()).unwrap();
+            // Nobody reads this one any more.
+            send(&slow, &Ask::Watch { on: true }, With::default()).unwrap();
+            let mut got = Vec::new();
+            while let Some(more) = printed(&slow) {
+                got.extend(more);
+            }
+            let wanted = (1..=40_000).map(|n| format!("{n}\n")).collect::<String>() + "end\n";
+            assert!(got.ends_with(wanted.as_bytes()), "{} of {} bytes", got.len(), wanted.len());
+            drop((slow, quick));
+            scene.end();
+        }
+    }
+
+    /// What comes next, if it was printed. None once the line has ended.
+    fn printed(line: &Line) -> Option<Vec<u8>> {
+        let said = receive::<Tell>(line).expect("the line stays open, or is torn")?;
+        Some(if said.message.unwrap() == Tell::Printed { said.rest } else { Vec::new() })
     }
 
     #[test]

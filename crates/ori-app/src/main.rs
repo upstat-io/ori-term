@@ -13,6 +13,7 @@ mod effects;
 mod bindings;
 mod buttons;
 mod choice;
+mod choosing;
 mod chrome;
 mod clipboard;
 mod commands;
@@ -30,6 +31,8 @@ mod find;
 mod finding;
 #[cfg(any(target_os = "macos", test))]
 mod firstask;
+#[cfg(any(target_os = "macos", test))]
+mod oldapp;
 mod flags;
 mod doing;
 mod floats;
@@ -67,6 +70,7 @@ mod percent;
 mod picker;
 mod picking;
 mod picture;
+mod placing;
 mod plugins;
 mod pointer;
 mod printed;
@@ -90,8 +94,10 @@ mod steps;
 mod surface;
 mod system;
 mod tabcolor;
+mod tabgroup;
 mod theme;
 mod timers;
+mod titles;
 mod tmux;
 mod transfer;
 

@@ -77,7 +77,7 @@ pub fn keep_apart(on: bool) {
 pub fn set_apart(pid: u32, what: &str, prints: bool) {
     if WANTED.load(Ordering::Relaxed) {
         let life = i32::try_from(pid).ok().and_then(Pid::from_raw).and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
-        WAITING.lock().unwrap_or_else(PoisonError::into_inner).0.push(Program { pid, life, what: format!("{what} in ori-term"), prints, printed: false, began: Instant::now() });
+        WAITING.lock().unwrap_or_else(PoisonError::into_inner).0.push(Program { pid, life, what: format!("{what} in {}", env!("ORI_NAME")), prints, printed: false, began: Instant::now() });
         WAITS.store(true, Ordering::Release);
     }
 }
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn a_unit_is_written_as_the_bus_reads_it() {
-        let body = unit(7, "bash in ori-term", true);
+        let body = unit(7, "bash in Oriterm", true);
         let body = body.bytes();
         let end = |text: &str| body.windows(text.len()).position(|w| w == text.as_bytes()).unwrap() + text.len();
         assert_eq!(bus::text(body).as_deref(), Some(r"app-ori\x2dterm-7.scope"));

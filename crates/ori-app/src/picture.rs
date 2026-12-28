@@ -11,7 +11,7 @@ use crate::effects::Move;
 use crate::floats::Grip as Edges;
 use crate::overlay::Open;
 use crate::pace::{Rarely, sooner};
-use crate::painting::{self, Front};
+use crate::painting::{self, Front, Piece};
 use crate::pane::Look;
 use crate::room::{Room, grown, quad_rect};
 use crate::screen;
@@ -19,9 +19,10 @@ use crate::scrollbar::{self, Grip, Strip};
 use crate::settings::Style;
 use crate::theme::Theme;
 use crate::themes::look;
+use crate::titles::{Names, Where};
 use crate::views::Views;
 use ori_core::Registry;
-use ori_mux::{Axis, Divider, FloatId, Layout, PaneId, Rect, Side, Tab, TabId};
+use ori_mux::{Axis, Divider, FloatId, GroupId, Layout, PaneId, Rect, Row, Side, Tab, TabId};
 use ori_render::quad::{self, Quad};
 use ori_render::text::Text;
 use ori_ui::{Painted, Ruler, paint};
@@ -36,7 +37,8 @@ const REACH: f64 = 4.0;
 /// How long a corner of a floating pane is along both of its edges.
 const CORNER: f64 = 16.0;
 /// Blinking ends this long after the person last did something, and with it
-/// the last reason to draw.
+/// the last reason to draw. Whoever wants it always has it for as long as the
+/// window has the keyboard.
 const REST: Duration = Duration::from_secs(15);
 
 /// How long the pointer rests on a tab before its picture comes. Once one is
@@ -57,7 +59,9 @@ pub struct Scene<'a> {
     pub consoles: &'a mut Consoles,
     pub asleep: &'a HashMap<ori_mux::ContentId, crate::restore::Was>,
     pub theme: &'a Theme,
-    pub tab_colors: &'a crate::theme::TabColors,
+    pub tab_colors: &'a crate::theme::ProfileColors,
+    /// How the titles of tabs are put together, for each profile that says so.
+    pub tab_formats: &'a crate::titles::ProfileFormats,
     /// Whether tabs show the digits of their keys.
     pub numbers: bool,
     pub text: &'a mut Text,
@@ -74,6 +78,12 @@ pub struct Scene<'a> {
     /// When effects may move.
     pub moves: Move,
     pub controls: &'a Controls,
+}
+
+impl Scene<'_> {
+    pub fn names(&self) -> Names<'_> {
+        Names { consoles: self.consoles, asleep: self.asleep, formats: self.tab_formats }
+    }
 }
 
 /// What lies under the pointer.
@@ -128,6 +138,8 @@ pub enum Hold {
     Link(PaneId),
     /// A tab or pane to be dragged, and where it was pressed.
     Part(ori_mux::Part, (f64, f64)),
+    /// The header of a group, with the same.
+    Group(GroupId, (f64, f64)),
 }
 
 /// What all parts go by.
@@ -150,8 +162,10 @@ pub struct Hand {
     pub hold: Option<Hold>,
     /// Where something dragged would go. Without width, it is between two tabs.
     pub mark: Option<Rect>,
-    /// The tab that is dragged along its bar.
-    pub held: Option<TabId>,
+    /// The tab or the group that is dragged along its bar.
+    pub held: Option<Row>,
+    /// The group that something dragged is in if it is let go now.
+    pub joins: Option<GroupId>,
 }
 
 /// Where the keyboard goes.
@@ -400,7 +414,9 @@ impl Picture {
             layout: basis.layout,
             under: hand.under,
             hold: hand.hold,
-            mark: hand.mark,
+            mark: hand.mark.filter(|mark| !is_gap(mark)),
+            held: hand.held,
+            joins: hand.joins,
             pointer: hand.at.1 as i32,
             preedit: lent.typing.preedit,
             covered: lent.typing.covered,
@@ -414,8 +430,11 @@ impl Picture {
         self.chrome.cursor = None;
         painting::draw(&pieces, basis.room.scale, scene.text, lent.bars.scrolled, &mut self.chrome);
         // Only now is it known how wide the tabs are.
-        let thick = 2 * basis.room.frame().divider;
-        outline_held(&mut self.chrome, hand.held, thick as i32, scene.theme.chrome.accent);
+        let held = held(&self.chrome, lent.window, hand, basis.room.side, basis.room.frame().divider as i32);
+        let color = hand.joins.and_then(|id| lent.window.group(id)).map(|group| painting::group_color(scene.theme, group));
+        let mut pieces: Vec<_> = held.strip.zip(color).map(|(strip, color)| Piece::Fill(strip, color)).into_iter().collect();
+        pieces.extend(held.frame.into_iter().flat_map(|place| painting::outline(place, 2 * basis.room.frame().divider as i32, scene.theme.chrome.accent)));
+        self.chrome.quads.extend(painting::plain(pieces));
     }
 
     /// Opens and closes the picture of a tab as the pointer rests and moves on.
@@ -430,7 +449,7 @@ impl Picture {
 
     /// Adds the picture of a tab, under its place in the bar: the same text, set
     /// as small as it has to be.
-    fn card(&mut self, tab: &Tab, basis: &Basis, scene: &mut Scene) {
+    fn card(&mut self, window: &ori_mux::Window, tab: &Tab, basis: &Basis, scene: &mut Scene) {
         let (room, style) = (&basis.room, basis.style);
         let (Some(at), scale) = (self.area(Area::Tab(tab.id())), room.scale) else { return };
         let (frame, inside) = (room.frame(), room.inside());
@@ -449,11 +468,9 @@ impl Picture {
         };
         let area = quad::Rect { x: x.min(inside.right() - width_all).max(inside.x), y: y.min(inside.bottom() - height_all).max(inside.y), width: width_all, height: height_all };
         let panes = tab.panes();
-        let (mut title, mut detail) = (String::new(), String::new());
-        if let Some(console) = panes.iter().find(|p| p.id == tab.focused()).and_then(|p| scene.consoles.get(&p.content)) {
-            title = console.title().into();
-            detail = console.whereabouts().map_or(console.program.clone(), |d| format!("{}  {}", console.program, d.display()));
-        }
+        let title = scene.names().of(window, tab, Where::Preview);
+        let console = painting::focused(tab).and_then(|c| scene.consoles.get(&c));
+        let detail = console.map(|c| c.whereabouts().map_or(c.program.clone(), |d| format!("{}  {}", c.program, d.display()))).unwrap_or_default();
         let mut card = Painted::default();
         let colors = &scene.theme.chrome;
         paint(&chrome::card(colors, height as f64 / scale, &title, &detail), area, colors.surface, scale, scene.text, &mut card);
@@ -493,7 +510,7 @@ impl Picture {
             let Some(console) = scene.consoles.get_mut(&pane.content) else { continue };
             let typed = console.pane.finding.as_ref().is_some_and(|f| f.typing);
             let focused = typing.focused && !typing.covered && pane.id == tab.focused() && !typed;
-            let blinking = lively && console.pane.blinks(focused);
+            let blinking = (lively || focused && basis.style.blinks_on) && console.pane.blinks(focused);
             blinks |= blinking;
             console.pane.thicken((basis.style.cursor_thickness * basis.scale).round() as i32);
             console.pane.let_through(through);
@@ -562,7 +579,7 @@ impl Picture {
             self.paned = self.quads.len();
             self.quads.extend_from_slice(&self.chrome.quads);
             if let Some(tab) = pictured {
-                self.card(tab, &basis, scene);
+                self.card(lent.window, tab, &basis, scene);
             }
             self.quads.extend_from_slice(&self.over.quads);
             if !scene.text.make_room() {
@@ -659,12 +676,76 @@ fn paint_overlay(basis: &Basis, open: Option<&mut Open>, hover: Option<Area>, pr
     over
 }
 
-/// Draws around the tab that is dragged along a bar, if that bar has it in sight.
-fn outline_held(bar: &mut Painted<Area>, held: Option<TabId>, thick: i32, color: quad::Rgba) {
-    let place = held.and_then(|tab| bar.areas.iter().find(|a| a.0 == Area::Tab(tab)).map(|a| a.1));
-    if let Some(place) = place {
-        bar.quads.extend(painting::plain(painting::outline(place, thick, color).collect()));
+/// Whether a mark is a place between two tabs.
+fn is_gap(mark: &Rect) -> bool {
+    mark.width == 0 || mark.height == 0
+}
+
+/// Around those of some areas that a bar has in sight.
+fn around(bar: &Painted<Area>, all: impl Iterator<Item = Area>) -> Option<quad::Rect> {
+    // A tab of a group stands in from the edge of a list. Its own place is the inner one, which
+    // comes last.
+    let places = all.filter_map(|area| bar.areas.iter().rfind(|a| a.0 == area).map(|a| a.1));
+    places.reduce(|a, b| {
+        let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+        quad::Rect { x, y, width: (a.x + a.width).max(b.x + b.width) - x, height: (a.y + a.height).max(b.y + b.height) - y }
+    })
+}
+
+/// What is left of a place, from left to right or from the top down, with a gap to something
+/// beside it or at its edge.
+fn clear(place: quad::Rect, of: quad::Rect, across: bool, gap: i32) -> quad::Rect {
+    let span = |r: quad::Rect| if across { (r.x, r.x + r.width) } else { (r.y, r.y + r.height) };
+    let ((mut from, mut to), (first, last)) = (span(place), span(of));
+    if first - from < to - last {
+        from = from.max(last + gap);
+    } else {
+        to = to.min(first - gap);
     }
+    let long = (to - from).max(0);
+    if across { quad::Rect { x: from, width: long, ..place } } else { quad::Rect { y: from, height: long, ..place } }
+}
+
+/// What a bar shows of a drag: the line along the group that takes something in, and the frame
+/// around what is dragged, or where it goes.
+#[derive(Debug, Default, PartialEq)]
+struct Held {
+    strip: Option<quad::Rect>,
+    frame: Option<quad::Rect>,
+}
+
+/// The two never touch, nor does the frame touch the colour of any group: lines of two colours
+/// side by side look like one that is broken.
+fn held(bar: &Painted<Area>, window: &ori_mux::Window, hand: &Hand, side: Side, gap: i32) -> Held {
+    let thick = 2 * gap;
+    let row = matches!(side, Side::Top | Side::Bottom);
+    // Where the line of a group is, which is broader for the one that takes something in.
+    let strip = |r: quad::Rect| match side {
+        Side::Top => quad::Rect { y: r.y + r.height - thick, height: thick, ..r },
+        Side::Bottom => quad::Rect { height: thick, ..r },
+        Side::Left | Side::Right => quad::Rect { width: thick, ..r },
+    };
+    let whole = |id| around(bar, std::iter::once(Area::Group(id)).chain(window.members(id).iter().map(|t| Area::Tab(t.id()))));
+    let groups = || window.groups().iter().filter_map(|g| whole(g.id()));
+    let one = |area| around(bar, std::iter::once(area));
+    let header = hand.joins.and_then(|id| one(Area::Group(id)));
+    let joined = hand.joins.and_then(whole).map(strip);
+    let frame = match (hand.held, hand.mark.filter(is_gap)) {
+        (Some(Row::Header(id)), _) => whole(id),
+        (Some(Row::Tab(tab)), _) => one(Area::Tab(tab)).map(|place| match joined {
+            Some(strip) => header.into_iter().fold(clear(place, strip, !row, gap), |place, header| clear(place, header, row, gap)),
+            None => groups().fold(place, |place, group| clear(place, group, row, gap)),
+        }),
+        (None, Some(mark)) => {
+            let line = |mark: Rect| if row { quad::Rect { x: mark.x - gap, width: thick, ..quad_rect(mark) } } else { quad::Rect { y: mark.y - gap, height: thick, ..quad_rect(mark) } };
+            // It moves on behind the header, and keeps its width.
+            let place = header.into_iter().fold(line(mark), |place, header| clear(place, header, row, gap));
+            let place = groups().fold(place, |place, group| clear(place, strip(group), !row, gap));
+            Some(if row { quad::Rect { width: thick, ..place } } else { quad::Rect { height: thick, ..place } })
+        }
+        (None, None) => None,
+    };
+    Held { strip: joined, frame }
 }
 
 #[cfg(test)]
@@ -672,20 +753,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_tab_that_is_dragged_is_outlined_where_it_is_and_no_other() {
-        let place = |x| quad::Rect { x, y: 0, width: 100, height: 36 };
-        let color = Theme::built_in().chrome.accent;
-        let sides = |held| {
-            let areas = vec![(Area::Tab(TabId(1)), place(0)), (Area::Tab(TabId(2)), place(100))];
-            let mut bar = Painted { areas, ..Painted::default() };
-            outline_held(&mut bar, held, 2, color);
-            bar.quads
-        };
-        assert!(sides(None).is_empty(), "nothing is dragged");
-        assert!(sides(Some(TabId(3))).is_empty(), "it is in another window or out of sight");
-        let around = sides(Some(TabId(2)));
-        assert_eq!(around.len(), 4);
-        assert!(around.iter().all(|q| q.x as i32 >= 100 && q.color == color));
+    fn a_place_between_two_tabs_has_no_width_and_is_seen_all_the_same() {
+        let (session, _) = crate::tabgroup::tests::window("..");
+        let hand = Hand { at: (0.0, 0.0), under: Under::Nothing, hold: None, mark: Some(Rect { x: 300, y: 1, width: 0, height: 36 }), held: None, joins: None };
+        let shown = held(&Painted::default(), &session.windows()[0], &hand, Side::Top, 2);
+        assert_eq!(shown, Held { strip: None, frame: Some(quad::Rect { x: 298, y: 1, width: 4, height: 36 }) });
+    }
+
+    #[test]
+    fn what_is_dragged_has_a_frame_that_touches_the_colour_of_no_group() {
+        const GAP: i32 = 2;
+        let (session, _) = crate::tabgroup::tests::window(".aa.bcc.");
+        let window = &session.windows()[0];
+        for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+            let row = matches!(side, Side::Top | Side::Bottom);
+            let cell = |n: usize| if row { quad::Rect { x: 100 * n as i32, y: 0, width: 100, height: 36 } } else { quad::Rect { x: 0, y: 30 * n as i32, width: 200, height: 30 } };
+            let mut bar = Painted::default();
+            for (n, one) in window.rows().enumerate() {
+                bar.areas.push((Area::of(one), cell(n)));
+                if !row && matches!(one, Row::Tab(id) if session.tab(id).unwrap().group().is_some()) {
+                    bar.areas.push((Area::of(one), quad::Rect { x: 12, width: 188, ..cell(n) }));
+                }
+            }
+            let show = |hand: Hand| held(&bar, window, &hand, side, GAP);
+            let hand = Hand { at: (0.0, 0.0), under: Under::Nothing, hold: None, mark: None, held: None, joins: None };
+            let line = |r: quad::Rect, thick| match side {
+                Side::Top => quad::Rect { y: r.y + r.height - thick, height: thick, ..r },
+                Side::Bottom => quad::Rect { height: thick, ..r },
+                Side::Left | Side::Right => quad::Rect { width: thick, ..r },
+            };
+            // All that has the colour of a group while something goes into one of them.
+            let colored = |joins: Option<GroupId>| {
+                let of = |(n, one)| match one {
+                    Row::Header(id) if joins == Some(id) => Some(cell(n)),
+                    Row::Header(_) => Some(line(cell(n), GAP)),
+                    Row::Tab(id) => session.tab(id)?.group().map(|g| line(cell(n), if joins == Some(g) { 2 * GAP } else { GAP })),
+                };
+                window.rows().enumerate().filter_map(of).collect::<Vec<_>>()
+            };
+            let apart = |a: quad::Rect, b: quad::Rect| a.x + a.width + GAP <= b.x || b.x + b.width + GAP <= a.x || a.y + a.height + GAP <= b.y || b.y + b.height + GAP <= a.y;
+            for (n, tab) in window.rows().enumerate().filter_map(|(n, one)| if let Row::Tab(id) = one { Some((n, id)) } else { None }) {
+                let joins = session.tab(tab).unwrap().group();
+                let shown = show(Hand { held: Some(Row::Tab(tab)), joins, ..hand });
+                let frame = shown.frame.unwrap();
+                assert!(colored(joins).into_iter().all(|c| apart(frame, c)), "{side:?}, row {n}: {shown:?}");
+                assert_eq!(shown.strip.is_some(), joins.is_some());
+                // It is still that of the whole tab, but for what keeps it apart.
+                let (long, whole) = if row { (frame.width, 100) } else { (frame.height, 30) };
+                assert!(long >= whole - 2 * GAP, "{side:?}, row {n}: {frame:?}");
+            }
+            for (n, one) in window.rows().enumerate() {
+                let joins = match one {
+                    Row::Header(id) => Some(id),
+                    Row::Tab(id) => session.tab(id).unwrap().group(),
+                };
+                // The place behind each row, where something else is to go.
+                let after = cell(n + 1);
+                // A list has an edge of its own, on which no row begins.
+                let mark = if row { Rect { x: after.x, y: 0, width: 0, height: 36 } } else { Rect { x: -2, y: after.y, width: 202, height: 0 } };
+                let shown = show(Hand { mark: Some(mark), joins, ..hand });
+                let frame = shown.frame.unwrap();
+                assert!(colored(joins).into_iter().all(|c| apart(frame, c)), "{side:?}, behind row {n}: {shown:?}");
+                assert_eq!(if row { frame.width } else { frame.height }, 2 * GAP);
+                if let Row::Header(id) = one {
+                    // A group is framed as one.
+                    let whole = show(Hand { held: Some(one), ..hand });
+                    let members = window.members(id).len() as i32;
+                    let wanted = if row { quad::Rect { width: 100 * (1 + members), ..cell(n) } } else { quad::Rect { height: 30 * (1 + members), ..cell(n) } };
+                    assert_eq!(whole, Held { strip: None, frame: Some(wanted) });
+                }
+            }
+            assert_eq!(show(Hand { held: Some(Row::Tab(TabId(999))), ..hand }), Held::default(), "it is in another window or out of sight");
+        }
     }
 
     #[test]
@@ -743,6 +882,7 @@ mod tests {
                 list: 200.0,
                 contrast: 1.0,
                 blink: Duration::from_millis(500),
+                blinks_on: false,
                 cursor_thickness: 0.0,
                 grips: true,
                 scrollbar: Shows::Never,
@@ -760,7 +900,7 @@ mod tests {
                 text: Text::new(TextOptions::default(), 1024),
                 room: crate::room::tests::room(),
                 style,
-                hand: Hand { at: (500.0, 300.0), under: Under::Nothing, hold: None, mark: None, held: None },
+                hand: Hand { at: (500.0, 300.0), under: Under::Nothing, hold: None, mark: None, held: None, joins: None },
                 focused: true,
                 strips: Vec::new(),
                 open: None,
@@ -796,8 +936,8 @@ mod tests {
                     self.strips.push(Strip { pane: id, rect: console.strip(), live: false, bar: None });
                 }
             }
-            let (asleep, registry, views, controls, tab_colors) = (HashMap::new(), Registry::default(), Views::default(), Controls::default(), Default::default());
-            let mut scene = Scene { session: &self.session, consoles: &mut self.consoles, asleep: &asleep, theme: &self.theme, tab_colors: &tab_colors, numbers: false, text: &mut self.text, registry: &registry, views: &views, together: &self.together, mode: None, problem: None, signs: Vec::new(), moves: Move::Changes, controls: &controls };
+            let (asleep, registry, views, controls, tab_colors, tab_formats) = (HashMap::new(), Registry::default(), Views::default(), Controls::default(), Default::default(), Default::default());
+            let mut scene = Scene { session: &self.session, consoles: &mut self.consoles, asleep: &asleep, theme: &self.theme, tab_colors: &tab_colors, tab_formats: &tab_formats, numbers: false, text: &mut self.text, registry: &registry, views: &views, together: &self.together, mode: None, problem: None, signs: Vec::new(), moves: Move::Changes, controls: &controls };
             let asked = &self.asked;
             let buttons = || {
                 asked.set(asked.get() + 1);
@@ -917,6 +1057,12 @@ mod tests {
             let made = stage.compose(at);
             assert_eq!((made.new, made.again), (new, again.map(|ms| stage.after(ms))), "at {at}");
         }
+        // Whoever wants it always has it on and on, but only where the keyboard is.
+        stage.style.blinks_on = true;
+        assert_eq!(stage.compose(60_000).again, Some(stage.after(60_500)));
+        stage.focused = false;
+        assert_eq!(stage.compose(61_000).again, None, "another window has the keyboard");
+        (stage.focused, stage.style.blinks_on) = (true, false);
         // The next key starts it again.
         stage.picture.lit = stage.after(16000);
         assert_eq!(stage.compose(16000).again, Some(stage.after(16500)));

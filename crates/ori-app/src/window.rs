@@ -10,7 +10,6 @@ use crate::floats;
 use crate::console::{Consoles, Site};
 use crate::graphics::{Canvas, Graphics, Shown};
 use crate::overlay::Overlay;
-use crate::painting;
 use crate::pace::{Pictures, Title, sooner};
 use crate::picture::{Basis, ForBars, ForPanes, Hand, Lent, Picture, Typing};
 pub use crate::picture::{Hold, Scene, Under};
@@ -18,8 +17,9 @@ use crate::room::{Room, quad_rect};
 use crate::scrollbar::{Shows, Strip};
 use crate::settings::{Bar, Edge, Full, LEAST_LIST, MOST_LIST, Now, Style};
 use crate::system::{self, Native};
+use crate::titles::Where;
 use anyhow::{Context, Result};
-use ori_mux::{FloatId, Frame, Layout, PaneId, Rect, Side, Tab, TabId, WindowId};
+use ori_mux::{FloatId, Frame, GroupId, Layout, PaneId, Rect, Row, Side, Tab, WindowId};
 use ori_render::capture::Shot;
 use ori_render::quad;
 use ori_render::software;
@@ -156,9 +156,11 @@ pub struct Window {
     pub hold: Option<(Button, Hold)>,
     /// Where something dragged would go. Without width, it is between two tabs.
     pub mark: Option<Rect>,
-    /// The tab that is dragged along this bar. It is already where letting go leaves it, and
-    /// is outlined there.
-    pub held: Option<TabId>,
+    /// The tab or the group that is dragged along this bar. It is already where letting go
+    /// leaves it, and is outlined there.
+    pub held: Option<Row>,
+    /// The group here that something dragged is in if it is let go now.
+    pub joins: Option<GroupId>,
     /// The last press, to tell a double click.
     pub pressed: Option<(Instant, Under)>,
     /// How many were shown so far.
@@ -275,6 +277,7 @@ impl Window {
             hold: None,
             mark: None,
             held: None,
+            joins: None,
             pressed: None,
             frames: 0,
             caret: Caret::default(),
@@ -498,6 +501,10 @@ impl Window {
     }
 
     pub fn entitle(&mut self, title: &str) {
+        // Nothing is known yet of what a pane shows that was just taken up.
+        if title.is_empty() {
+            return;
+        }
         if let Some(title) = self.title.give(title, Instant::now()) {
             self.handle.set_title(title);
             self.entitled = title.into();
@@ -541,7 +548,7 @@ impl Window {
         self.cells = text.cells(self.font_size * self.handle.scale_factor() as f32, self.style.line_height);
         self.layout = tab.layout(&self.frame());
         let shown = self.layout.shown().filter_map(|(id, area)| Some((tab.panes().into_iter().find(|p| p.id == id)?, area)));
-        let (mut result, mut title) = (Ok(()), None);
+        let mut result = Ok(());
         let mut strips = Vec::new();
         let around = self.around();
         for (pane, area) in shown {
@@ -560,12 +567,6 @@ impl Window {
                 let (live, bar) = was.map_or((false, None), |s| (s.live, s.bar.take()));
                 strips.push(Strip { pane: pane.id, rect: console.strip(), live, bar });
             }
-            if pane.id == tab.focused() {
-                title = Some(tab.name().unwrap_or(console.title()).to_string());
-            }
-        }
-        if let Some(title) = title {
-            self.entitle(&title);
         }
         self.strips = strips;
         self.refresh();
@@ -596,7 +597,7 @@ impl Window {
         let lent = Lent {
             window,
             basis: Basis { room, scale: handle.scale_factor(), font_size: self.font_size, style: &self.style, layout: &self.layout },
-            hand: Hand { at: self.pointer, under: self.under, hold: self.hold.map(|h| h.1), mark: self.mark, held: self.held },
+            hand: Hand { at: self.pointer, under: self.under, hold: self.hold.map(|h| h.1), mark: self.mark, held: self.held, joins: self.joins },
             typing: Typing { focused: self.focused, covered: self.overlay.is_some(), preedit: &self.preedit },
             bars: ForBars { buttons: &|| native.buttons(handle, ours), scrolled: &mut self.scrolled, previews: self.preview },
             panes: ForPanes { ground, strips: &mut self.strips, behind: &mut self.behind },
@@ -746,11 +747,11 @@ impl Window {
             return;
         }
         let Some(window) = scene.session.window(self.id) else { return };
-        let title = |tab: &Tab| tab.name().map(String::from).or_else(|| painting::title(scene, painting::focused(tab)?)).unwrap_or_default();
+        let title = |tab: &Tab| scene.names().of(window, tab, Where::Bar);
         let active = window.active();
         let sight = Sight {
             title: self.entitled.clone(),
-            tabs: window.tabs().iter().map(|t| (t.id(), title(t), t.id() == active.id())).collect(),
+            tabs: window.shown().map(|t| (t.id(), title(t), t.id() == active.id())).collect(),
             panes: active.panes().iter().filter(|p| self.layout.pane(p.id).is_some()).map(|p| (p.id, p.content)).collect(),
             focused: active.focused(),
             areas: self.areas(),
@@ -780,14 +781,9 @@ impl Window {
             state["together"] = json!(together.contains(&pane.content));
             state
         };
-        let tab = |tab: &Tab| {
-            json!({
-                "id": tab.id().0, "name": tab.name(), "color": tab.color(), "active": tab.id() == window.active().id(), "zoomed": tab.is_zoomed(), "floats": floats::state(tab),
-                "panes": tab.panes().iter().map(|p| pane(tab, p)).collect::<Vec<_>>(),
-            })
-        };
+        let tab = |tab: &Tab| tab_state(window, tab, tab.panes().iter().map(|p| pane(tab, p)).collect());
         json!({
-            "id": self.id.0, "title": self.entitled, "focused": self.focused, "marked": self.mark.map(quad_rect).or_else(|| self.area(Area::Tab(self.held?))).map(|m| [m.x, m.y, m.width, m.height]), "frames": self.frames, "on_gpu": matches!(self.canvas, Some(Canvas::Gpu(_))), "scale": self.handle.scale_factor(), "font_size": self.font_size,
+            "id": self.id.0, "title": self.entitled, "focused": self.focused, "marked": self.mark.map(quad_rect).or_else(|| self.area(Area::of(self.held?))).map(|m| [m.x, m.y, m.width, m.height]), "frames": self.frames, "on_gpu": matches!(self.canvas, Some(Canvas::Gpu(_))), "scale": self.handle.scale_factor(), "font_size": self.font_size,
             "position": self.handle.outer_position().ok().map(|p| [p.x, p.y]), "width": size.width, "height": size.height, "cell": { "width": self.cells.width, "height": self.cells.height },
             "pointer_hidden": self.vanished,
             "overlay": self.overlay.as_ref().map(|o| o.state(tells.all)),
@@ -869,6 +865,15 @@ pub fn is_shortcut(text: &str, mods: Mods) -> bool {
     let mut letters = text.chars();
     let control = letters.next().is_some_and(|c| c.is_control()) && letters.next().is_none();
     control && mods.has(Mods::CTRL) && [Mods::SHIFT, Mods::ALT, Mods::SUPER].iter().any(|&more| mods.has(more))
+}
+
+/// What the state of the app says of a tab, with that of its panes.
+pub fn tab_state(window: &ori_mux::Window, tab: &Tab, panes: Vec<Value>) -> Value {
+    let (colors, formats) = (tab.colors(), tab.formats());
+    json!({
+        "id": tab.id().0, "name": tab.name(), "color": tab.color(), "background": colors.back, "text_color": colors.text, "title_format": formats.local.text(), "title_format_remote": formats.remote.text(),
+        "active": tab.id() == window.active().id(), "chosen": window.is_chosen(tab.id()), "zoomed": tab.is_zoomed(), "floats": floats::state(tab), "panes": panes,
+    })
 }
 
 #[cfg(test)]

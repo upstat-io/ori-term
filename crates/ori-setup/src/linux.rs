@@ -219,6 +219,9 @@ fn install(places: &Places, asked: &Asked) -> Result<()> {
         crate::update::answer(&folder, yes)?;
     }
     println!("{}", words::done(APP));
+    if !asked.quiet && before.is_some() && has_window(&places.lib) {
+        println!("\n{}", words::OPEN_WINDOW);
+    }
     // An update changes nothing about what the desktop opens.
     if before.is_none() {
         let done = places.lock().and_then(|_lock| {
@@ -384,12 +387,25 @@ fn starting(entry: &str, command: &Path) -> String {
     entry.lines().map(line).collect()
 }
 
-/// The files of all programs that run from this folder, named from it. The system names a program
-/// by its real path, and a home may be reached through a link.
-fn running(lib: &Path) -> Vec<PathBuf> {
+/// All programs that run from this folder, by where the system tells of them, with their files as
+/// named from the folder. The system names a program by its real path, and a home may be reached
+/// through a link.
+fn programs(lib: &Path) -> Vec<(PathBuf, PathBuf)> {
     let real = fs::canonicalize(lib).unwrap_or_else(|_| lib.into());
-    let programs = fs::read_dir("/proc").into_iter().flatten().flatten();
-    programs.filter_map(|p| Some(fs::read_link(p.path().join("exe")).ok()?.strip_prefix(&real).ok()?.into())).collect()
+    let all = fs::read_dir("/proc").into_iter().flatten().flatten().map(|p| p.path());
+    all.filter_map(|p| Some((fs::read_link(p.join("exe")).ok()?.strip_prefix(&real).ok()?.into(), p))).map(|(file, p)| (p, file)).collect()
+}
+
+fn running(lib: &Path) -> Vec<PathBuf> {
+    programs(lib).into_iter().map(|(_, file)| file).collect()
+}
+
+/// Whether the app has a window open, or waits in the background to show one. What keeps shells and
+/// what talks to a window are the same program. A word tells them what to be, while a window is
+/// started with options or nothing.
+fn has_window(lib: &Path) -> bool {
+    let told = |program: &Path| fs::read(program.join("cmdline")).unwrap_or_default().split(|b| *b == 0).nth(1).is_some_and(|word| !word.is_empty() && !word.starts_with(b"-"));
+    programs(lib).iter().any(|(program, file)| file.ends_with(APP) && !told(program))
 }
 
 /// Deletes versions and unfinished ones, but for those to keep and those that still run.
@@ -454,7 +470,7 @@ mod tests {
 
     #[test]
     fn the_menu_starts_the_program_where_it_is() {
-        let entry = "[Desktop Entry]\nTryExec=ori-term\nExec=ori-term\nName=Ori Term\n[Desktop Action window]\nExec=ori-term --dropdown\n";
+        let entry = "[Desktop Entry]\nTryExec=ori-term\nExec=ori-term\nName=Oriterm\n[Desktop Action window]\nExec=ori-term --dropdown\n";
         let made = starting(entry, Path::new("/home/an na/$x/50%/.local/bin/ori-term"));
         assert!(made.contains("\nExec=\"/home/an na/\\\\$x/50%%/.local/bin/ori-term\"\n"), "{made}");
         assert!(made.contains("\nExec=\"/home/an na/\\\\$x/50%%/.local/bin/ori-term\" --dropdown\n"), "{made}");

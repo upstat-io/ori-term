@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>com.elucidsoft.ori-term</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <name>Ori Term</name>
+  <name>Oriterm</name>
   <summary>Terminal with tabs, split panes, and a settings screen</summary>
   <description>
     <p>This GPU-accelerated terminal has multiple windows, tabs, split panes, and floating panes. Customize it on a settings screen or in a settings file, and add features with plugins.</p>

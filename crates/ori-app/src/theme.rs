@@ -46,7 +46,7 @@ pub struct Chrome {
 /// hard to tell apart, or could not be seen in a dark or in a light theme.
 pub const TAB_COLORS: [(&str, u8); 6] = [("red", 1), ("yellow", 3), ("green", 2), ("cyan", 6), ("blue", 4), ("magenta", 5)];
 /// Such colours by the name of a profile, and that of tabs without one.
-pub type TabColors = std::collections::BTreeMap<Option<String>, String>;
+pub type ProfileColors = std::collections::BTreeMap<Option<String>, ori_mux::TabColors>;
 /// What a thin line needs to be seen (WCAG 2.1, 1.4.11).
 const SEEN: f64 = 3.0;
 
@@ -58,6 +58,77 @@ pub fn tab_color(said: &str) -> Option<String> {
     }
     let [r, g, b] = said.starts_with('#').then(|| ori_theme::color::parse(&said))??.rgb;
     Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
+/// The same for one that somebody gave to a tab or a group. None for an empty text, which takes
+/// the colour away.
+pub fn given_color(said: &str) -> anyhow::Result<Option<String>> {
+    let said = said.trim();
+    let color = tab_color(said);
+    if color.is_none() && !said.is_empty() {
+        anyhow::bail!("Unknown tab color \"{said}\". Use {}, or a hex code such as #33aa55.", TAB_COLORS.map(|c| c.0).join(", "));
+    }
+    Ok(color)
+}
+
+/// The colours that a tab has of its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Worn {
+    pub stripe: Option<Rgb>,
+    pub back: Option<Rgb>,
+    pub text: Option<Rgb>,
+}
+
+/// What a tab is drawn with in the state that it is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dress {
+    pub fill: Rgba,
+    pub title: Rgba,
+    pub stripe: Option<Rgba>,
+    /// For everything else in it. All of these are seen on its ground.
+    pub colors: Chrome,
+}
+
+/// How much of its own ground a tab shows under the pointer, and how much at rest. The active one
+/// shows all of it, so that it stands out among others of the same colour.
+const UNDER_POINTER: f64 = 0.55;
+const AT_REST: f64 = 0.35;
+
+impl Dress {
+    pub fn new(chrome: &Chrome, worn: &Worn, active: bool, hovered: bool) -> Self {
+        let (plain, title, much) = match (active, hovered) {
+            (true, _) => (chrome.base, chrome.text_bright, 1.0),
+            (false, true) => (chrome.hover, chrome.text, UNDER_POINTER),
+            (false, false) => (chrome.surface, chrome.text_muted, AT_REST),
+        };
+        if worn.back.is_none() && worn.text.is_none() {
+            return Self { fill: plain, title, stripe: worn.stripe.map(opaque), colors: *chrome };
+        }
+        let ground = worn.back.map_or(rgb(plain), |back| ori_theme::color::mix(rgb(plain), back, much));
+        // Checked against what is behind it in this very state, as a ground that fades may leave
+        // a text behind that suited the full one.
+        let read = |ink: Rgba| opaque(seen(rgb(ink), ground, READABLE));
+        let colors = Chrome {
+            text: read(chrome.text),
+            text_muted: read(chrome.text_muted),
+            text_bright: read(chrome.text_bright),
+            accent: read(chrome.accent),
+            danger: read(chrome.danger),
+            ..*chrome
+        };
+        Self { fill: opaque(ground), title: read(worn.text.map_or(title, opaque)), stripe: worn.stripe.map(|stripe| opaque(seen(stripe, ground, SEEN))), colors }
+    }
+}
+
+fn rgb([r, g, b, _]: Rgba) -> Rgb {
+    [r, g, b]
+}
+
+/// As `legible`, but one in the very colour of its ground is moved too. Programs hide text that
+/// way on purpose, while here it only happens when two choices meet.
+fn seen(ink: Rgb, ground: Rgb, least: f64) -> Rgb {
+    let [r, g, b] = ink;
+    legible(if ink == ground { [r ^ 1, g, b] } else { ink }, ground, least)
 }
 
 impl Theme {
@@ -286,6 +357,9 @@ mod tests {
         for wrong in ["", "#", "#12345", "pink", "rgb:11/22/33", "33aa55", "\u{202e}red"] {
             assert_eq!(tab_color(wrong), None, "{wrong}");
         }
+        assert_eq!((given_color(" ").unwrap(), given_color("Red").unwrap()), (None, Some("red".into())));
+        let refused = given_color("pink").unwrap_err().to_string();
+        assert!(["\"pink\"", "red, yellow, green, cyan, blue, magenta", "#33aa55"].iter().all(|said| refused.contains(said)), "{refused}");
     }
 
     #[test]
@@ -304,6 +378,57 @@ mod tests {
             }
         }
         assert_eq!(Theme::built_in().of_tab("#010203"), Some([1, 2, 3]), "a number is as it was asked for");
+    }
+
+    #[test]
+    fn everything_in_a_tab_is_seen_on_any_ground_in_every_state() {
+        let contrast = |ink: Rgba, ground: Rgba| ori_vt::palette::contrast(rgb(ink), rgb(ground));
+        for name in built_in_names() {
+            let theme = Theme::from(&built_in(name).unwrap());
+            let chrome = theme.chrome;
+            let steps = [0, 64, 128, 192, 255];
+            let mut grounds: Vec<Rgb> = steps.into_iter().flat_map(|r| steps.into_iter().flat_map(move |g| steps.into_iter().map(move |b| [r, g, b]))).collect();
+            grounds.extend(TAB_COLORS.iter().filter_map(|c| theme.of_tab(c.0)));
+            grounds.extend([chrome.base, chrome.surface, chrome.hover, chrome.accent, chrome.danger].map(rgb));
+            for back in grounds {
+                for (active, hovered) in [(true, false), (false, true), (false, false)] {
+                    // The last one is the ground itself, which nobody could read.
+                    for text in [None, Some([255; 3]), Some([0; 3]), Some([200, 30, 30]), Some(back)] {
+                        let dress = Dress::new(&chrome, &Worn { stripe: Some(back), back: Some(back), text }, active, hovered);
+                        let c = dress.colors;
+                        for ink in [dress.title, c.text, c.text_muted, c.text_bright, c.accent, c.danger] {
+                            assert!(contrast(ink, dress.fill) >= READABLE, "{name}: {ink:?} on {:?}, chosen {text:?} on {back:?}", dress.fill);
+                        }
+                        assert!(contrast(dress.stripe.unwrap(), dress.fill) >= SEEN, "{name}: the stripe on {back:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tab_without_a_ground_or_text_of_its_own_looks_as_ever() {
+        let chrome = Theme::built_in().chrome;
+        let worn = Worn { stripe: Some([1, 2, 3]), ..Worn::default() };
+        for (active, hovered, fill, title) in [(true, false, chrome.base, chrome.text_bright), (true, true, chrome.base, chrome.text_bright), (false, true, chrome.hover, chrome.text), (false, false, chrome.surface, chrome.text_muted)] {
+            assert_eq!(Dress::new(&chrome, &worn, active, hovered), Dress { fill, title, stripe: Some([1, 2, 3, 255]), colors: chrome });
+        }
+    }
+
+    #[test]
+    fn of_tabs_with_one_ground_the_active_one_shows_the_most_of_it() {
+        for name in built_in_names() {
+            let theme = Theme::from(&built_in(name).unwrap());
+            for (said, _) in TAB_COLORS {
+                let back = theme.of_tab(said).unwrap();
+                let far = |active, hovered| {
+                    let fill = rgb(Dress::new(&theme.chrome, &Worn { back: Some(back), ..Worn::default() }, active, hovered).fill);
+                    fill.iter().zip(back).map(|(a, b)| i32::from(a.abs_diff(b))).sum::<i32>()
+                };
+                let (active, under, rest) = (far(true, false), far(false, true), far(false, false));
+                assert!(active == 0 && under > 20 && rest > under + 20, "{name}, {said}: {active} {under} {rest}");
+            }
+        }
     }
 
     #[test]

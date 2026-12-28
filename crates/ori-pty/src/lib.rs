@@ -15,7 +15,7 @@ mod unix;
 pub mod windows;
 
 pub use home::host;
-pub use running::{Question, family};
+pub use running::{Question, Running, family};
 pub use system::{Terminal, shell};
 #[cfg(unix)]
 pub use unix::{open_more, peer, program};
@@ -89,6 +89,11 @@ pub trait Source: Send {
     /// program that is stuck on a network folder.
     fn running_within(&self, _: &Question) -> Result<Option<String>, Late> {
         Ok(self.running())
+    }
+    /// The same with its arguments, from one look, so that both are of one program. None also where
+    /// nobody can say them. They can hold secrets, and are for nothing that others read.
+    fn command_within(&self, _: &Question) -> Result<Option<Running>, Late> {
+        Ok(None)
     }
     /// Where the process in the foreground is.
     fn directory(&self) -> Option<PathBuf>;
@@ -652,6 +657,13 @@ impl Session {
     pub fn foreground_pid(&self) -> Option<u32> {
         self.master.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.foreground(self.pid)
     }
+
+    /// Has `look` see what is in the foreground, for no longer than the question has time.
+    fn look<T: Send + 'static>(&self, question: &Question, look: fn(Option<u32>, u32, &Question) -> Option<T>) -> Result<Option<T>, Late> {
+        let Some(foreground) = self.foreground_pid() else { return Ok(None) };
+        let (first, asked) = (self.pid, question.clone());
+        within(question.left(), move || look(first, foreground, &asked))
+    }
 }
 
 impl Source for Session {
@@ -674,9 +686,11 @@ impl Source for Session {
     }
 
     fn running_within(&self, question: &Question) -> Result<Option<String>, Late> {
-        let Some(foreground) = self.foreground_pid() else { return Ok(None) };
-        let (first, asked) = (self.pid, question.clone());
-        within(question.left(), move || running::on(first, foreground, &asked))
+        self.look(question, running::on)
+    }
+
+    fn command_within(&self, question: &Question) -> Result<Option<Running>, Late> {
+        self.look(question, running::with_arguments)
     }
 
     fn directory(&self) -> Option<PathBuf> {
@@ -845,6 +859,20 @@ mod tests {
         while session.running_within(&Question::within(LIMIT)) == Err(Late) {}
         session.writer().write("\n");
         while session.running_within(&Question::within(LIMIT)) != Ok(Some("cat".into())) {}
+    }
+
+    #[test]
+    fn what_runs_is_told_with_its_arguments_each_by_itself() {
+        let (session, receiver) = start(&shell(r#"echo up; read a; exec grep -e "a b" -e "" -e 'c"d\' -"#));
+        until(&receiver, &mut String::new(), "up");
+        session.writer().write("\n");
+        let ask = || session.command_within(&Question::within(LIMIT));
+        let running = std::iter::repeat_with(ask).find_map(|r| r.ok().flatten().filter(|r| r.name == "grep")).unwrap();
+        assert_eq!(running.arguments.unwrap(), ["-e", "a b", "-e", "", "-e", "c\"d\\", "-"]);
+        assert_eq!(session.running_within(&Question::within(LIMIT)), Ok(Some("grep".into())));
+        // A shell that waits is nothing at work here either.
+        let (session, _receiver) = start(&Spec { command: vec!["/bin/sh".into()], ..Spec::default() });
+        assert_eq!(session.command_within(&Question::within(LIMIT)), Ok(None));
     }
 
     #[test]

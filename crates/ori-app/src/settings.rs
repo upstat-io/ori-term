@@ -69,6 +69,7 @@ impl App {
             }
         }
         self.consoles.values_mut().for_each(|c| c.follow(&self.settings));
+        self.follow_formats(&was.tab_formats);
         self.restyle();
         // After the colors, which lie over all of a window on some desktops.
         for window in &mut self.windows {

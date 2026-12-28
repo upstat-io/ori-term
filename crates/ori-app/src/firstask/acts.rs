@@ -71,11 +71,15 @@ impl App {
         self.follow_default();
         let state = self.settings.state();
         let plain = self.is_plain() && self.options.workspace.is_none() && self.options.dropdown.is_none() && !system::was_handed();
-        if !plain || Kept::read(&state) != Some(Kept::Open) || system::in_place().is_none() {
+        if !plain || system::in_place().is_none() {
             return;
         }
         let shown = self.windows.iter().position(|w| w.focused).or(self.windows.len().checked_sub(1));
         let Some(at) = shown.filter(|at| self.windows[*at].overlay.is_none()) else { return };
+        // One question at a start. The other one waits for the next.
+        if self.asks_for_old_app(at) || Kept::read(&state) != Some(Kept::Open) {
+            return;
+        }
         // It counts as asked from here on, whatever comes of it.
         if let Err(why) = Kept::forget(&state) {
             return self.note(Err(why.into()));

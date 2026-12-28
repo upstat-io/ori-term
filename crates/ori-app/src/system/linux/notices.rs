@@ -159,7 +159,7 @@ fn told(notice: &Notice, replaces: u32, markup: bool) -> Body {
     let mut out = Body::default();
     let shown = notice.icons.iter().map(String::as_str).chain([notice.app.as_str()]).find_map(icon);
     let badge = notice.badges.iter().map(String::as_str).find_map(icon);
-    out.text("Ori Term").number(replaces).text(badge.or(shown).unwrap_or("ori-term")).text(&notice.title).text(&body);
+    out.text(env!("ORI_NAME")).number(replaces).text(badge.or(shown).unwrap_or("ori-term")).text(&notice.title).text(&body);
     out.list(4, |out| {
         // The name of the first is not shown: it is a click on the whole.
         out.text("default").text("Show pane");
@@ -330,7 +330,9 @@ mod tests {
         (0..100).for_each(|n| service.show(1, Notice::new(&format!("n{n}"), "")));
         out.write_all(&said(2, to, "", Body::default().number(77))).unwrap();
         let (to, next) = call(&mut stream);
-        assert!(has(&next, "n99\0") && next[16..].starts_with(&77u32.to_le_bytes()));
+        // Behind the name of the app, which has its length before it and a zero at its end.
+        let replaces = (4 + env!("ORI_NAME").len() + 1).next_multiple_of(4);
+        assert!(has(&next, "n99\0") && next[replaces..].starts_with(&77u32.to_le_bytes()));
         out.write_all(&said(2, to, "", Body::default().number(77))).unwrap();
 
         // Somebody else's is not ours.

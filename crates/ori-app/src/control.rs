@@ -106,18 +106,33 @@ pub fn write_private(path: impl AsRef<std::path::Path>, bytes: &[u8]) -> std::io
 /// screen, that the person typed, selected or looks for, or that is in a list. Titles, and what a
 /// program tells the terminal of itself, are none of those. Whatever is not named here is left
 /// out for those who may not read screens, so something new is kept back until it is put here.
-const OF_A_WINDOW: [&str; 22] = [
+const OF_A_WINDOW: [&str; 23] = [
     "id", "title", "focused", "marked", "frames", "on_gpu", "scale", "font_size", "position", "width", "height", "cell", "pointer_hidden", "pictured", "dividers", "areas", "mode", "hidden", "dropdown", "left_out",
     // These hold more, and are looked through.
-    "overlay", "tabs",
+    "overlay", "tabs", "groups",
 ];
-const OF_A_TAB: [&str; 8] = ["id", "name", "color", "active", "zoomed", "floats", "left_out", "panes"];
+const OF_A_TAB: [&str; 14] = ["id", "name", "color", "background", "text_color", "title_format", "title_format_remote", "group", "active", "chosen", "zoomed", "floats", "left_out", "panes"];
+/// Its name is one that a person gave, like that of a tab.
+const OF_A_GROUP: [&str; 6] = ["id", "name", "color", "folded", "tabs", "left_out"];
 const OF_A_PANE: [&str; 39] = [
     "id", "title", "tab_title", "program", "contexts", "running", "variables", "flags", "doing", "tmux", "directory", "watches", "news", "done", "area", "origin", "rows", "columns", "first_line", "text_steps", "shift", "lines", "cursor", "alternate", "mouse", "drops", "drags", "ended", "selected", "asleep", "focused",
     "scrollbar", "together", "left_out", "unknown",
     // What is known of one that is not restored yet.
     "profile", "host", "shell", "beside",
 ];
+
+/// Says in the state of a window which groups its tabs form, and with each tab in which it is.
+fn tell_groups(window: &ori_mux::Window, state: &mut Value) {
+    let one = |g: &ori_mux::Group| {
+        let tabs: Vec<_> = window.members(g.id()).iter().map(|t| t.id().0).collect();
+        json!({ "id": g.id().0, "name": g.name(), "color": g.color(), "folded": g.is_folded(), "tabs": tabs })
+    };
+    state["groups"] = window.groups().iter().map(one).collect();
+    let told = state.get_mut("tabs").and_then(Value::as_array_mut).into_iter().flatten();
+    for (tab, state) in window.tabs().iter().zip(told) {
+        state["group"] = json!(tab.group().map(|g| g.0));
+    }
+}
 
 /// Leaves out of the state of a window what only those may know who may read screens, and says
 /// where something is missing.
@@ -138,6 +153,7 @@ pub fn without_texts(window: &mut Value) {
     if let Some(overlay) = window.get_mut("overlay") {
         keep(overlay, &["id"]);
     }
+    each(window, "groups").for_each(|group| keep(group, &OF_A_GROUP));
     for tab in each(window, "tabs") {
         keep(tab, &OF_A_TAB);
         for pane in each(tab, "panes") {
@@ -216,7 +232,9 @@ pub fn commands() -> Vec<Declared> {
             let problem = json!(if !all && problem == app.settings.problem() { app.settings.problem_place() } else { problem });
             let tells = crate::console::Tells { all, texts, runs: ori_pty::Question::within(crate::typing::PATIENCE) };
             let state = |w: &crate::window::Window| {
-                let mut state = w.state(app.session.window(w.id)?, &app.consoles, &app.asleep, &app.together, &tells);
+                let window = app.session.window(w.id)?;
+                let mut state = w.state(window, &app.consoles, &app.asleep, &app.together, &tells);
+                tell_groups(window, &mut state);
                 state["problem"] = problem.clone();
                 state["mode"] = json!(app.keying.mode().map(|m| &m.name));
                 state["signs"] = app.signs(w.id).iter().map(|s| s.says.as_str()).collect();
@@ -356,7 +374,7 @@ pub fn commands() -> Vec<Declared> {
         ).needs(&[Right::Input]),
         act(
             "input.wheel",
-            "Scrolls as if using a mouse or trackpad",
+            "Scroll the window at a point, like a mouse wheel or touchpad",
             "Scripting",
             // Over a program on the other screen it types arrow keys, and commands can be bound to it.
             Effect::Risks,
@@ -500,6 +518,53 @@ mod tests {
         assert_eq!(folder_in(Path::new(env!("CARGO_MANIFEST_DIR"))), "ori-term");
         // The root of the system stands for one of somebody else.
         assert_eq!(folder_in(Path::new("/")), format!("ori-term-{me}"));
+    }
+
+    #[test]
+    fn groups_are_told_with_their_tabs_and_to_those_too_who_may_not_read_screens() {
+        use ori_mux::{ContentId, Place, Session};
+        let mut session = Session::default();
+        session.open(ContentId(1), Place::NewWindow).unwrap();
+        let home = session.windows()[0].id();
+        for (content, at) in [(2, 1), (3, 2)] {
+            session.open(ContentId(content), Place::Bar(home, at)).unwrap();
+        }
+        let ids: Vec<_> = session.windows()[0].tabs().iter().map(|t| t.id()).collect();
+        let (group, _) = session.make_group(&ids[1..], "work".into(), Some("red".into())).unwrap();
+        session.fold_group(group, true).unwrap();
+        let mut state = json!({ "tabs": ids.iter().map(|t| json!({ "id": t.0 })).collect::<Value>() });
+        tell_groups(&session.windows()[0], &mut state);
+        assert_eq!(state["groups"], json!([{ "id": group.0, "name": "work", "color": "red", "folded": true, "tabs": [ids[1].0, ids[2].0] }]));
+        assert_eq!(state["tabs"].as_array().unwrap().iter().map(|t| t["group"].as_u64()).collect::<Vec<_>>(), [None, Some(group.0), Some(group.0)]);
+        // The name of a tab is told to everyone, and a group's is no other sort of name.
+        let whole = state.clone();
+        without_texts(&mut state);
+        assert_eq!(state, whole);
+        // Whatever is new in it is kept back until somebody has decided.
+        state["groups"][0]["said"] = json!("hush");
+        without_texts(&mut state);
+        assert_eq!((state["groups"][0].get("said"), &state["groups"][0]["left_out"]), (None, &json!(true)));
+    }
+
+    #[test]
+    fn what_a_person_gave_a_tab_is_told_to_those_too_who_may_not_read_screens() {
+        use ori_mux::{ContentId, Place, Session, TabColors, title::{Format, Formats}};
+        let mut session = Session::default();
+        session.open(ContentId(1), Place::NewWindow).unwrap();
+        let id = session.windows()[0].tabs()[0].id();
+        session.name_tab(id, Some("mine".into())).unwrap();
+        session.dress_tab(id, TabColors { stripe: Some("red".into()), back: Some("blue".into()), text: Some("white".into()) }).unwrap();
+        session.format_tab(id, Formats { local: Format::read("%d"), remote: Format::read("%h") }).unwrap();
+        session.make_group(&[id], "work".into(), None).unwrap();
+        let window = &session.windows()[0];
+        let mut state = json!({ "tabs": [crate::window::tab_state(window, &window.tabs()[0], Vec::new())] });
+        tell_groups(window, &mut state);
+        // What is empty is told to everyone, so a name that is missing from the list would not show.
+        let empty: Vec<_> = state["tabs"][0].as_object().unwrap().iter().filter(|(_, value)| value.is_null()).map(|(name, _)| name).collect();
+        assert!(empty.is_empty(), "{empty:?} have to be set here");
+        let whole = state.clone();
+        without_texts(&mut state);
+        assert_eq!(state, whole);
     }
 
     #[test]

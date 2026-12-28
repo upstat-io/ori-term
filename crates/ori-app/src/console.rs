@@ -20,6 +20,7 @@ use crate::selecting::Caret;
 use crate::commands::Handler;
 use crate::settings::{Motion, Store};
 use crate::theme::Theme;
+use crate::titles::{self, There, Way};
 use crate::tmux::Tie;
 use anyhow::Result;
 use ori_core::Registry;
@@ -46,6 +47,16 @@ use winit::event::{MouseScrollDelta, TouchPhase};
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 pub type Consoles = HashMap<ContentId, Console>;
+
+impl titles::Panes for Consoles {
+    fn known(&self, content: ContentId) -> Option<titles::Pane<'_>> {
+        self.get(&content).map(Console::known)
+    }
+
+    fn said(&self, content: ContentId, is_whole: bool) -> Option<&str> {
+        self.get(&content).map(|c| if is_whole { c.title() } else { c.tab_title() })
+    }
+}
 
 /// Where a pane is in its window and how large its cells are.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -140,6 +151,14 @@ pub struct Console {
     clicked: Option<Place>,
     /// The name of the program it was opened for.
     pub program: String,
+    /// The machine that the app itself runs it on, unless this one.
+    host: Option<String>,
+    /// What is in front of it and where that leads, looked for only while a title needs it.
+    pub way: Way,
+    /// Where the program in front was at the last look, for a shell that does not say it.
+    pub found: Option<PathBuf>,
+    /// The title of its tab is made of what looks find, so it is looked at when it prints.
+    pub titled: bool,
     /// What it was asked to run instead of the shell.
     pub command: Vec<String>,
     /// The variables it began with, unless those of the app. Only for its program to run once more
@@ -285,6 +304,10 @@ impl Console {
             clicked: None,
             smooth: true,
             program,
+            host: spec.host.clone(),
+            way: Way::default(),
+            found: None,
+            titled: false,
             command: spec.command.clone(),
             inherited: spec.inherited.clone(),
             offer: None,
@@ -336,6 +359,29 @@ impl Console {
     /// The short name, for where there is little room.
     pub fn tab_title(&self) -> &str {
         self.tab_title.as_deref().unwrap_or(self.title())
+    }
+
+    /// What there is to say of it in a title that a format makes.
+    pub fn known(&self) -> titles::Pane<'_> {
+        // Nobody here knows which shell another machine starts.
+        let shell = if self.is_hosted() && self.command.is_empty() { "" } else { &self.program };
+        let directory = self.directory.as_deref().or(self.found.as_deref()).map(Path::to_string_lossy);
+        titles::Pane { host: self.host.as_deref(), shell, front: self.way.front(), there: self.way.there(), directory, title: &self.title, profile: self.profile.as_deref(), is_told: false }
+    }
+
+    /// Whether the app itself runs it on another machine.
+    pub fn is_hosted(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// Takes in where the shell says it is. Says whether that is another folder, and whether it is
+    /// another one on another machine.
+    pub fn move_to(&mut self, reported: &str, to: Option<PathBuf>) -> (bool, bool) {
+        let before = self.way.there().cloned();
+        self.way.reported(There::read(reported, is_here), Instant::now());
+        let moves = self.directory != to;
+        self.directory = to;
+        (moves, self.way.there() != before.as_ref())
     }
 
     /// Takes on a name for the tab, or with an empty one none any more. False if it is the same.
@@ -965,12 +1011,17 @@ fn parsed(reported: &str) -> Option<PathBuf> {
         return Some(PathBuf::from(reported)).filter(|p| p.is_absolute());
     };
     let (host, path) = rest.split_at(rest.find('/')?);
-    if !(host.is_empty() || host == "localhost" || ori_pty::host().is_none_or(|own| is_same_host(host, &own))) {
+    if !(host.is_empty() || host == "localhost" || is_here(host)) {
         return None;
     }
     let path = String::from_utf8(percent::decoded(path)).ok()?;
     // On Windows the drive follows the slash.
     Some(PathBuf::from(if cfg!(windows) { path.trim_start_matches('/') } else { &path }))
+}
+
+/// Whether a name is that of this machine, or could be.
+fn is_here(host: &str) -> bool {
+    ori_pty::host().is_none_or(|own| is_same_host(host, &own))
 }
 
 /// Some shells give the whole name, and some only its first part.
@@ -1066,7 +1117,8 @@ pub mod mouse {
 
     struct Reads(Sender<Vec<u8>>);
 
-    struct Line(Writer);
+    /// With the folder that it was started in.
+    struct Line(Writer, Option<PathBuf>);
 
     impl Write for Reads {
         fn write(&mut self, bytes: &[u8]) -> Written<usize> {
@@ -1089,20 +1141,20 @@ pub mod mouse {
             None
         }
         fn directory(&self) -> Option<PathBuf> {
-            None
+            self.1.clone()
         }
     }
 
     impl Host for Nobody {
-        fn start(&self, _: &Spec, _: Size, _: Hear) -> Result<Box<dyn Source>> {
-            Ok(Box::new(Line(Writer::to(Reads(self.0.clone()))?)))
+        fn start(&self, spec: &Spec, _: Size, _: Hear) -> Result<Box<dyn Source>> {
+            Ok(Box::new(Line(Writer::to(Reads(self.0.clone()))?, spec.directory.clone())))
         }
         /// Of a program that others show as large as it says, in columns and rows.
         fn join(&self, both: u64, _: Size, _: bool, hear: ori_pty::HearOn) -> Result<Box<dyn Source>> {
             let writer = Writer::to(Reads(self.0.clone()))?;
             let size = Size { columns: (both / 100) as u16, rows: (both % 100) as u16, width: 0, height: 0 };
             hear(ori_pty::State { bytes: b"\x1b[?1000h\x1b[?1006h", size, blank: false, redraws: false }, writer.clone());
-            Ok(Box::new(Line(writer)))
+            Ok(Box::new(Line(writer, None)))
         }
     }
 
@@ -1111,7 +1163,7 @@ pub mod mouse {
         console_of(&Spec::default(), setup)
     }
 
-    fn console_of(spec: &Spec, setup: &str) -> (Console, Receiver<Vec<u8>>) {
+    pub fn console_of(spec: &Spec, setup: &str) -> (Console, Receiver<Vec<u8>>) {
         let (sender, read) = channel();
         let cells = Cells { size: 16.0, width: 10, height: 20, baseline: 15, light: 1, underline: 17, under: 1, strike: 10 };
         let site = Site { area: Rect { x: 0, y: 0, width: 100, height: 100 }, padding: 0, beside: 0, centered: false, cells, given: None, past: (0, 0) };
@@ -1363,7 +1415,7 @@ pub mod mouse {
         struct Slow(Sender<Vec<u8>>);
         impl Host for Slow {
             fn start(&self, _: &Spec, _: Size, _: Hear) -> Result<Box<dyn Source>> {
-                Ok(Box::new(Stuck(Line(Writer::to(Reads(self.0.clone()))?))))
+                Ok(Box::new(Stuck(Line(Writer::to(Reads(self.0.clone()))?, None))))
             }
         }
         let (usual, _read) = console("");

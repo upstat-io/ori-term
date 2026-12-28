@@ -2,6 +2,7 @@
 //! little after something changed, so that a crash loses next to nothing. A plain start
 //! takes over what those before it left, and nothing if another one still runs.
 
+mod arranged;
 pub mod duplicate;
 mod folders;
 mod left;
@@ -17,19 +18,23 @@ use crate::installed;
 use crate::marks;
 use crate::offering::Offer;
 use crate::pane::Begin;
+use crate::placing::{apart, screens};
 use crate::quoting::Shell;
 use crate::settings::Restore;
 use crate::system;
 use crate::theme::tab_color;
+use crate::titles;
 use crate::tmux::Tie;
 use crate::window::Window;
 use crate::workspace::clean;
+use self::arranged::Arranged;
 use self::folders::{Answer, Asked};
 pub use self::folders::Heard;
 use self::writing::{PAUSES, Page, Writing};
 use anyhow::{Context, Result};
 use ori_config::file::folder;
-use ori_mux::{ContentId, Name, SavedNode, SavedSession, SavedTab, SavedWindow, WindowId};
+use ori_mux::title::{Format, Formats};
+use ori_mux::{Closed, ContentId, Name, Part, SavedGroup, SavedNode, SavedSession, SavedTab, SavedWindow, Session, Tab, TabColors, TabId, WindowId};
 use ori_pty::{Inherited, Spec};
 use ori_vt::Terminal;
 use ori_vt::unseen::is_unseen;
@@ -91,10 +96,25 @@ pub struct Was {
     /// Others showed the same program. Without this, one that is written down twice is a mistake.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub beside: bool,
-    /// The colour that the person gave its tab, if it is the first there. It is kept here since
-    /// versions that do not know it pass over it, while one in the tab would cost them all tabs.
+    /// The colours that the person gave its tab, if it is the first there: of the stripe, the
+    /// ground and the text. They are kept here since versions that do not know them pass over
+    /// them, while one in the tab would cost them all tabs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tab_color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_background: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_text: Option<String>,
+    /// How the title of its tab is put together, if the person said so for that tab: here, and
+    /// while it is on another machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_title_remote: Option<String>,
+    /// The group of its tab, kept in the same way. Tabs of one file with the same number stood
+    /// together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<SavedGroup>,
     /// It took no typing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub watches: bool,
@@ -158,6 +178,37 @@ struct Kept {
     /// Of each window, in the same order.
     #[serde(default)]
     looks: Vec<Look>,
+    /// What the person closed a short while before, and can bring back with its programs. Versions
+    /// that do not know it pass over it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shut: Vec<KeptShut>,
+}
+
+/// One closing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct KeptShut {
+    /// Whether it was a whole window, and comes back as one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    window: bool,
+    /// Its tabs, in one window.
+    session: SavedSession<Was>,
+}
+
+impl KeptShut {
+    /// Without the panes of which this is not said. None if that is all of them.
+    fn only(mut self, goes_on: impl FnMut(&Was) -> bool) -> Option<Self> {
+        let go_on: Vec<bool> = self.session.contents().into_iter().map(goes_on).collect();
+        if go_on.contains(&false) {
+            let mut each = go_on.iter();
+            self.session = left::thinned(self.session, &mut |was| each.next().is_some_and(|goes| *goes).then_some(was));
+        }
+        (!self.session.windows.is_empty()).then_some(self)
+    }
+}
+
+/// Another machine numbers its own.
+fn shell_here(was: &Was) -> Option<u64> {
+    was.shell.filter(|_| was.host.is_none())
 }
 
 impl Kept {
@@ -165,25 +216,41 @@ impl Kept {
         self.session.contents().len()
     }
 
-    /// The files with text that it speaks of.
-    fn texts(&self) -> Vec<PathBuf> {
-        self.session.contents().into_iter().filter_map(|was| was.text.clone()).collect()
+    /// Every pane, open or closed.
+    fn everything(&self) -> impl Iterator<Item = &Was> {
+        self.session.contents().into_iter().chain(self.shut.iter().flat_map(|shut| shut.session.contents()))
     }
 
+    fn map(mut self, mut with: impl FnMut(Was) -> Was) -> Self {
+        self.session = self.session.map(&mut with);
+        self.shut = self.shut.into_iter().map(|shut| KeptShut { session: shut.session.map(&mut with), ..shut }).collect();
+        self
+    }
+
+    /// The files with text that it speaks of.
+    fn texts(&self) -> Vec<PathBuf> {
+        self.everything().filter_map(|was| was.text.clone()).collect()
+    }
+
+    /// The programs in its windows.
     fn shells(&self) -> Vec<u64> {
-        // Another machine numbers its own.
-        self.session.contents().into_iter().filter(|was| was.host.is_none()).filter_map(|was| was.shell).collect()
+        self.session.contents().into_iter().filter_map(shell_here).collect()
+    }
+
+    /// Those of what was closed.
+    fn shut_shells(&self) -> Vec<u64> {
+        self.shut.iter().flat_map(|shut| shut.session.contents()).filter_map(shell_here).collect()
     }
 
     /// The files with text that are there, each with the shell that printed it.
     fn printed(&self) -> Vec<(u64, PathBuf)> {
-        let own = self.session.contents().into_iter().filter(|was| was.host.is_none());
+        let own = self.everything().filter(|was| was.host.is_none());
         own.filter_map(|was| Some((was.shell?, was.text.clone().filter(|t| t.is_file())?))).collect()
     }
 
     /// Finds the texts of its panes in files that were written before it, the oldest first.
     /// Another's lines in a pane would be worse than none, so whatever is in doubt gets none.
-    fn with_texts(mut self, files: &[&Self]) -> Self {
+    fn with_texts(self, files: &[&Self]) -> Self {
         let shells = self.shells();
         // Each run names its texts anew, so a name counts only in the file of the same run.
         let same = files.iter().rev().find(|f| f.shells().iter().any(|s| shells.contains(s)));
@@ -196,15 +263,14 @@ impl Kept {
             one.text.clone().filter(|_| is_it)
         };
         let printed = |shell| files.iter().rev().find_map(|f| f.printed().into_iter().find(|(s, _)| *s == shell)).map(|(_, text)| text);
-        self.session = self.session.map(|was| {
+        self.map(|was| {
             let text = match was.shell {
                 None => asleep(&was),
                 Some(shell) if was.host.is_none() => printed(shell),
                 Some(_) => None,
             };
             Was { text, ..was }
-        });
-        self
+        })
     }
 
     /// Whether a program of it is not among these.
@@ -226,13 +292,27 @@ impl Kept {
             its.extend(thinned.windows.iter().map(|_| look));
             windows.extend(thinned.windows);
         }
-        Self { ended: self.ended, session: SavedSession { windows }, looks: its }
+        Self { ended: self.ended, session: SavedSession { windows }, looks: its, shut: self.shut }
+    }
+
+    /// Without the windows that have one of these programs. None if that is all of them.
+    fn without(mut self, known: &[u64]) -> Option<Self> {
+        self.looks.resize(self.session.windows.len(), Look::default());
+        let all = std::mem::take(&mut self.session.windows).into_iter().zip(std::mem::take(&mut self.looks));
+        for (window, look) in all {
+            let alone = Self { ended: None, session: SavedSession { windows: vec![window] }, looks: vec![look], shut: vec![] };
+            if !alone.shells().iter().any(|s| known.contains(s)) {
+                self = self.join(alone);
+            }
+        }
+        (!self.session.windows.is_empty()).then_some(self)
     }
 
     fn join(mut self, other: Self) -> Self {
         self.looks.resize(self.session.windows.len(), Look::default());
         self.session.windows.extend(other.session.windows);
         self.looks.extend(other.looks);
+        self.shut.extend(other.shut);
         self
     }
 }
@@ -251,7 +331,8 @@ fn clean_names(mut session: SavedSession<Was>) -> SavedSession<Was> {
             });
         }
     }
-    session.map(|was| Was { title: clean(&was.title), ..was })
+    let grouped = |group: SavedGroup| SavedGroup { name: clean(&group.name), color: group.color.as_deref().and_then(tab_color), ..group };
+    session.map(|was| Was { title: clean(&was.title), group: was.group.map(grouped), ..was })
 }
 
 /// What was found of those that ran before, and the files that go once it is taken over.
@@ -295,14 +376,15 @@ fn find_beside(folder: &Path, rest: Option<&[PathBuf]>, fresh: Vec<Kept>, left: 
     }
     files.retain(|f| rest.is_none_or(|taken| !is_held(&lock(f)) && !taken.contains(f)));
     let mut found = Found::default();
-    let known: Vec<u64> = fresh.iter().flat_map(Kept::shells).collect();
+    // A file from just before a closing has its programs too, and is as old.
+    let known: Vec<u64> = fresh.iter().flat_map(|kept| [kept.shells(), kept.shut_shells()].concat()).collect();
     let mut read_all = Vec::new();
     for file in files.into_iter().filter(|f| f.extension().is_some_and(|e| e == "json")) {
         let read = std::fs::read(&file).map_err(|e| e.to_string()).and_then(|text| serde_json::from_slice::<Kept>(&text).map_err(|e| e.to_string()));
         match read {
-            Ok(mut kept) => {
+            Ok(kept) => {
                 let place = |was: Was| Was { text: was.text.as_deref().and_then(Path::file_name).map(|n| texts::folder(&file).join(n)), ..was };
-                kept.session = kept.session.map(place);
+                let kept = kept.map(place);
                 read_all.push((file, kept));
             }
             Err(_) if runs => {}
@@ -332,6 +414,10 @@ fn find_beside(folder: &Path, rest: Option<&[PathBuf]>, fresh: Vec<Kept>, left: 
         }
         if !runs && !is_known {
             all.push(kept.clone());
+        } else if !runs && kept.ended.is_some() {
+            // Some of its windows were left with their programs. The others closed with them, and
+            // stand nowhere else.
+            all.extend(kept.clone().without(&known));
         }
     }
     // Of those that ended in good order, only the last: the person closed the others and
@@ -341,6 +427,14 @@ fn find_beside(folder: &Path, rest: Option<&[PathBuf]>, fresh: Vec<Kept>, left: 
     all.sort_by_key(|k| std::cmp::Reverse(k.ended.unwrap_or(u64::MAX)));
     found.kept = fresh.into_iter().chain(all).reduce(Kept::join);
     found
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Writes {
+    Nothing,
+    /// With the texts as they were gathered last.
+    Layout,
+    All,
 }
 
 /// Writes down what is open.
@@ -358,6 +452,9 @@ pub struct Keeper {
     /// All of them so far, and those that wait for another start. They may still be there for a while.
     taken: Vec<PathBuf>,
     due: Option<Instant>,
+    /// The same without the texts, which are most of the work.
+    layout: Option<Instant>,
+    arranged: Arranged,
     /// Since when the owners of the programs are to hear how the windows are, and what they
     /// heard last.
     tell: Option<Instant>,
@@ -366,6 +463,8 @@ pub struct Keeper {
     pause: Duration,
     /// How it was before something closed, and when something last did.
     before: Option<(Instant, Kept)>,
+    /// How it was when all windows began to go, and some to leave their programs running.
+    whole: Option<(Instant, Kept)>,
     texts: texts::Texts,
     /// How the windows of last time looked that are still to be made.
     looks: HashMap<WindowId, Look>,
@@ -381,11 +480,11 @@ impl Keeper {
     /// Has the folder above this one made, for all others that keep something there too.
     pub fn new(folder: PathBuf) -> Self {
         let founded = found(&folder).is_ok();
-        Self { folder, founded, own: None, written: String::new(), writing: Writing::default(), old: Vec::new(), taken: Vec::new(), due: None, tell: None, told: String::new(), pause: PAUSES[0], before: None, texts: texts::Texts::default(), looks: HashMap::new(), folders: HashMap::new(), asked: Vec::new(), named: HashMap::new() }
+        Self { folder, founded, own: None, written: String::new(), writing: Writing::default(), old: Vec::new(), taken: Vec::new(), due: None, layout: None, arranged: Arranged::default(), tell: None, told: String::new(), pause: PAUSES[0], before: None, whole: None, texts: texts::Texts::default(), looks: HashMap::new(), folders: HashMap::new(), asked: Vec::new(), named: HashMap::new() }
     }
 
     pub fn due(&self) -> Option<Instant> {
-        self.due.into_iter().chain(self.tell).min()
+        self.due.into_iter().chain(self.layout).chain(self.tell).min()
     }
 
     /// Marks that the owners of the programs are to hear how the windows are.
@@ -393,11 +492,21 @@ impl Keeper {
         self.tell.get_or_insert_with(Instant::now);
     }
 
-    /// Whether to tell them, and whether to write it down too. Until something is marked
-    /// again, neither is due any more.
-    fn take_due(&mut self, now: Instant) -> (bool, bool) {
-        let writes = self.due.take_if(|d| *d <= now).is_some();
-        (self.tell.take().is_some() || writes, writes)
+    /// Marks that how the windows are is to be written down at once.
+    fn arrange(&mut self) {
+        self.layout.get_or_insert_with(Instant::now);
+    }
+
+    /// Whether to tell them, and what to write down too. Until something is marked again,
+    /// neither is due any more.
+    fn take_due(&mut self, now: Instant) -> (bool, Writes) {
+        let texts = self.due.take_if(|d| *d <= now).is_some();
+        let writes = match self.layout.take() {
+            _ if texts => Writes::All,
+            Some(_) => Writes::Layout,
+            None => Writes::Nothing,
+        };
+        (self.tell.take().is_some() || writes != Writes::Nothing, writes)
     }
 
     /// Our file, or none if all that the app keeps was taken away.
@@ -483,25 +592,29 @@ fn forget(file: &Path) {
 }
 
 /// Has a place for each program that was left: one that was written down nowhere gets a tab.
-/// Panes whose programs are gone start anew, as after any end.
+/// Panes whose programs are gone start anew, as after any end. What was closed is there only as
+/// far as its programs are.
 fn with_all(kept: Option<Kept>, left: &[u64]) -> Option<Kept> {
     let mut known = Vec::new();
     let mut kept = kept.map(|mut kept| {
-        kept.session = kept.session.map(|was| {
-            // Two windows may have written down the same one.
-            if was.host.is_some() {
-                return was;
-            }
+        // Two windows may have written down the same one.
+        let mut taken = |was: &Was| {
             let shell = was.shell.filter(|s| left.contains(s) && (was.beside || !known.contains(s)));
             known.extend(shell);
-            Was { shell, ..was }
-        });
+            shell
+        };
+        kept.session = kept.session.map(|was| if was.host.is_some() { was } else { Was { shell: taken(&was), ..was } });
+        kept.shut = kept.shut.into_iter().filter_map(|shut| shut.only(|was| was.host.is_none() && taken(was).is_some())).collect();
+        // With no window to bring it back to, it is all that there is to come back to.
+        if kept.session.windows.is_empty() {
+            kept.session.windows.extend(kept.shut.drain(..).flat_map(|shut| shut.session.windows));
+        }
         kept
     });
     let tab = |shell| SavedTab { root: SavedNode::Pane(Was { shell: Some(shell), ..Was::default() }), floats: vec![], recent: vec![], zoomed: false, name: None, names: vec![] };
     let lost: Vec<_> = left.iter().copied().filter(|s| !known.contains(s)).map(tab).collect();
     if !lost.is_empty() {
-        let windows = &mut kept.get_or_insert_with(|| Kept { ended: None, session: SavedSession { windows: vec![] }, looks: vec![] }).session.windows;
+        let windows = &mut kept.get_or_insert_with(|| Kept { ended: None, session: SavedSession { windows: vec![] }, looks: vec![], shut: vec![] }).session.windows;
         match windows.first_mut() {
             Some(first) => first.tabs.extend(lost),
             None => windows.push(SavedWindow { tabs: lost, recent: vec![] }),
@@ -530,6 +643,12 @@ impl Look {
         }
     }
 
+    /// Where the window stood and how large it was, unless it filled the screen.
+    fn free_place(&mut self) -> Option<(&mut (i32, i32), LogicalSize<f64>)> {
+        let (width, height) = self.size.filter(|_| !self.maximized && !self.full_screen)?;
+        Some((self.place.as_mut()?, LogicalSize::new(width, height)))
+    }
+
     /// The look for the next window. One that filled the screen says nothing of the size and place
     /// it goes back to, so those are of the one before it.
     fn after(self, before: Option<Self>) -> Self {
@@ -545,8 +664,32 @@ fn running(terminal: &Terminal) -> Option<String> {
 }
 
 /// A pane as a file has it. What ran once because a file said so does not do so again by itself.
-fn written(was: Was, text: Option<PathBuf>, tab_color: Option<String>) -> Was {
-    Was { run: false, text, tab_color, ..was }
+fn written(was: Was, text: Option<PathBuf>, (colors, formats): (TabColors, Formats), group: Option<SavedGroup>) -> Was {
+    Was { run: false, text, group, ..was }.wearing(colors).called_by(&formats)
+}
+
+impl Was {
+    fn wearing(self, TabColors { stripe, back, text }: TabColors) -> Self {
+        Self { tab_color: stripe, tab_background: back, tab_text: text, ..self }
+    }
+
+    fn take_colors(&mut self) -> TabColors {
+        TabColors { stripe: self.tab_color.take(), back: self.tab_background.take(), text: self.tab_text.take() }
+    }
+
+    fn called_by(self, formats: &Formats) -> Self {
+        let text = |format: &Format| Some(format.text().to_string()).filter(|t| !t.is_empty());
+        Self { tab_title: text(&formats.local), tab_title_remote: text(&formats.remote), ..self }
+    }
+
+    fn take_formats(&mut self) -> Formats {
+        Formats { local: titles::from_file(self.tab_title.take()), remote: titles::from_file(self.tab_title_remote.take()) }
+    }
+
+    /// What there is to say of it in a title that a format makes. Nobody knows what runs in it.
+    pub fn known(&self) -> titles::Pane<'_> {
+        titles::Pane { host: self.host.as_deref(), directory: self.directory.as_deref().map(Path::to_string_lossy), title: &self.title, profile: self.profile.as_deref(), ..titles::Pane::default() }
+    }
 }
 
 impl App {
@@ -560,7 +703,7 @@ impl App {
             return was.clone();
         }
         let Some(console) = self.consoles.get(&content) else { return Was::default() };
-        Was { tab_color: None, beside: console.pane.common().is_some(), watches: console.pane.watches(), tmux: matches!(console.tmux, Some(Tie::Gateway { .. })), directory: console.whereabouts(), profile: console.profile.clone(), title: console.title().into(), command: self.work_of(content, console), text_steps: console.steps, with: self.chosen_shell(console), run: false, text: None, shell: console.pane.number(), host: self.hosts.of(content).map(String::from), typed: Vec::new(), inherited: console.inherited.clone() }
+        Was { tab_color: None, tab_background: None, tab_text: None, tab_title: None, tab_title_remote: None, group: None, beside: console.pane.common().is_some(), watches: console.pane.watches(), tmux: matches!(console.tmux, Some(Tie::Gateway { .. })), directory: console.whereabouts(), profile: console.profile.clone(), title: console.title().into(), command: self.work_of(content, console), text_steps: console.steps, with: self.chosen_shell(console), run: false, text: None, shell: console.pane.number(), host: self.hosts.of(content).map(String::from), typed: Vec::new(), inherited: console.inherited.clone() }
     }
 
     /// What was opened with a pane instead of a shell, or runs at its prompt.
@@ -599,9 +742,28 @@ impl App {
         let mut session = SavedSession::from(&own);
         let mut all = own.windows().iter();
         session.windows.retain(|_| all.next().is_some_and(|w| meant(w.id())));
-        let colored = |t: &ori_mux::Tab| Some((t.panes().first()?.content, t.color()?.to_string()));
-        let colors: HashMap<_, _> = windows.iter().flat_map(|w| w.tabs()).filter_map(colored).collect();
-        Kept { ended: None, session: session.map(|content| written(self.was(content), self.keeper.texts.of(content), colors.get(&content).cloned())), looks: windows.into_iter().map(look).collect() }
+        Kept { ended: None, session: self.described(&own, session), looks: windows.into_iter().map(look).collect(), shut: Vec::new() }
+    }
+
+    /// Windows of a session, with what a file says of their panes.
+    fn described(&self, of: &Session, windows: SavedSession<ContentId>) -> SavedSession<Was> {
+        let looks = |t: &Tab| Some((t.panes().first()?.content, (t.colors().clone(), t.formats().clone())));
+        let mut its: HashMap<_, _> = of.windows().iter().flat_map(|w| w.tabs()).filter(|t| *t.colors() != TabColors::default() || !t.formats().is_empty()).filter_map(looks).collect();
+        let mut groups: HashMap<_, _> = of.saved_groups().into_iter().collect();
+        windows.map(|content| written(self.was(content), self.keeper.texts.of(content), its.remove(&content).unwrap_or_default(), groups.remove(&content)))
+    }
+
+    /// What was closed, as far as a program of it could run on without the app.
+    fn kept_shut(&self) -> Vec<KeptShut> {
+        let goes_on = |c: ContentId| self.can_go_on(c) && self.hosts.of(c).is_none();
+        let one = |(closed, last): (&[Closed], Option<TabId>)| {
+            let mut alone = self.session.alone(closed).ok()?;
+            if let Some(tab) = last {
+                alone.focus_tab(tab).ok()?;
+            }
+            Some(KeptShut { window: closed.first()?.is_window(), session: self.described(&alone, SavedSession::from(&alone)) })
+        };
+        self.shut.going_on().filter(|(closed, _)| closed.iter().flat_map(Closed::panes).any(|p| goes_on(p.content))).filter_map(one).collect()
     }
 
     /// How all are that a start brings back. The one that drops down waits for its key.
@@ -613,7 +775,7 @@ impl App {
     /// The same with the texts as they were gathered last.
     fn kept_now(&self) -> Kept {
         let dropdown = self.dropdown.window;
-        self.kept_of(|w| Some(w) != dropdown)
+        Kept { shut: self.kept_shut(), ..self.kept_of(|w| Some(w) != dropdown) }
     }
 
     /// Something is not as it was written down.
@@ -622,6 +784,24 @@ impl App {
             // One that failed may be due much later.
             let soon = Instant::now() + LATER;
             self.keeper.due = Some(self.keeper.due.map_or(soon, |d| d.min(soon)));
+        }
+    }
+
+    /// The session changed. Here it is decided when that is written down: at once what a person
+    /// arranged, and all else a little later.
+    pub fn session_changed(&mut self) {
+        self.changed();
+        if self.keeps() && self.keeper.arranged.differs(&self.session, self.carrying.is_on()) {
+            self.arranged();
+        }
+    }
+
+    /// What a person arranged on purpose is written in the next turn of the event loop, so that not
+    /// even a crash takes it from them. Said from elsewhere only where the session cannot tell: that
+    /// they closed something themselves, and that they let go of what they dragged.
+    pub fn arranged(&mut self) {
+        if self.keeps() {
+            self.keeper.arrange();
         }
     }
 
@@ -641,11 +821,11 @@ impl App {
         if !tells || !self.is_worth_keeping() {
             return;
         }
-        let writes = writes && self.keeps();
+        let writes = if self.keeps() { writes } else { Writes::Nothing };
         // Texts are gathered only for the file, as they are the most of the work.
-        let kept = if writes { self.kept() } else { self.kept_now() };
+        let kept = if writes == Writes::All { self.kept() } else { self.kept_now() };
         self.tell_owners(&kept);
-        if writes {
+        if writes != Writes::Nothing {
             let result = self.keeper.write(&kept, Vec::new());
             self.note(result.map(drop));
         }
@@ -694,6 +874,17 @@ impl App {
         self.keeper.due = Some(now + LATER);
     }
 
+    /// A window is about to go whose programs run on. They end with the computer, and nobody but the
+    /// file knows then how it was. `all` says that every other window goes as well.
+    pub fn closes_running(&mut self, all: bool) {
+        self.closes();
+        let now = Instant::now();
+        if !all || !self.keeps() || self.keeper.whole.as_ref().is_some_and(|(first, _)| now - *first <= TOGETHER) {
+            return;
+        }
+        self.keeper.whole = self.is_worth_keeping().then(|| (now, self.kept()));
+    }
+
     /// A shell is about to go with its pane. The last one that the person ended themselves
     /// leaves nothing to come back to.
     pub fn shell_ends(&mut self, killed: bool) {
@@ -710,8 +901,11 @@ impl App {
             self.remember_look(look);
         }
         let left = self.session.windows().iter().all(|w| self.dropdown.is(w.id()));
+        let whole = self.keeper.whole.take().filter(|(first, _)| first.elapsed() <= TOGETHER);
         let kept = if !self.keeps() {
             None
+        } else if let Some((_, whole)) = whole {
+            Some(whole)
         } else if left {
             self.keeper.before.take().map(|b| b.1)
         } else if self.is_worth_keeping() {
@@ -719,8 +913,8 @@ impl App {
         } else {
             None
         };
-        // Those on other machines end now, and have to be started anew.
-        let kept = kept.map(|kept| Kept { session: kept.session.map(|was| Was { shell: was.shell.filter(|_| was.host.is_none()), ..was }), ..kept });
+        // Those on other machines end now, and have to be started anew. What was closed ends for good.
+        let kept = kept.map(|kept| Kept { shut: Vec::new(), session: kept.session.map(|was| Was { shell: was.shell.filter(|_| was.host.is_none()), ..was }), ..kept });
         let result = self.keeper.end(kept);
         self.note(result);
     }
@@ -779,8 +973,22 @@ impl App {
         })
     }
 
+    /// Has no window come back exactly where another one is. That is settled before any is made, as
+    /// X11 does not say at once where a new one is.
+    fn set_apart(&self, event_loop: &ActiveEventLoop, looks: &mut [Look]) {
+        // Wayland tells of no first screen, and takes no wish for a place.
+        if event_loop.primary_monitor().is_none() {
+            return;
+        }
+        let fills = |w: &Window| w.handle.is_maximized() || w.handle.fullscreen().is_some();
+        let open = self.windows.iter().filter(|w| !self.dropdown.is(w.id) && !fills(w)).filter_map(|w| w.handle.outer_position().ok()).map(Into::into).collect();
+        let all: Vec<_> = event_loop.available_monitors().collect();
+        apart(looks.iter_mut().filter_map(Look::free_place), open, &screens(event_loop), system::BAR, |at| system::free_of(&all[at]));
+    }
+
     /// Opens windows as they were, before those that are open.
-    fn take_up(&mut self, event_loop: &ActiveEventLoop, kept: Kept) -> Result<Vec<WindowId>> {
+    fn take_up(&mut self, event_loop: &ActiveEventLoop, mut kept: Kept) -> Result<Vec<WindowId>> {
+        self.set_apart(event_loop, &mut kept.looks);
         let saved = self.put_to_sleep(kept.session);
         let new = match self.session.open_windows(saved) {
             Ok(new) => new,
@@ -790,6 +998,7 @@ impl App {
                 return Err(why.into());
             }
         };
+        self.group_again();
         self.keeper.looks.extend(new.iter().copied().zip(kept.looks));
         // They answer while the windows are made.
         let shown = self.session.windows().iter().flat_map(|w| w.active().panes()).filter_map(|p| self.asleep.get(&p.content));
@@ -797,17 +1006,112 @@ impl App {
         self.ask_folders(wanted);
         self.make_windows(event_loop)?;
         self.settle(event_loop);
+        for shut in kept.shut {
+            self.shut_again(event_loop, shut);
+        }
         Ok(new)
+    }
+
+    /// Has what was closed before a crash wait again for whoever wants it back. It is never seen
+    /// meanwhile: it gets no window, and the room for its programs is that of one that is there.
+    fn shut_again(&mut self, event_loop: &ActiveEventLoop, KeptShut { window: whole, session }: KeptShut) {
+        let Some(at) = self.windows.iter().position(|w| self.session.window(w.id).is_some()) else { return };
+        let saved = self.put_to_sleep(session);
+        // Without room for them they stay with those that run in the background.
+        let Some(id) = self.session.open_windows(saved).ok().and_then(|new| new.first().copied()) else { return };
+        self.group_again();
+        self.color_again();
+        self.format_again();
+        let Some(home) = self.session.window(id) else { return };
+        let (tabs, last) = (home.tabs().iter().map(Tab::id).collect::<Vec<_>>(), home.recent().first().copied());
+        let (room, mut places) = (self.windows[at].frame(), Vec::new());
+        for tab in home.tabs() {
+            let layout = tab.layout(&room);
+            places.extend(tab.panes().iter().map(|p| (p.content, self.windows[at].site(layout.pane(p.id).unwrap_or(room.area)))));
+        }
+        for (content, site) in places {
+            let Some(mut was) = self.asleep.remove(&content) else { continue };
+            let edits = self.edits_of(&mut was);
+            let known = was.profile.clone().filter(|name| self.settings.profiles().any(|p| p == name));
+            let connected = was.shell.take().is_some_and(|shell| {
+                self.resume(content, &mut was, shell, edits, |app, begin| {
+                    let console = app.console_with(content, begin, site, known)?;
+                    app.consoles.insert(content, console);
+                    Ok(())
+                })
+            });
+            if !connected {
+                self.asleep.insert(content, was);
+            }
+        }
+        let closed: Result<Vec<_>, _> = if whole {
+            self.session.take_out_window(id).map(|(closed, _)| vec![closed])
+        } else {
+            tabs.iter().map(|tab| Ok(self.session.take_out(Part::Tab(*tab))?.0)).collect()
+        };
+        if let Ok(closed) = closed {
+            self.keep(event_loop, closed, last.filter(|_| !whole && tabs.len() > 1));
+        }
+    }
+
+    /// Takes the command out that a pane was opened with to edit a file, which is gone unless its
+    /// program still runs.
+    fn edits_of(&self, was: &mut Was) -> Option<String> {
+        self.edited.speaks(&was.command, self.settings.state()).then(|| std::mem::take(&mut was.command))
+    }
+
+    /// Takes up the program that a pane had, and has the pane as it was. False if there is none.
+    fn resume(&mut self, content: ContentId, was: &mut Was, shell: u64, edits: Option<String>, connect: impl FnOnce(&mut Self, &Begin) -> Result<()>) -> bool {
+        let (spec, _) = self.begun_again(was);
+        let text = texts::read(was.text.as_ref());
+        if connect(self, &Begin { spec: &spec, left: Some(shell), before: &text, talks: was.tmux }).is_err() {
+            return false;
+        }
+        if let Some(console) = self.consoles.get_mut(&content) {
+            console.taken_up(std::mem::take(&mut was.title));
+            console.steps = was.text_steps;
+            console.pane.watch(was.watches);
+        }
+        if let Some(command) = edits {
+            self.edited.take_up(content, &command, self.settings.state());
+        }
+        if was.tmux {
+            self.join_tmux(content);
+        }
+        true
+    }
+
+    /// Has tabs that were opened from a file stand in their groups again. This comes right after
+    /// they were opened, and once for each file, as another may have the same numbers for its own.
+    fn group_again(&mut self) {
+        let said: Vec<_> = self.asleep.iter_mut().filter_map(|(content, was)| Some((*content, was.group.take()?))).collect();
+        if !said.is_empty() {
+            // Tabs without their groups are better than none.
+            let _ = self.session.regroup(&said);
+        }
     }
 
     /// Gives tabs that were opened from a file the colours that it has for them.
     fn color_again(&mut self) {
-        let said: Vec<_> = self.asleep.iter_mut().filter_map(|(content, was)| Some((*content, was.tab_color.take()?))).collect();
-        for (content, color) in said {
-            let tab = self.session.panes().find(|(p, _)| p.content == content).map(|(_, spot)| spot.tab);
+        let said: Vec<_> = self.asleep.iter_mut().map(|(content, was)| (*content, was.take_colors())).filter(|(_, colors)| *colors != TabColors::default()).collect();
+        for (content, colors) in said {
             // The file may be someone else's.
-            if let Some((tab, color)) = tab.zip(tab_color(&color)) {
-                let _ = self.session.color_tab(tab, Some(color));
+            let known = |color: Option<String>| color.as_deref().and_then(tab_color);
+            let colors = TabColors { stripe: known(colors.stripe), back: known(colors.back), text: known(colors.text) };
+            let tab = self.session.panes().find(|(p, _)| p.content == content).map(|(_, spot)| spot.tab);
+            if let Some(tab) = tab {
+                let _ = self.session.dress_tab(tab, colors);
+            }
+        }
+    }
+
+    /// The same for the formats of their titles.
+    fn format_again(&mut self) {
+        let said: Vec<_> = self.asleep.iter_mut().map(|(content, was)| (*content, was.take_formats())).filter(|(_, formats)| !formats.is_empty()).collect();
+        for (content, formats) in said {
+            let tab = self.session.panes().find(|(p, _)| p.content == content).map(|(_, spot)| spot.tab);
+            if let Some(tab) = tab {
+                let _ = self.session.format_tab(tab, formats);
             }
         }
     }
@@ -818,6 +1122,7 @@ impl App {
             return;
         }
         self.color_again();
+        self.format_again();
         let mut shown = Vec::new();
         for window in self.session.windows() {
             let Some(own) = self.windows.iter().find(|w| w.id == window.id()) else { continue };
@@ -835,29 +1140,15 @@ impl App {
         let mut new = Vec::new();
         for (pane, content) in shown {
             let Some(mut was) = self.asleep.remove(&content) else { continue };
-            // The file that it was opened for is gone unless its program still runs.
-            let edits = self.edited.speaks(&was.command, self.settings.state()).then(|| std::mem::take(&mut was.command));
+            let edits = self.edits_of(&mut was);
             let known = was.profile.clone().filter(|name| self.settings.profiles().any(|p| p == name));
             if known != was.profile {
                 self.fail(format!("Profile \"{}\" was not found in your settings. Check the name or add it.", was.profile.take().unwrap_or_default()));
             }
-            if let Some(shell) = was.shell.take() {
-                let (spec, _) = self.begun_again(&was);
-                let text = texts::read(was.text.as_ref());
-                if self.bring_up(event_loop, content, pane, &Begin { spec: &spec, left: Some(shell), before: &text, talks: was.tmux }, known).is_ok() {
-                    if let Some(console) = self.consoles.get_mut(&content) {
-                        console.taken_up(was.title);
-                        console.steps = was.text_steps;
-                        console.pane.watch(was.watches);
-                    }
-                    if let Some(command) = edits {
-                        self.edited.take_up(content, &command, self.settings.state());
-                    }
-                    if was.tmux {
-                        self.join_tmux(content);
-                    }
-                    continue;
-                }
+            if let Some(shell) = was.shell.take()
+                && self.resume(content, &mut was, shell, edits, |app, begin| app.bring_up(event_loop, content, pane, begin, known))
+            {
+                continue;
             }
             // Only a new program needs its folder. One that runs may be in one that is gone.
             new.push((pane, content, wanted(&was)));
@@ -1033,7 +1324,7 @@ mod tests {
 
     fn kept(titles: &[&str]) -> Kept {
         let tab = |title: &&str| SavedTab { root: SavedNode::Pane(Was { title: title.to_string(), ..Was::default() }), floats: vec![], recent: vec![0], zoomed: false, name: None, names: vec![] };
-        Kept { ended: None, session: SavedSession { windows: vec![SavedWindow { tabs: titles.iter().map(tab).collect(), recent: vec![] }] }, looks: vec![Look::default()] }
+        Kept { ended: None, session: SavedSession { windows: vec![SavedWindow { tabs: titles.iter().map(tab).collect(), recent: vec![] }] }, looks: vec![Look::default()], shut: vec![] }
     }
 
     fn titles(found: &Found) -> Vec<String> {
@@ -1167,7 +1458,7 @@ mod tests {
     fn every_program_that_was_left_gets_a_place_and_only_one() {
         let was = |shell| Was { shell, ..Was::default() };
         let tab = |shell| SavedTab { root: SavedNode::Pane(was(shell)), floats: vec![], recent: vec![0], zoomed: false, name: None, names: vec![] };
-        let twice = Kept { ended: None, session: SavedSession { windows: vec![SavedWindow { tabs: vec![tab(Some(1)), tab(Some(1)), tab(Some(2))], recent: vec![] }] }, looks: vec![] };
+        let twice = Kept { ended: None, session: SavedSession { windows: vec![SavedWindow { tabs: vec![tab(Some(1)), tab(Some(1)), tab(Some(2))], recent: vec![] }] }, looks: vec![], shut: vec![] };
         let places = |kept: Option<Kept>, left: &[u64]| {
             let mut all = Vec::new();
             with_all(kept, left).into_iter().for_each(|k| drop(k.session.map(|w| all.push(w.shell))));
@@ -1176,10 +1467,59 @@ mod tests {
         assert_eq!(places(Some(twice), &[1, 3]), [Some(1), None, None, Some(3)]);
         // Two that showed the same do so again.
         let beside = |shell| SavedTab { root: SavedNode::Pane(Was { beside: true, ..was(shell) }), ..tab(None) };
-        let both = Kept { ended: None, session: SavedSession { windows: vec![SavedWindow { tabs: vec![beside(Some(1)), beside(Some(1)), beside(Some(2))], recent: vec![] }] }, looks: vec![] };
+        let both = Kept { ended: None, session: SavedSession { windows: vec![SavedWindow { tabs: vec![beside(Some(1)), beside(Some(1)), beside(Some(2))], recent: vec![] }] }, looks: vec![], shut: vec![] };
         assert_eq!(places(Some(both), &[1]), [Some(1), Some(1), None]);
         assert_eq!(places(None, &[3, 4]), [Some(3), Some(4)]);
         assert!(places(None, &[]).is_empty());
+    }
+
+    /// Windows with these shells, and closings of others, each with whether it was a window.
+    fn with_shut(open: &[u64], shut: &[(bool, &[u64])]) -> Kept {
+        let of = |shells: &[u64]| {
+            let mut each = shells.iter();
+            kept(&vec!["job"; shells.len()]).map(|was| Was { shell: each.next().copied(), ..was })
+        };
+        Kept { shut: shut.iter().map(|(window, shells)| KeptShut { window: *window, session: of(shells).session }).collect(), ..of(open) }
+    }
+
+    #[test]
+    fn what_was_closed_does_not_stand_there_again_after_a_crash_and_none_of_its_programs_is_lost() {
+        let all = with_shut(&[1], &[(false, &[2]), (false, &[3, 4]), (true, &[5])]);
+        let again = serde_json::from_str::<Kept>(&serde_json::to_string(&all).unwrap()).unwrap();
+        assert_eq!(again, all);
+        // One ended meanwhile, and of one no file speaks.
+        let found = with_all(Some(again), &[1, 2, 4, 9]).unwrap();
+        assert_eq!((found.shells(), found.shut_shells(), found.shut.len()), (vec![1, 9], vec![2, 4], 2));
+        // What nothing is missing from comes back exactly so.
+        assert_eq!(with_all(Some(all.clone()), &[1, 2, 3, 4, 5]).unwrap(), all);
+        // Without any window left it is what one comes back to.
+        let mut alone = all;
+        alone.session.windows.clear();
+        let found = with_all(Some(alone), &[2]).unwrap();
+        assert_eq!((found.shells(), found.shut.len()), (vec![2], 0));
+    }
+
+    #[test]
+    fn a_version_that_knows_nothing_closed_still_reads_the_windows_and_an_old_file_has_none() {
+        #[derive(Deserialize)]
+        struct Before {
+            session: SavedSession<Was>,
+        }
+        let all = with_shut(&[1], &[(true, &[2])]);
+        assert_eq!(serde_json::from_str::<Before>(&serde_json::to_string(&all).unwrap()).unwrap().session, all.session);
+        let none = serde_json::to_string(&with_shut(&[1], &[])).unwrap();
+        assert!(!none.contains("shut") && serde_json::from_str::<Kept>(&none).unwrap().shut.is_empty());
+    }
+
+    #[test]
+    fn what_was_closed_keeps_its_text_and_the_file_from_before_it_goes() {
+        let folder = Folder::new("shut-text");
+        // It was written while both were open.
+        cut_off(&folder, &[(1, "1.text", "one"), (2, "2.text", "two")]);
+        let found = find(&folder.0, None, vec![with_shut(&[1], &[(false, &[2])])]);
+        let kept = found.kept.unwrap();
+        assert_eq!((kept.shells(), kept.shut_shells(), found.files.len()), (vec![1], vec![2], 1));
+        assert_eq!(kept.texts().iter().map(|t| std::fs::read_to_string(t).unwrap()).collect::<Vec<_>>(), ["one", "two"]);
     }
 
     #[test]
@@ -1212,6 +1552,28 @@ mod tests {
     }
 
     #[test]
+    fn a_window_whose_programs_were_left_comes_back_once_and_those_that_closed_with_it_too() {
+        let window = |title: &str, shell, size| {
+            let look = Look { size: Some((size, size)), ..Look::default() };
+            Kept { looks: vec![look], ..kept(&[title]) }.map(|was| Was { shell, ..was })
+        };
+        let all = window("left", Some(7), 1.0).join(window("closed", Some(8), 2.0)).join(window("asleep", None, 3.0));
+        let start = |ended, fresh: Vec<Kept>| {
+            let folder = Folder::new("left");
+            std::fs::write(folder.0.join("1.json"), serde_json::to_string(&Kept { ended, ..all.clone() }).unwrap()).unwrap();
+            let found = find(&folder.0, None, fresh);
+            assert_eq!(found.files.len(), 1);
+            (titles(&found), found.kept.unwrap().looks.iter().map(|l| l.size.unwrap().0).collect::<Vec<_>>())
+        };
+        // They still run, and what keeps them knows the window better.
+        assert_eq!(start(Some(5000), vec![window("fresh", Some(7), 4.0)]), (["fresh", "closed", "asleep"].map(String::from).into(), vec![4.0, 2.0, 3.0]));
+        // The computer was started anew.
+        assert_eq!(start(Some(5000), vec![]), (["left", "closed", "asleep"].map(String::from).into(), vec![1.0, 2.0, 3.0]));
+        // What is missing after a crash was closed before it.
+        assert_eq!(start(None, vec![window("fresh", Some(7), 4.0)]), (vec!["fresh".into()], vec![4.0]));
+    }
+
+    #[test]
     fn a_command_that_runs_is_saved_unless_part_of_it_cannot_be_seen() {
         let saved = |command: &str| {
             let mut t = Terminal::new(ori_vt::grid::Size { rows: 4, columns: 40 }, 100);
@@ -1228,7 +1590,7 @@ mod tests {
     #[test]
     fn a_command_that_a_file_had_run_is_saved_as_one_that_waits() {
         let was = Was { command: "make".into(), run: true, ..Was::default() };
-        let saved = written(was, None, None);
+        let saved = written(was, None, Default::default(), None);
         assert_eq!((saved.command.as_str(), saved.run), ("make", false));
         assert!(!serde_json::to_string(&saved).unwrap().contains("run"));
     }
@@ -1265,7 +1627,7 @@ mod tests {
         let tab = |shell| SavedTab { root: was(shell), floats: vec![], recent: vec![], zoomed: false, name: None, names: vec![] };
         let window = |shells: &[Option<u64>]| SavedWindow { tabs: shells.iter().copied().map(tab).collect(), recent: vec![] };
         let look = |size| Look { size: Some((size, size)), ..Look::default() };
-        let all = Kept { ended: None, session: SavedSession { windows: vec![window(&[Some(1)]), window(&[Some(2), Some(3), None])] }, looks: vec![look(1.0), look(2.0)] };
+        let all = Kept { ended: None, session: SavedSession { windows: vec![window(&[Some(1)]), window(&[Some(2), Some(3), None])] }, looks: vec![look(1.0), look(2.0)], shut: vec![] };
         assert_eq!(all.clone().only_with(&[1, 2, 3]), all);
         let some = all.only_with(&[3]);
         assert_eq!((some.shells(), some.panes(), some.looks), (vec![3], 2, vec![look(2.0)]));
@@ -1280,6 +1642,16 @@ mod tests {
         assert_eq!(free.after(Some(full)), Look { text_size: None, ..free });
         // Files from before a place was kept are read as well.
         assert_eq!(serde_json::from_str::<Look>("{\"maximized\":true}").unwrap(), full);
+    }
+
+    #[test]
+    fn windows_that_fill_the_screen_hide_none_and_are_not_moved() {
+        let free = Look { size: Some((800.0, 600.0)), place: Some((30, 40)), ..Look::default() };
+        let full = [Look { maximized: true, ..free }, Look { full_screen: true, ..free }, Look { size: None, ..free }, Look { place: None, ..free }];
+        let mut looks = [full[0], free, full[1], free, full[2], full[3]];
+        let screens = [(winit::dpi::PhysicalPosition::new(0, 0), winit::dpi::PhysicalSize::new(1920, 1080), 1.0)];
+        apart(looks.iter_mut().filter_map(Look::free_place), Vec::new(), &screens, 36.0, |_| (screens[0].0.cast(), screens[0].1.cast()));
+        assert_eq!(looks, [full[0], free, full[1], Look { place: Some((66, 76)), ..free }, full[2], full[3]]);
     }
 
     #[test]
@@ -1310,11 +1682,29 @@ mod tests {
         keeper.due = Some(later);
         let now = Instant::now();
         assert!(keeper.due().is_some_and(|d| d <= now), "the event loop would rest first");
-        assert_eq!(keeper.take_due(now), (true, false));
+        assert_eq!(keeper.take_due(now), (true, Writes::Nothing));
         // Nothing wakes the app before the file is due, and nothing after it.
         assert_eq!(keeper.due(), Some(later));
-        assert_eq!(keeper.take_due(now), (false, false));
-        assert_eq!(keeper.take_due(later), (true, true));
+        assert_eq!(keeper.take_due(now), (false, Writes::Nothing));
+        assert_eq!(keeper.take_due(later), (true, Writes::All));
+        assert_eq!(keeper.due(), None);
+    }
+
+    #[test]
+    fn what_was_arranged_in_one_turn_is_written_once_and_without_new_texts() {
+        let folder = Folder::new("arranged");
+        let mut keeper = Keeper::new(folder.0.clone());
+        let later = Instant::now() + LATER;
+        keeper.due = Some(later);
+        (0..3).for_each(|_| keeper.arrange());
+        let now = Instant::now();
+        assert!(keeper.due().is_some_and(|d| d <= now), "it would wait");
+        assert_eq!(keeper.take_due(now), (true, Writes::Layout));
+        assert_eq!(keeper.take_due(now), (false, Writes::Nothing));
+        // The texts come when they would have come anyway.
+        assert_eq!(keeper.due(), Some(later));
+        keeper.arrange();
+        assert_eq!(keeper.take_due(later), (true, Writes::All), "all has the layout too");
         assert_eq!(keeper.due(), None);
     }
 
@@ -1537,14 +1927,60 @@ mod tests {
 
     #[test]
     fn a_version_that_knows_no_colours_of_tabs_still_reads_the_tabs() {
-        let was = Was { title: "a".into(), tab_color: Some("red".into()), ..Was::default() };
+        let worn = TabColors { stripe: Some("red".into()), back: Some("blue".into()), text: Some("#ffffff".into()) };
+        let was = Was { title: "a".into(), ..Was::default() }.wearing(worn.clone());
+        assert_eq!(was.clone().take_colors(), worn);
         let tab = SavedTab { root: SavedNode::Pane(was.clone()), floats: vec![], recent: vec![0], zoomed: false, name: None, names: vec![] };
         let text = serde_json::to_string(&tab).unwrap();
-        assert!(text.contains(r#""tab_color":"red""#), "{text}");
+        assert!(text.contains(r##""tab_color":"red","tab_background":"blue","tab_text":"#ffffff""##), "{text}");
         let old: before_colors::Tab = serde_json::from_str(&text).unwrap();
         assert_eq!((old.pane.title.as_str(), old.recent.len(), old.zoomed), ("a", 1, false));
         assert_eq!(serde_json::from_str::<SavedTab<Was>>(&text).unwrap(), tab);
         // Without a colour nothing is written of it.
-        assert!(!serde_json::to_string(&Was { tab_color: None, ..was }).unwrap().contains("color"));
+        assert!(!serde_json::to_string(&was.wearing(TabColors::default())).unwrap().contains("tab_"));
+    }
+
+    #[test]
+    fn a_version_that_knows_no_title_formats_still_reads_the_tabs_and_an_old_file_has_none() {
+        let formats = Formats { local: Format::read("%d : %n"), remote: Format::read("(%u) %H") };
+        let was = Was { title: "a".into(), ..Was::default() }.called_by(&formats);
+        assert_eq!(was.clone().take_formats(), formats);
+        let tab = SavedTab { root: SavedNode::Pane(was.clone()), floats: vec![], recent: vec![0], zoomed: false, name: None, names: vec![] };
+        let text = serde_json::to_string(&tab).unwrap();
+        assert!(text.contains(r#""tab_title":"%d : %n","tab_title_remote":"(%u) %H""#), "{text}");
+        let old: before_colors::Tab = serde_json::from_str(&text).unwrap();
+        assert_eq!((old.pane.title.as_str(), old.recent.len(), old.zoomed), ("a", 1, false));
+        assert_eq!(serde_json::from_str::<SavedTab<Was>>(&text).unwrap(), tab);
+        assert!(!serde_json::to_string(&was.called_by(&Formats::default())).unwrap().contains("tab_"));
+        assert!(serde_json::from_str::<Was>(r#"{"title":"a"}"#).unwrap().take_formats().is_empty());
+    }
+
+    fn grouped(id: u64, name: &str, color: Option<&str>) -> Was {
+        Was { title: "a".into(), group: Some(SavedGroup { id, name: name.into(), color: color.map(Into::into), folded: true }), ..Was::default() }
+    }
+
+    #[test]
+    fn a_version_that_knows_no_groups_still_reads_the_tabs_and_an_old_file_has_none() {
+        let was = grouped(4, "work", Some("red"));
+        let tab = SavedTab { root: SavedNode::Pane(was.clone()), floats: vec![], recent: vec![0], zoomed: false, name: None, names: vec![] };
+        let text = serde_json::to_string(&tab).unwrap();
+        let old: before_colors::Tab = serde_json::from_str(&text).unwrap();
+        assert_eq!((old.pane.title.as_str(), old.recent.len(), old.zoomed), ("a", 1, false));
+        assert_eq!(serde_json::from_str::<SavedTab<Was>>(&text).unwrap(), tab);
+        assert!(!serde_json::to_string(&Was { group: None, ..was }).unwrap().contains("group"));
+        assert_eq!(serde_json::from_str::<Was>(r#"{"title":"a"}"#).unwrap().group, None);
+    }
+
+    #[test]
+    fn a_group_from_a_file_brings_no_controls_and_no_colour_that_is_none() {
+        let read = |was: Was| {
+            let tab = SavedTab { root: SavedNode::Pane(was), floats: vec![], recent: vec![], zoomed: false, name: None, names: vec![] };
+            let session = clean_names(SavedSession { windows: vec![SavedWindow { tabs: vec![tab], recent: vec![] }] });
+            session.contents()[0].group.clone().unwrap()
+        };
+        let odd = read(grouped(1, " a\x1b]0;b\n", Some("red; rm x")));
+        assert_eq!((odd.name.as_str(), odd.color, odd.folded), ("a]0;b", None, true));
+        assert_eq!(read(grouped(1, &"x".repeat(900), Some("#33AA55"))), SavedGroup { id: 1, name: "x".repeat(200), color: tab_color("#33AA55"), folded: true });
+        assert!(tab_color("#33AA55").is_some());
     }
 }

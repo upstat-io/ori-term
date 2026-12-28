@@ -14,7 +14,9 @@ use crate::printed;
 use crate::screen::Next;
 use crate::settings::{Restore, Stays};
 use crate::sight::{self, Around, Glass};
+use crate::titles::{self, Names, Where};
 use crate::tmux::Tie;
+use crate::window::Window;
 use ori_mux::{ContentId, Part, Spot, TabId, WindowId};
 use ori_pty::Spec;
 use ori_vt::Event;
@@ -33,6 +35,10 @@ const KILLED: [u32; 5] = [128 + 1, 128 + 9, 128 + 15, 0xC000_013A, 0x4001_0004];
 /// What stands in a pane whose program ended, and what is said if it does not start again.
 const ENDED: &str = "{program} exited with code {code}. Press Enter to run it again or Ctrl+D to close the pane.";
 const DONE: &str = "{program} exited. Press Enter to run it again or Ctrl+D to close the pane.";
+
+fn glasses(windows: &[Window]) -> impl Iterator<Item = Glass> + Clone {
+    windows.iter().map(|w| Glass { id: w.id, covered: w.covered, pictured: w.picture.pictured })
+}
 
 /// Whether a pane stays when its program has ended with this code. `edits` is for the editor that
 /// shows what another pane printed.
@@ -54,6 +60,8 @@ struct Heard<'a> {
     titled: bool,
     /// The folder is another.
     placed: bool,
+    /// The same for one on another machine, which only titles made by a format show.
+    far: bool,
     /// The title or the folder was told, though it may be the same. Shells that mark no
     /// commands show a prompt by nothing else.
     prompted: bool,
@@ -68,6 +76,8 @@ struct Heard<'a> {
     colored: bool,
     /// A command started or ended, or the folder is another.
     changed: bool,
+    /// A command started or ended, so that something else is in front.
+    turned: bool,
     /// How long the command took that ended last.
     took: Option<Duration>,
     /// What a command ended with that the person should know of.
@@ -83,6 +93,8 @@ struct Stand {
     leads: bool,
     /// The tab has a name that the person gave it.
     named: bool,
+    /// A format says what the tab is called, from its title and its folder.
+    formatted: bool,
     /// The tab is the one in front.
     shown: bool,
     /// A picture of the tab is shown, with the title and the folder.
@@ -96,8 +108,8 @@ impl Heard<'_> {
 
     /// Whether the bars around the panes say something else now.
     fn is_told(&self, at: Stand) -> bool {
-        let title = self.titled && (!at.named || at.pictured);
-        let folder = self.placed && (at.shown || at.pictured);
+        let title = self.titled && (!at.named || at.pictured || at.formatted);
+        let folder = self.placed && (at.shown || at.pictured) || at.formatted && (self.placed || self.far);
         self.moved || at.leads && (title || folder || self.colored)
     }
 }
@@ -117,9 +129,9 @@ impl Console {
                 Event::TabTitle(name) => heard.titled |= self.name_tab(name),
                 Event::Directory(reported) => {
                     let to = directory(reported).or_else(|| installed::inside(&self.command, reported));
-                    let moves = self.directory != to;
-                    self.directory = to;
+                    let (moves, far) = self.move_to(reported, to);
                     heard.placed |= moves;
+                    heard.far |= far;
                     heard.changed |= moves;
                     heard.prompted = true;
                 }
@@ -134,14 +146,14 @@ impl Console {
                 Event::PaletteChanged => recolored = true,
                 Event::CommandStarted => {
                     self.started = Some(Instant::now());
-                    heard.changed = true;
+                    (heard.changed, heard.turned) = (true, true);
                 }
                 // Shells tell of an end at every prompt, whether anything ran or not.
                 Event::CommandFinished { exit } => {
                     // A program that was killed never says that it is done.
                     self.progress = None;
                     heard.took = self.started.take().map(|s| s.elapsed());
-                    heard.changed = true;
+                    (heard.changed, heard.turned) = (true, true);
                     if let Some(offer) = self.offer.take() {
                         let _ = self.pane.offer(offer.told());
                     }
@@ -171,17 +183,20 @@ impl App {
     pub fn quieten(&mut self) {
         let listened = self.plugins.hear(printed::EVENT) || self.plugins.hear(crate::watching::EVENT) || self.plugins.hear(crate::watching::ASKED);
         let around = Around { made: Console::made(), regrouped: regrouped(), listened, awaited: self.told.due().is_some() };
-        let glasses = self.windows.iter().map(|w| Glass { id: w.id, covered: w.covered, pictured: w.picture.pictured });
-        let due = self.walked.is_due(&self.session, glasses.clone(), around);
+        let due = self.walked.is_due(&self.session, glasses(&self.windows), around);
         // A shown pane that stayed quiet would look frozen, so tests and trials go on to see
         // that there was nothing to do.
         if !due && !cfg!(debug_assertions) {
             return;
         }
+        if due {
+            self.look_for_titles();
+            self.entitle();
+        }
         let (mut missed, mut turned, mut resting) = (Vec::new(), Vec::new(), Vec::new());
-        for (pane, sight) in sight::walk(&self.session, glasses.clone()) {
+        for (pane, sight) in sight::walk(&self.session, glasses(&self.windows)) {
             let Some(console) = self.consoles.get(&pane.content) else { continue };
-            let seen = sight.drawn || !console.news || listened || self.told.hears(pane.content);
+            let seen = sight.drawn || !console.news || listened || console.titled || self.told.hears(pane.content);
             if console.pane.set_seen(seen) {
                 missed.push(pane.content);
             }
@@ -190,7 +205,7 @@ impl App {
             }
             // Of several that show the same one speaks for all, and as long as any is seen it is.
             let others = console.pane.common().is_some();
-            let visible = sight.visible || others && sight::is_any_visible(&self.session, glasses.clone(), self.showing_same(pane.content).iter().map(|(_, spot)| *spot));
+            let visible = sight.visible || others && sight::is_any_visible(&self.session, glasses(&self.windows),self.showing_same(pane.content).iter().map(|(_, spot)| *spot));
             if console.visible != visible && console.pane.acts() {
                 turned.push((pane.content, visible));
             }
@@ -223,11 +238,13 @@ impl App {
         let watched = beside || shown && window.as_ref().is_some_and(|w| w.focused);
         let events = console.pane.events();
         let heard = console.gather(&events, shown, watched, self.settings.now.announce, self.settings.now.progress);
-        let at = Stand { leads: tab.is_some_and(|t| t.focused() == pane.id), named: tab.is_some_and(|t| t.name().is_some()), shown, pictured: window.as_ref().is_some_and(|w| w.picture.pictured == Some(spot.tab)) };
+        let formatted = tab.is_some_and(|t| titles::is_formatted(t, &self.settings.now.tab_formats, console.profile.as_deref()));
+        let at = Stand { leads: tab.is_some_and(|t| t.focused() == pane.id), named: tab.is_some_and(|t| t.name().is_some()), formatted, shown, pictured: window.as_ref().is_some_and(|w| w.picture.pictured == Some(spot.tab)) };
         // A screen reader is told the title of every pane in sight.
         let read = heard.titled && shown && window.as_ref().is_some_and(|w| w.access.as_ref().is_some_and(Access::wanted));
         let (renamed, told) = (heard.is_renamed(), heard.is_told(at) || read);
-        let Heard { prompted, rung, bell, shaped, changed, took, ended, clipboard, primary, .. } = heard;
+        let entitles = shown && at.leads && (renamed || heard.far);
+        let Heard { prompted, rung, bell, shaped, changed, turned, took, ended, clipboard, primary, .. } = heard;
         let copied = [(Which::Clipboard, clipboard), (Which::Primary, primary)].map(|(which, data)| data.filter(|d| !d.is_empty()).map(|d| Request::Copied(which, d.to_vec())));
         if rung && let Some(window) = &mut window {
             window.call();
@@ -236,12 +253,13 @@ impl App {
             window.flash(pane.id);
         }
         let bell = bell.map(Option::<&Note>::cloned);
-        if let Some(window) = window.as_mut().filter(|_| renamed && shown && at.leads && !at.named) {
-            window.entitle(console.title());
-        }
         // Output out of sight is marked once, and costs no more frames.
         self.walked.marked |= !shown && !std::mem::replace(&mut console.news, true);
         console.news &= !shown;
+        if entitles && let Some(((window, home), tab)) = window.as_mut().zip(self.session.window(spot.window)).zip(tab) {
+            let names = Names { consoles: &self.consoles, asleep: &self.asleep, formats: &self.settings.now.tab_formats };
+            window.entitle(&names.of(home, tab, Where::Desktop));
+        }
         let told = told || mark(&self.consoles) != marked_before;
         match &mut window {
             Some(window) if told => window.refresh_bars(),
@@ -299,7 +317,8 @@ impl App {
         if let Some(exit) = ended.filter(|_| self.consoles.get(&content).is_some_and(|c| c.pane.acts())) {
             self.announce_end(content, exit);
         }
-        self.watch(content);
+        // Nobody waits for the name in a tab out of sight.
+        self.watch(content, turned && shown);
         self.tell_printed(content);
     }
 
@@ -488,7 +507,7 @@ mod tests {
             count += 1;
             Event::Title(count.to_string())
         };
-        let front = Stand { leads: true, named: false, shown: true, pictured: false };
+        let front = Stand { leads: true, named: false, formatted: false, shown: true, pictured: false };
         let (beside, named, hidden) = (Stand { leads: false, ..front }, Stand { named: true, ..front }, Stand { shown: false, ..front });
         let pictured = Stand { pictured: true, named: true, ..hidden };
         assert!(hear(title(), front) && hear(title(), hidden), "the tab goes by it");
@@ -498,6 +517,13 @@ mod tests {
         assert!(hear(folder("one"), front) && hear(folder("two"), named), "the status bar shows it");
         assert!(!hear(folder("three"), beside) && !hear(folder("four"), hidden));
         assert!(hear(folder("five"), pictured));
+        let formatted = Stand { formatted: true, named: true, ..hidden };
+        assert!(hear(folder("six"), formatted) && hear(title(), formatted), "a format is made of both");
+        assert!(!hear(folder("seven"), Stand { leads: false, ..formatted }), "it goes by another pane");
+        let far = |f: &str| Event::Directory(format!("file://far.invalid/{f}"));
+        hear(far("one"), formatted);
+        assert!(hear(far("two"), formatted) && !hear(far("three"), hidden), "only a format shows a folder elsewhere");
+        assert!(!hear(far("three"), formatted), "it is the same");
         let progress = |percent| Event::Progress(Some(Progress { state: ProgressState::Normal, percent }));
         let (one, two) = (progress(1), progress(2));
         assert!(hear(one, Stand { leads: false, ..hidden }) && hear(two, beside), "a tab shows that of any of its panes");
