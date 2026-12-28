@@ -6,6 +6,8 @@
 //! Either side may be older than the other. A message that one does not know is answered
 //! with a refusal and changes nothing.
 
+#[cfg(unix)]
+use crate::system::reading;
 use crate::system::{self, Line, Note, head, put};
 use crate::views::Counts;
 use crate::{PART, WHOLE};
@@ -225,6 +227,12 @@ pub fn send<T: Serialize>(stream: &Line, message: &T, with: With) -> Result<()> 
     Ok(())
 }
 
+/// What reads the rest of a message.
+#[cfg(windows)]
+fn reading(line: &Line) -> &Line {
+    line
+}
+
 /// `None` once the other side has left.
 pub fn receive<T: DeserializeOwned>(stream: &Line) -> Result<Option<Received<T>>> {
     let mut lengths = [0; 8];
@@ -235,7 +243,7 @@ pub fn receive<T: DeserializeOwned>(stream: &Line) -> Result<Option<Received<T>>
             bail!("a message of {length} bytes is too long");
         }
         let mut bytes = Vec::with_capacity(length.min(ROOM));
-        stream.take(length as u64).read_to_end(&mut bytes)?;
+        reading(stream).take(length as u64).read_to_end(&mut bytes)?;
         if bytes.len() < length {
             bail!("the other side left in the middle of a message");
         }
@@ -244,7 +252,7 @@ pub fn receive<T: DeserializeOwned>(stream: &Line) -> Result<Option<Received<T>>
     let [body, mut length] = [&lengths[..4], &lengths[4..]].map(|four| u32::from_le_bytes(four.try_into().unwrap_or_default()));
     let (body, mut rest) = (part(body)?, part(length & !MORE)?);
     while length & MORE != 0 {
-        let (mut four, mut from) = ([0; 4], stream);
+        let (mut four, mut from) = ([0; 4], reading(stream));
         from.read_exact(&mut four)?;
         length = u32::from_le_bytes(four);
         rest.extend(part(length & !MORE)?);

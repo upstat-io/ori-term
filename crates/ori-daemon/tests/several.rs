@@ -725,7 +725,8 @@ fn found(place: &Place) -> String {
         if let Some(left) = daemon.left().first() {
             break *left;
         }
-        assert!(begun.elapsed() < LIMIT, "no shell was left");
+        // One that still counts as held is another fault than one that is gone.
+        assert!(begun.elapsed() < LIMIT, "no shell was left, and the daemon has {:?}", daemon.list());
         std::thread::yield_now();
     };
     let pane = Arc::new(Pane::default());

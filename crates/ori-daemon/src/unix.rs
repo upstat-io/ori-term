@@ -127,6 +127,62 @@ pub fn put(line: &Line, frame: &[u8], handed: Option<&(Terminal, Note)>) -> Resu
     Ok(())
 }
 
+/// Does `read`, and waits for what it reads. All who wait for something on a line do it here.
+#[cfg(not(target_os = "macos"))]
+fn once_there<T>(_: &Line, mut read: impl FnMut(RecvFlags) -> rustix::io::Result<T>) -> rustix::io::Result<T> {
+    rustix::io::retry_on_intr(|| read(RecvFlags::empty()))
+}
+
+/// The same on a Mac, which does not always wake one who begins to read a line just as it is shut.
+/// One who waits by `poll` it does wake. That knows nothing of the time limit of the line.
+#[cfg(target_os = "macos")]
+fn once_there<T>(line: &Line, mut read: impl FnMut(RecvFlags) -> rustix::io::Result<T>) -> rustix::io::Result<T> {
+    use rustix::io::Errno;
+    use std::time::Instant;
+    let mut until = None;
+    loop {
+        // Tried first, as with much to read there is nothing to wait for.
+        match read(RecvFlags::DONTWAIT) {
+            Err(Errno::AGAIN) => {}
+            Err(Errno::INTR) => continue,
+            done => return done,
+        }
+        if until.is_none() {
+            let limit = rustix::net::sockopt::socket_timeout(line, rustix::net::sockopt::Timeout::Recv)?;
+            until = Some(limit.map(|limit| Instant::now() + limit));
+        }
+        let left = until.flatten().map(|until| until.saturating_duration_since(Instant::now()));
+        let left = left.map(|left| left.try_into().map_err(|_| Errno::INVAL)).transpose()?;
+        match poll(&mut [PollFd::new(line, PollFlags::IN)], left.as_ref()) {
+            // As a read says it that has waited for so long.
+            Ok(0) => return Err(Errno::AGAIN),
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(why) => return Err(why),
+        }
+    }
+}
+
+/// What reads the rest of a message.
+#[cfg(not(target_os = "macos"))]
+pub fn reading(line: &Line) -> &Line {
+    line
+}
+
+#[cfg(target_os = "macos")]
+pub fn reading(line: &Line) -> Reading<'_> {
+    Reading(line)
+}
+
+#[cfg(target_os = "macos")]
+pub struct Reading<'a>(&'a Line);
+
+#[cfg(target_os = "macos")]
+impl Read for Reading<'_> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        Ok(once_there(self.0, |flags| rustix::net::recv(self.0, &mut *into, flags))?.1)
+    }
+}
+
 /// Reads how a message begins, with what was handed over. `None` once the other side has left.
 pub fn head(line: &Line, begin: &mut [u8]) -> Result<Option<Option<(Terminal, Note)>>> {
     // Elsewhere, as on a Mac, it can only be set after. A shell closes what is not its own, but
@@ -138,7 +194,7 @@ pub fn head(line: &Line, begin: &mut [u8]) -> Result<Option<Option<(Terminal, No
     const FLAGS: RecvFlags = RecvFlags::empty();
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
-    let got = rustix::io::retry_on_intr(|| recvmsg(line.as_fd(), &mut [IoSliceMut::new(begin)], &mut control, FLAGS))?.bytes;
+    let got = once_there(line, |flags| recvmsg(line.as_fd(), &mut [IoSliceMut::new(begin)], &mut control, FLAGS | flags))?.bytes;
     if got == 0 {
         return Ok(None);
     }
@@ -147,7 +203,8 @@ pub fn head(line: &Line, begin: &mut [u8]) -> Result<Option<Option<(Terminal, No
     for one in &handed {
         rustix::io::fcntl_setfd(one, rustix::io::FdFlags::CLOEXEC)?;
     }
-    (&mut &*line).read_exact(&mut begin[got..])?;
+    let mut from = reading(line);
+    from.read_exact(&mut begin[got..])?;
     let mut handed = handed.into_iter();
     Ok(Some(handed.next().zip(handed.next()).map(|(terminal, note)| (terminal.into(), note.into()))))
 }
@@ -194,7 +251,69 @@ pub fn hush() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use crate::client::is_late;
+    use crate::wire::{Tell, receive};
+    use std::net::Shutdown;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    /// A bound on a broken test, not a wait: all that is waited for is told.
+    const LIMIT: Duration = Duration::from_secs(60);
+    const TURNS: usize = 40_000;
+
+    /// Two lengths, of which the first promises more than ever comes.
+    const PROMISE: [u8; 8] = [9, 0, 0, 0, 0, 0, 0, 0];
+
+    /// The line stays open on both sides, so nothing else wakes who reads.
+    #[test]
+    fn whoever_begins_to_read_just_as_a_line_is_shut_hears_of_it() {
+        let (begun, (gives, given), (tells, told)) = (Arc::new(AtomicUsize::new(0)), channel::<Line>(), channel());
+        let begins = begun.clone();
+        std::thread::spawn(move || {
+            for (turn, line) in given.iter().enumerate() {
+                begins.store(turn + 1, Ordering::Release);
+                let heard = receive::<Tell>(&line).is_ok_and(|said| said.is_some());
+                if tells.send((heard, line)).is_err() {
+                    return;
+                }
+            }
+        });
+        for turn in 0..TURNS {
+            let (here, there) = Line::pair().unwrap();
+            let (own, midway) = (turn % 2 == 1, turn % 4 > 1);
+            if midway {
+                (&there).write_all(&PROMISE).unwrap();
+            }
+            gives.send(here.try_clone().unwrap()).unwrap();
+            while begun.load(Ordering::Acquire) <= turn {
+                std::thread::yield_now();
+            }
+            // Another moment of its way into the wait each time.
+            (0..turn / 4 % 256).for_each(|_| std::hint::spin_loop());
+            if own { &here } else { &there }.shutdown(Shutdown::Both).unwrap();
+            let Ok((heard, _line)) = told.recv_timeout(LIMIT) else {
+                panic!("turn {turn}: it still reads, shut on its own side: {own}, in the middle of a message: {midway}");
+            };
+            assert!(!heard);
+        }
+    }
+
+    #[test]
+    fn a_time_limit_counts_wherever_in_a_message_one_waits() {
+        const SHORT: Duration = Duration::from_millis(50);
+        let (here, there) = Line::pair().unwrap();
+        there.set_read_timeout(Some(SHORT)).unwrap();
+        let some = [&PROMISE[..], b"a"].concat();
+        for comes in [&[][..], &PROMISE[..3], &PROMISE, &some] {
+            (&here).write_all(comes).unwrap();
+            let begun = Instant::now();
+            let why = receive::<Tell>(&there).err().unwrap();
+            assert!(is_late(&why), "after {} bytes: {why:?}", comes.len());
+            assert!(begun.elapsed() >= SHORT, "after {} bytes it waited {:?}", comes.len(), begun.elapsed());
+        }
+    }
 
     /// A line that takes nothing more, and how much is on it.
     fn full() -> (Line, Line, usize) {

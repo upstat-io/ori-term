@@ -2,6 +2,12 @@
 
 What changed in each version of Oriterm, newest first.
 
+## 0.12.2 (2026-12-28)
+
+0.12.2 has everything listed under 0.12.1, including the color schemes. It also fixes one more bug on macOS. Because tests on a Mac found this bug in 0.12.1, that version has no packages of its own, only source.
+
+- macOS: If a window ended its connection while staying open, the service that keeps background sessions running could fail to notice. The shell still counted as in use until the window process exited, blocking other windows from taking it over. Nothing was lost, the bug was seen only in tests, and windows that closed or crashed were not affected. Earlier versions had this bug. Now the service detects the disconnect and lets another window connect to the shell.
+
 ## 0.12.1 (2026-12-28)
 
 Oriterm 0.12.1 includes more than 700 color schemes. This update is worth installing on Linux, Windows, and macOS because it fixes bugs, some of which could end a running program without asking.
