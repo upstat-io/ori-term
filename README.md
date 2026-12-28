@@ -1,8 +1,5 @@
 # Oriterm
 
-> [!WARNING]
-> Oriterm is an experimental project. It is not a finished product. Do not rely on it.
-
 Oriterm is a terminal emulator written in Rust for Linux, Windows, and macOS. It draws on the GPU and falls back to the processor when no GPU is available.
 
 <img src="https://oriterm.com/screenshots/multiplexer-2296.webp" width="1148" alt="An Oriterm window with three tabs and three panes: vim showing a Python file on the left, and a git log and a finished test run on the right.">
