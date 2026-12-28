@@ -332,14 +332,15 @@ fn began() -> u64 {
 ///
 /// A number is given again once its process has ended, and a process keeps the number of whoever
 /// began it for as long as it runs. So the number alone may mean one that ended long before, or
-/// one that came after.
+/// one that came after. What seems to have begun later than now is from before the clock was set
+/// back, and not of a process that began since.
 fn left_of(number: u32, began: u64, most: Duration) -> (String, String) {
     // The list has the times less finely, by far less than a number takes to be given again.
     const NEAR: u64 = 10_000;
     let (from, to, most) = (began - NEAR, began + NEAR, most.as_millis());
     let script = format!(
         "$all = @(Get-CimInstance Win32_Process | Where-Object {{ $_.CreationDate -and ($_.ProcessId -eq {number} -or $_.ParentProcessId -eq {number}) }}); \
-         $later = [long]::MaxValue; foreach ($one in $all) {{ $at = $one.CreationDate.ToFileTimeUtc(); if ($one.ProcessId -eq {number} -and $at -gt {to}) {{ $later = $at }} }}; \
+         $now = [DateTime]::UtcNow.ToFileTimeUtc(); $later = [long]::MaxValue; if ({from} -le $now) {{ $later = $now + 1 }}; foreach ($one in $all) {{ $at = $one.CreationDate.ToFileTimeUtc(); if ($one.ProcessId -eq {number} -and $at -gt {to}) {{ $later = $at }} }}; \
          foreach ($one in $all) {{ $at = $one.CreationDate.ToFileTimeUtc(); if ($at -lt {from} -or $at -ge $later -or ($one.ProcessId -eq {number} -and $at -gt {to})) {{ continue }}; \
          $p = Get-Process -Id $one.ProcessId -ErrorAction SilentlyContinue; if ($p -and -not $p.WaitForExit({most})) {{ \
          '{{0}} {{1}} of {{2}}, began {{3:o}}: {{4}}' -f $one.ProcessId, $one.Name, $one.ParentProcessId, $one.CreationDate, $one.CommandLine; \

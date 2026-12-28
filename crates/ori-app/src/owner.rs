@@ -547,6 +547,12 @@ mod tests {
             let daemon = line(&heard);
             assert!(before.number().is_some(), "the daemon does not keep it: {:?}", told.try_recv());
             assert!(Command::new("kill").args(["-9", &daemon]).status().unwrap().success());
+            // It may still begin a program for a moment after that. The bound is one on a broken test.
+            let until = std::time::Instant::now() + LIMIT;
+            while Command::new("kill").args(["-0", &daemon]).stderr(std::process::Stdio::null()).status().unwrap().success() {
+                assert!(std::time::Instant::now() < until, "it does not end");
+                std::thread::yield_now();
+            }
             let (after, hears) = started(&owner, "echo $PPID; exec cat");
             assert_ne!(line(&hears), daemon);
             assert!(told.recv_timeout(LIMIT).unwrap().contains("stopped unexpectedly"));

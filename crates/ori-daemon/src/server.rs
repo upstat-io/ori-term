@@ -1221,6 +1221,9 @@ mod tests {
             }
             let wanted = (1..=40_000).map(|n| format!("{n}\n")).collect::<String>() + "end\n";
             assert!(got.ends_with(wanted.as_bytes()), "{} of {} bytes", got.len(), wanted.len());
+            // A line that is only cut leaves its shell running if it is the last to go, and the daemon with it.
+            send(&quick, &Ask::End { shell }, With::default()).unwrap();
+            while printed(&quick).is_some() {}
             drop((slow, quick));
             scene.end();
         }
@@ -1262,6 +1265,8 @@ mod tests {
             assert!(shell.leave(&mut Vec::new));
             id
         });
+        // The window says that on its own line, and what is said on another could be read before it.
+        scene.until(|all| [id, mark].iter().all(|id| all.iter().any(|s| s.shell.0 == *id && !s.held)));
         let deaf = scene.line();
         deaf.shutdown(Shutdown::Read).unwrap();
         send(&deaf, &Ask::Take { shell: ShellId(id) }, With::default()).unwrap();

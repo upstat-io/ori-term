@@ -271,13 +271,14 @@ pub fn begins(from: &mut impl Read) -> Result<bool> {
     bail!("unexpected output at startup. Check if a login script on the remote host prints text.")
 }
 
-/// The next one and the shell it is about, or none at the end of the line.
+/// The next one and the shell it is about, or none at the end of the line. That may be anywhere in
+/// a message, as a line breaks when it likes.
 pub fn next<T: DeserializeOwned>(from: &mut impl Read) -> Result<Option<(u64, Frame<T>)>> {
     let mut head = [0; HEAD];
-    if from.read(&mut head[..1])? == 0 {
-        return Ok(None);
+    match from.read_exact(&mut head) {
+        Err(why) if why.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        read => read?,
     }
-    from.read_exact(&mut head[1..])?;
     let shell = u64::from_le_bytes(head[1..9].try_into()?);
     let length = u32::from_le_bytes(head[9..].try_into()?) as usize;
     if length > LONGEST {
@@ -287,7 +288,7 @@ pub fn next<T: DeserializeOwned>(from: &mut impl Read) -> Result<Option<(u64, Fr
     let mut body = Vec::new();
     from.take(length as u64).read_to_end(&mut body)?;
     if body.len() < length {
-        bail!("the line ended in the middle of a message");
+        return Ok(None);
     }
     let number = |four: &[u8]| -> Result<usize> { Ok(u32::from_le_bytes(four.try_into()?) as usize) };
     Ok(Some((shell, match head[0] {
@@ -305,6 +306,23 @@ pub fn next<T: DeserializeOwned>(from: &mut impl Read) -> Result<Option<(u64, Fr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_breaks_within_a_message_has_ended_and_what_is_not_understood_is_a_fault() {
+        let message = |length: usize, words: &str| {
+            let head = [&b"s"[..], &1_u64.to_le_bytes(), &(length as u32).to_le_bytes(), &(words.len() as u32).to_le_bytes()];
+            [&head.concat(), words.as_bytes()].concat()
+        };
+        let words = r#"{"started":{"number":7}}"#;
+        let whole = message(words.len() + 4, words);
+        for end in 0..whole.len() {
+            assert!(matches!(next::<News>(&mut &whole[..end]), Ok(None)), "cut after {end} bytes");
+        }
+        assert!(matches!(next(&mut &whole[..]), Ok(Some((1, Frame::Say(News::Started { number: Some(7) }, _))))));
+        let strange = r#"{"started":7}"#;
+        assert!(next::<News>(&mut &message(strange.len() + 4, strange)[..]).is_err());
+        assert!(next::<News>(&mut &message(LONGEST + 1, words)[..]).is_err());
+    }
 
     #[test]
     fn a_folder_arrives_whole_whichever_system_wrote_it_down() {

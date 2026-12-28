@@ -70,6 +70,8 @@ struct Now {
     /// The state of it is on its way to the daemon. What is cleared meanwhile, and whether the
     /// screen is too, is said once it is there.
     given: Option<Option<bool>>,
+    /// How much a copy is to hold, if that was said meanwhile.
+    holds: Option<usize>,
     watches: bool,
     /// The writer that was given out first goes the [`Way`] now.
     turned: bool,
@@ -193,7 +195,7 @@ impl Bodies {
     /// One that the window reads itself.
     pub fn held(self: &Arc<Self>, id: ShellId, session: Session, note: Note, size: Size) -> Arc<Body> {
         let way = Way::new((Mutex::new(To::Terminal(session.writer())), Condvar::new()));
-        let now = Now { session: Some(session), note: Some(note), line: None, shared: false, given: None, watches: false, turned: false, size, follows: None };
+        let now = Now { session: Some(session), note: Some(note), line: None, shared: false, given: None, holds: None, watches: false, turned: false, size, follows: None };
         let body = self.body(id, now, way);
         self.add(&body);
         let mut of = lock(&self.of);
@@ -301,7 +303,7 @@ impl Bodies {
         let input = Writer::through(into(&way));
         let mut sink = hears(State { bytes: &state, size: at, blank: false, redraws: false }, input.clone());
         sink.answers(answers);
-        let now = Now { session, note, line: Some(speaks), shared: true, given: None, watches, turned: true, size, follows: None };
+        let now = Now { session, note, line: Some(speaks), shared: true, given: None, holds: None, watches, turned: true, size, follows: None };
         let body = self.body(id, now, way);
         let follower = Follower { body: body.clone(), line, sink: Some(sink), code: None, answers, size: at, read: 0, alone: None };
         let bodies = self.clone();
@@ -355,6 +357,26 @@ impl Body {
         if let Some(line) = now.line.as_ref().filter(|_| now.shared) {
             speak(line, ask, &[]);
         }
+    }
+
+    /// Says how much a copy of it is to hold, on the line on which it is left too. What comes on
+    /// another one may be read after that, and would cut what others want. False if it has none.
+    pub fn hold(&self, lines: usize) -> bool {
+        let mut now = lock(&self.now);
+        if now.given.is_some() || now.holds.is_some() {
+            now.holds = Some(lines);
+            return true;
+        }
+        let Some(line) = &now.line else { return false };
+        let ask = Ask::Hold { shell: self.id, lines };
+        if now.shared {
+            speak(line, &ask, &[]);
+        } else {
+            // The line stays whatever comes of it, or the daemon would read beside this window. If it
+            // has ended, nothing is kept for this window any more.
+            let _ = send(&lock(line), &ask, With::default());
+        }
+        true
     }
 
     /// How long one waits for the daemon where nothing is lost without its word.
@@ -489,7 +511,13 @@ impl Body {
                 return;
             }
             let on = line.and_then(|l| l.try_clone().ok()).map_or_else(|| bodies.line().map(|l| l.0), Ok);
-            let _ = on.map(|on| send(&on, &Ask::Keeps { shell: self.id }, With::default()));
+            // What is said from here on must not overtake it.
+            let mut now = lock(&self.now);
+            let holds = now.holds.take();
+            let _ = on.map(|on| {
+                holds.into_iter().for_each(|lines| drop(send(&on, &Ask::Hold { shell: self.id, lines }, With::default())));
+                send(&on, &Ask::Keeps { shell: self.id }, With::default())
+            });
         };
         let taken = {
             let mut now = lock(&self.now);
@@ -542,6 +570,7 @@ impl Body {
                 let changed = (now.watches != watches).then_some(now.watches);
                 let watch = |on| drop(send(&lock(&speaks), &Ask::Watch { on }, With::default()));
                 changed.filter(|on| !on).into_iter().for_each(watch);
+                now.holds.take().into_iter().for_each(|lines| drop(send(&lock(&speaks), &Ask::Hold { shell: self.id, lines }, With::default())));
                 if self.leaves.load(Ordering::Acquire) {
                     self.say_leave(&lock(&speaks), &[]);
                 } else if self.closed.load(Ordering::Acquire) {

@@ -22,7 +22,7 @@ use ori_core::{Effect, Kind, Right, Schema, Values};
 use ori_theme::{Format, Scheme, Shade};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Files looked at in a folder, and how deep it is walked.
@@ -276,16 +276,24 @@ fn bring(folder: &Path, places: &[(&str, PathBuf)]) -> Report {
     importer.report
 }
 
+/// The files in the folder of themes, by name.
+fn in_folder(folder: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).collect();
+    paths.sort();
+    paths
+}
+
 /// Every theme there is, with whether it is light, or what is wrong with it.
 fn list(folder: &Path) -> Value {
     let row = |s: &Scheme, path: Option<&Path>| {
         let name = path.and_then(Path::file_stem).map_or(s.name.clone().into(), |n| n.to_string_lossy());
         json!({ "name": name, "shade": shade(s), "format": s.format.label(), "file": path.map(Path::to_string_lossy), "background": ori_theme::color::hex(s.background), "foreground": ori_theme::color::hex(s.foreground) })
     };
-    let mut paths: Vec<_> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).collect();
-    paths.sort();
+    let paths = in_folder(folder);
+    let taken: HashSet<String> = paths.iter().filter_map(|p| Some(p.file_stem()?.to_string_lossy().to_lowercase())).collect();
     let files = paths.iter().map(|p| theme::read(p, None).map_or_else(|problem| json!({ "file": p.to_string_lossy(), "problem": problem.told }), |all| row(&all[0], Some(p))));
-    theme::built_in_names().filter_map(theme::built_in).map(|s| row(&s, None)).chain(files).collect()
+    let shipped = theme::shipped().into_iter().filter(|s| !taken.contains(&s.name.to_lowercase()));
+    theme::built_in_names().filter_map(theme::built_in).map(|s| row(&s, None)).chain(files).chain(shipped.map(|s| row(&s, None))).collect()
 }
 
 /// Does what reads many files on a thread of its own.
@@ -310,9 +318,15 @@ impl crate::app::App {
     pub fn choose_theme(&mut self, at: usize) {
         let profile = self.console(at, &Values::new()).ok().and_then(|c| c.profile.clone());
         let (id, profile, now) = self.settings.scheme_of(profile.as_deref());
-        let detail = profile.as_ref().map_or(String::new(), |p| format!("Color scheme for profile {p}"));
-        let item = |name: String| Item { also: String::new(), keys: String::new(), detail: detail.clone(), choice: Choice::Value(json!(name)), title: name };
-        let names = self.settings.schemes().into_iter().map(item).collect();
+        let detail = profile.as_ref().map(|p| format!("Color scheme for profile {p}"));
+        let read = |path: PathBuf| Some((path.file_stem()?.to_string_lossy().to_lowercase(), theme::shade_of(&path)?));
+        let own: HashMap<String, Shade> = in_folder(&self.settings.themes_folder()).into_iter().filter_map(read).collect();
+        let item = |(name, shade): (String, Option<Shade>)| {
+            let shade = shade.or_else(|| Some(theme::built_in(&name)?.shade)).or_else(|| own.get(&name.to_lowercase()).copied()).map_or("", theme::shade_title);
+            let detail = detail.clone().unwrap_or_else(|| shade.into());
+            Item { also: shade.into(), keys: String::new(), detail, choice: Choice::Value(json!(name)), title: name }
+        };
+        let names = self.settings.schemes_with_shades().into_iter().map(item).collect();
         self.open_trial(at, Picker::new("Search color schemes", names), id, profile, json!(now));
     }
 }
@@ -339,7 +353,8 @@ impl crate::app::App {
                 // Not a path, or it would read what a plugin may not.
                 let all = self.settings.schemes();
                 let name = all.iter().find(|s| s.eq_ignore_ascii_case(name)).with_context(|| format!("Color scheme \"{name}\" was not found. Check the name or choose another color scheme."))?;
-                let other = other_half(name, &all).and_then(|o| Some((o.clone(), find(o).ok()?.0)));
+                let beside = self.settings.schemes_beside(name);
+                let other = other_half(name, &beside).and_then(|o| Some((o.clone(), find(o).ok()?.0)));
                 (name.clone(), find(name)?.0, other)
             }
         };
@@ -669,8 +684,37 @@ mod tests {
         let report = bring(&s.themes(), &[("kitty", s.0.join("kitty")), ("Foot", s.0.join("foot")), ("Rio", s.0.join("none"))]);
         assert_eq!(names(&report), ["Brutal 2", "kitty", "Foot Dark", "Foot Light"], "{report:?}");
         let listed = list(&s.themes());
-        assert_eq!((listed[0]["name"].as_str(), listed.as_array().unwrap().len()), (Some("Brutal"), 6));
-        assert!(listed.as_array().unwrap().iter().any(|t| t["name"] == "Foot Light" && t["shade"] == "light"));
+        let listed = listed.as_array().unwrap();
+        assert_eq!((listed[0]["name"].as_str(), listed.len()), (Some("Brutal"), 6 + theme::shipped_names().len()));
+        assert!(listed.iter().any(|t| t["name"] == "Foot Light" && t["shade"] == "light"));
+        // The list to choose from says the same of each, in our format or in another's.
+        s.file("themes/paper.conf", &kitty("#ffffff"));
+        for file in in_folder(&s.themes()) {
+            assert_eq!(theme::shade_of(&file), Some(theme::read(&file, None).unwrap()[0].shade), "{}", file.display());
+        }
+        assert_eq!(theme::shade_of(&s.themes().join("Foot Light.json")), Some(Shade::Light));
+    }
+
+    #[test]
+    fn a_theme_of_the_person_stands_before_one_that_comes_along_and_for_it() {
+        let s = Scratch::new("before");
+        let shipped = |name: &str| theme::find(name, Path::new(name), &s.themes()).unwrap();
+        let (before, all) = (shipped("dracula"), theme::shipped_names().len());
+        assert_eq!((before.0.background, before.1), ([0x28, 0x2a, 0x36], None));
+        // What another terminal has by that name comes in by it, and is found from then on.
+        import(&s.themes(), &s.file("Dracula.conf", &kitty("#101010")), None, false).unwrap();
+        assert_eq!((shipped("dracula").0.background, s.names()), ([16; 3], vec!["Dracula.json".to_string()]));
+        let listed = list(&s.themes());
+        let names: Vec<&str> = listed.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!((&names[..3], names.len()), (&["Brutal", "Brutal Light", "Dracula"][..], 2 + all));
+        // Without the file the other is there again, and that one cannot be deleted.
+        assert_eq!(files::delete(&s.themes(), "Dracula").unwrap(), ["Dracula"]);
+        assert_eq!(shipped("Dracula").0, before.0);
+        assert!(files::delete(&s.themes(), "Dracula").unwrap_err().contains("No custom color scheme"));
+        // One that is changed is saved by a name of its own, or by the same.
+        assert_eq!(files::free(&s.themes(), "Dracula copy"), "Dracula copy");
+        files::save(&s.themes(), "Dracula", &[&Scheme { background: [9; 3], ..before.0 }], &[]).unwrap();
+        assert_eq!(shipped("Dracula").0.background, [9; 3]);
     }
 
     #[test]

@@ -1,0 +1,2619 @@
+{
+ "collection": {
+  "source": "https://github.com/mbadolato/iTerm2-Color-Schemes",
+  "commit": "76947939522a9f595f907b032e9afc0f9ccdd3d1",
+  "license": "MIT License\n\nCopyright (c) 2011 to Present Mark Badolato\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n\nThis license covers the iTerm-Color-Schemes repository collection of themes. \n\nThe copyright/license for each individual theme belongs to the author of that theme.\n"
+ },
+ "schemes": [
+  {
+   "names": [
+    "0x96f"
+   ],
+   "license": "MIT",
+   "source": "https://terminalthemes.com",
+   "by": "Filip"
+  },
+  {
+   "names": [
+    "0x96f Darker",
+    "0x96f Lighter"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/0x96f-org/0x96f-term-theme",
+   "commit": "8d00570784b291243b4588a470a5eb13c647c09a",
+   "file": "LICENSE",
+   "sha256": "4eb88949311841c3056755e36d4371c2277ae8421ff13ae0507d6b2b500fc582",
+   "copyright": [
+    "Copyright (c) 2024 Filip Janevski"
+   ]
+  },
+  {
+   "names": [
+    "12-bit Rainbow"
+   ],
+   "license": "CC0-1.0",
+   "source": "https://iamkate.com/data/12-bit-rainbow/",
+   "by": "Kate Morley, adapted by xxxserxxx"
+  },
+  {
+   "names": [
+    "1K Confetti",
+    "Acoustic Alchemy",
+    "Agent Smith",
+    "All-Nighter",
+    "Analog Heartbeat",
+    "Analog Heartbeat: Phosphor",
+    "Apoc",
+    "Apple Pie",
+    "Apricot Margin",
+    "Arabian Knights",
+    "Atom Ant",
+    "Aubergine Royale",
+    "Aurora Pause",
+    "Autumn Quilt",
+    "Banana Buggies",
+    "Banana Vac",
+    "Bingo",
+    "Black Friday",
+    "Black Tie Starlight",
+    "Blue Hour Desk",
+    "Blue on Blue Hour",
+    "Blue Pill",
+    "Blue Ribbon Turkey",
+    "Bobby B",
+    "Bordeaux Bijou",
+    "Boxing Day Breather",
+    "Burnished Copper",
+    "Buttercup",
+    "Butternut Squash",
+    "Campfire",
+    "Candle in the Window",
+    "Candlelit Table",
+    "Candy Cane",
+    "Carbon Bloom",
+    "Celadon Halo",
+    "Champagne",
+    "Champagne Buffer",
+    "Cider Press",
+    "Clay Notebook",
+    "Coal in the Console",
+    "Cobalt Reverie",
+    "Comma Club",
+    "Confetti Countdown",
+    "Copper Cuvée",
+    "Coral Cameo",
+    "Corn",
+    "Cornucopia",
+    "Cranberry Sauce",
+    "Crufty",
+    "Cypher",
+    "Damson",
+    "Danger Island",
+    "Deep In Purple",
+    "Deep Laurel",
+    "Deep Orchard",
+    "Disco Diff",
+    "Dogbody",
+    "Don't Panic",
+    "Dozer",
+    "Dreidel Spin",
+    "Drooper",
+    "Dusk in Cashmere",
+    "Duskwater",
+    "Eight Bright Nights",
+    "Electric Mayhem",
+    "Emerald Encore",
+    "Espresso Afterglow",
+    "Evening Iris",
+    "Evergreen Escape",
+    "Festival of Bytes",
+    "Fireside Feast",
+    "First Frost",
+    "Fleegle",
+    "Freak Show",
+    "Fresh Page Pending",
+    "Frosted Fern",
+    "Frosty the Snowterminal",
+    "Gelt Trip",
+    "Gift Wrap Party",
+    "Gilded Porcelain",
+    "Gingerbread Debugger",
+    "Glacier Sorbet",
+    "Golden Hush",
+    "Golden Stocking",
+    "Grand Terminal",
+    "Gravy",
+    "Great Hall",
+    "Green Bean Casserole",
+    "Hadal Bloom",
+    "Happy New Year",
+    "Harvest Time Moon",
+    "Hearthside Pages",
+    "Imani Dawn",
+    "Inkstone",
+    "Inside the Cabins",
+    "Jingle Bells",
+    "Juniper Glass",
+    "Kente Cadence",
+    "Kinara Glow",
+    "KIZZ",
+    "Kujichagulia",
+    "Kuumba Canvas",
+    "Las Posadas Lanterns",
+    "Last Save of the Year",
+    "Latke Break",
+    "Laughing Loon",
+    "Leftover Sandwich",
+    "Lemon Linen",
+    "Lilac Chandelier",
+    "Lilac Paper",
+    "Longest Night",
+    "Lucky Thirteen Hundred",
+    "Malachite Moon",
+    "Maple Glaze",
+    "Mashed Potatoes",
+    "Mauve Mirage",
+    "Mayflower",
+    "Mazao Morning",
+    "Micro Ventures",
+    "Midnight Commit",
+    "Midwinter Moss",
+    "Mistletoe Mode",
+    "Moonlit Graphite",
+    "Morpheus",
+    "Moss & Ember",
+    "Mosslight",
+    "Mouse",
+    "Mulberry Room",
+    "Mulberry Static",
+    "Nebuchadnezzar",
+    "Neo",
+    "Neon Raincheck",
+    "Neon Raincheck: After Hours",
+    "Nia by Night",
+    "Nightjar",
+    "North Pole Post Office",
+    "North Woods",
+    "November Night",
+    "Nudisia",
+    "Oatmilk",
+    "Obsidian Afterhours",
+    "Olive Grove",
+    "One More Candle",
+    "Opaline Hour",
+    "Open Sky",
+    "Paper Crane",
+    "Paper Crane: Midnight Ink",
+    "Peach Parasol",
+    "Peacock Soirée",
+    "Pecan Pie",
+    "Peppermint Plot",
+    "Periwinkle Postscript",
+    "Petrol Hours",
+    "Pilgrim Hat",
+    "Pilgrim Linen",
+    "Pistachio Prive",
+    "Pomelo Terrace",
+    "Porcelain Field",
+    "Precious Pupp",
+    "Presents Tense",
+    "Pumpkin Pie",
+    "Quiet Momentum",
+    "Quiet Momentum Lavender",
+    "Quiet Sage",
+    "Rain on Zinc",
+    "Red Pill",
+    "Returning Light",
+    "Ribbon & Return",
+    "Roast Turkey",
+    "Rose Quartz Fizz",
+    "Rosewater",
+    "Rosewood Ink",
+    "Rudolph the Red-Nosed Renderer",
+    "Sage Stuffing",
+    "Saint Lucia Morning",
+    "Sandstone",
+    "Santa Syntax",
+    "Sapphire Marquee",
+    "Sea Glass",
+    "Secret Squirrel",
+    "Shirley's Shop",
+    "Silent Night Shift",
+    "Silver Shamash",
+    "Skylark",
+    "Sleigh Ride",
+    "Smartphone",
+    "Snipe",
+    "Snorky",
+    "Snowglobe Stories",
+    "Sonoran Afterglow",
+    "Sonoran Blue Hour",
+    "Sour Grapes",
+    "Splits Clubhouse",
+    "Stillwater",
+    "Sugarplum Syntax",
+    "Sweet Potato Casserole",
+    "Switch",
+    "Tank",
+    "Terracotta Radio",
+    "Thankful Twilight",
+    "The Adventures of Gulliver",
+    "The Construct",
+    "The Great Road",
+    "The Hillbilly Bears",
+    "The Matrix",
+    "The New Adventures of Huckleberry Finn",
+    "The Oracle",
+    "The Three Musketeers",
+    "The Waterfront",
+    "This One Goes to 11",
+    "Tideglass",
+    "Tinsel Town",
+    "Towering Pines",
+    "Tra La La",
+    "Trinity",
+    "Turkey Trot",
+    "Ujamaa Market",
+    "Ujima Workshop",
+    "Umoja Afterglow",
+    "Vaughn",
+    "Velvet Noel",
+    "Velvet Slate",
+    "Velvet Undertow",
+    "Wake Up Bell",
+    "Wishbone",
+    "Wisteria Waltz",
+    "Yule Log On",
+    "Zoomie",
+    "Ōmisoka Quiet",
+    "🇺🇸 U.S. Air Force",
+    "🇺🇸 U.S. Army",
+    "🇺🇸 U.S. Coast Guard",
+    "🇺🇸 U.S. Marine Corps",
+    "🇺🇸 U.S. Navy",
+    "🇺🇸 U.S. Space Force"
+   ],
+   "license": "MIT",
+   "source": "https://terminalthemes.com",
+   "by": "Mark Badolato"
+  },
+  {
+   "names": [
+    "Ainu Attus (Light)",
+    "Ainu Kaparamip (Dark)",
+    "Aizome Kachi (Dark)",
+    "Aizome Kamenozoki (Light)",
+    "Bengal Baluchari (Dark)",
+    "Bengal Laal Paar (Light)",
+    "Danqing Ink (Dark)",
+    "Danqing Paper (Light)",
+    "Edo Cha (Dark)",
+    "Edo Nezumi (Light)",
+    "Gujarat Navratri (Dark)",
+    "Gujarat Rann (Light)",
+    "Hmong Batik (Dark)",
+    "Hmong Hemp (Light)",
+    "Holi Day",
+    "Holi Night",
+    "Kalaallisuut Qaqortoq (Light)",
+    "Kalaallisuut Qernertoq (Dark)",
+    "Kalamkari Cotton (Light)",
+    "Kalamkari Indigo (Dark)",
+    "Kashubia Niebò (Light)",
+    "Kashubia Zemia (Dark)",
+    "Kerala Backwaters (Dark)",
+    "Kerala Kasavu (Light)",
+    "Maramureș Cânepă (Light)",
+    "Maramureș Zadie (Dark)",
+    "Maya Corte (Dark)",
+    "Maya Huipil (Light)",
+    "Morocco Majorelle (Dark)",
+    "Morocco Marrakech (Dark)",
+    "Morocco Zellige (Dark)",
+    "Mudhif Qasab (Light)",
+    "Mudhif Qir (Dark)",
+    "Mughal Night",
+    "Mughal Wasli (Light)",
+    "Ndebele Mhlophe (Light)",
+    "Ndebele Nzima (Dark)",
+    "Peru Kulli (Dark)",
+    "Peru Puka (Dark)",
+    "Podhale Kłobuk (Dark)",
+    "Podhale Sukno (Light)",
+    "Punjab Basant (Light)",
+    "Punjab Phulkari (Dark)",
+    "Rajasthan Blue City (Dark)",
+    "Rajasthan Pink City (Light)",
+    "Sardinia Camisa (Light)",
+    "Sardinia Orbace (Dark)",
+    "Shaker Plaster (Light)",
+    "Shaker Prussian (Dark)",
+    "Shuimo Day",
+    "Shuimo Night",
+    "Tamil Kolam (Dark)",
+    "Tamil Olai (Light)",
+    "Wixárika Haramara (Dark)",
+    "Wixárika Wirikuta (Light)",
+    "Wuxing Day",
+    "Wuxing Night",
+    "Yolŋu Galawu (Dark)",
+    "Yolŋu Gapaṉ (Light)",
+    "Zalipie Sadza (Dark)",
+    "Zalipie Wapno (Light)",
+    "Złotnica Aksamit (Dark)",
+    "Złotnica Płótno (Light)",
+    "Łowicz Kodra (Light)",
+    "Łowicz Wycinanka (Dark)"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/heritage-themes/heritage-themes",
+   "commit": "a3e6e495e09c6ecce6ed30163fa332c574761b7c",
+   "file": "LICENSE",
+   "sha256": "065b0854f4d2762771af38631a9b2f219e76fa5929981285017ddc3e6b7d807f",
+   "copyright": [
+    "Copyright (c) 2026 Andrzej Piontek"
+   ]
+  },
+  {
+   "names": [
+    "Alabaster"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/mkaschenko/iterm2-theme-alabaster",
+   "commit": "d7ccad61df08c24be7c654021debfafd9d7aa5d1",
+   "file": "LICENSE",
+   "sha256": "70f10c4bc9df7e3846d307b657458e2070e42fe115ebbb54822e4166f0e0e505",
+   "copyright": [
+    "Copyright (c) 2018 Nikita Prokopov"
+   ]
+  },
+  {
+   "names": [
+    "AlxPro Dark",
+    "AlxPro Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/al-xpro/alxpro-theme",
+   "commit": "e154f297f8c08e68fafb99fc13708d23a846f6d7",
+   "file": "LICENSE",
+   "sha256": "8893e9d6513523c11d49f4a74b1a4c5a50ca274653e107dc6baf1445e738b908",
+   "copyright": [
+    "Copyright (c) 2026 Alex Prostamo"
+   ]
+  },
+  {
+   "names": [
+    "Andromeda"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/EliverLara/Andromeda",
+   "commit": "d1abb48c69493000aa0133a32d594eb25e523d4f",
+   "file": "LICENSE.md",
+   "sha256": "2f7886f1a05cefc2c26f5e49de1a39fa4466413c1ccb06fc80960e73f5ed4b89",
+   "copyright": [
+    "Copyright (c) 2017 <eliverlara@gmail.com>"
+   ]
+  },
+  {
+   "names": [
+    "Atelier Sulphurpool"
+   ],
+   "license": "MIT",
+   "source": "https://atelierbram.mit-license.org/",
+   "by": "Bram de Haan"
+  },
+  {
+   "names": [
+    "Atom",
+    "Brogrammer",
+    "Darkside",
+    "Glacier"
+   ],
+   "license": "WTFPL",
+   "source": "https://github.com/bahlo/iterm-colors",
+   "by": "bahlo"
+  },
+  {
+   "names": [
+    "Atom One Dark",
+    "Atom One Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/atom/atom",
+   "commit": "1c3bd35ce238dc0491def9e1780d04748d8e18af",
+   "file": "LICENSE.md",
+   "sha256": "c12bd50daf08ccccc2f5471d396b576f10ffa263288506e3217e9e3c7a20e41b",
+   "copyright": [
+    "Copyright (c) 2011-2022 GitHub Inc."
+   ]
+  },
+  {
+   "names": [
+    "Aura",
+    "Aura Dark"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/daltonmenezes/aura-theme",
+   "commit": "20924aa0a43975420edd0e0b2f919e07a3eff9c9",
+   "file": "LICENSE",
+   "sha256": "b5c478ca2824e1a9544810d7644e2901a5d2b9ace72104dc5bdfdc2a5312d9b9",
+   "copyright": [
+    "Copyright (c) 2021 - Dalton Menezes"
+   ]
+  },
+  {
+   "names": [
+    "Ayu",
+    "Ayu Light",
+    "Ayu Mirage"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/ayu-theme/vscode-ayu",
+   "commit": "605c9c8504682854d77adc0b630742182a86676b",
+   "file": "LICENSE",
+   "sha256": "b2c797d3cd2f1c96c609ec99485f08a5ac1dfdec80c9cffdec11d35feb37ab52",
+   "copyright": [
+    "Copyright (c) 2016 Ike Kurghinyan"
+   ]
+  },
+  {
+   "names": [
+    "Barbenheimer Bunker",
+    "Barbenheimer Dreamhouse",
+    "Barbenheimer Nuclear Sunrise"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/jayvicsanantonio/barbenheimer-zed-theme",
+   "commit": "65998a8f0a6526eb6bf29e45ebed571da2716789",
+   "file": "LICENSE",
+   "sha256": "cfa2f0235842a22301b6436af5f78f659a47b0b580a33e9230d4254efc7a7675",
+   "copyright": [
+    "Copyright (c) 2024 Jayvic San Antonio"
+   ]
+  },
+  {
+   "names": [
+    "Basileous Dark",
+    "Basileous Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/basileoustheme/basileous-ghostty",
+   "commit": "dfae96d0196e7f69efab8a078a11c95b085eb015",
+   "file": "LICENSE",
+   "sha256": "34c8ca5d0fd36653ba06a442fd6017dcb7c9a39081ae70e951bbddc9dd8400b5",
+   "copyright": [
+    "Copyright (c) 2026 Vasil Vasilev"
+   ]
+  },
+  {
+   "names": [
+    "Bauhaus Dark",
+    "Bauhaus Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/dmnsgn/vscode-bauhaus-theme",
+   "commit": "a2fa8601fa75c3267887c083f1fa86fd03e2377a",
+   "file": "LICENSE.md",
+   "sha256": "b253d998316d0d6fa8ad4c1ef2366776ddc0d93d109f9ee5623d38b6fc931ab4",
+   "copyright": [
+    "Copyright (C) 2026 Damien Seguin"
+   ]
+  },
+  {
+   "names": [
+    "Black Metal",
+    "Black Metal (Bathory)",
+    "Black Metal (Burzum)",
+    "Black Metal (Dark Funeral)",
+    "Black Metal (Gorgoroth)",
+    "Black Metal (Immortal)",
+    "Black Metal (Khold)",
+    "Black Metal (Marduk)",
+    "Black Metal (Mayhem)",
+    "Black Metal (Nile)",
+    "Black Metal (Venom)"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/metalelf0/base16-black-metal-scheme",
+   "commit": "c7a32bec8105a1ceddb9fcc90b713dabde5e7e5e",
+   "file": "README.md",
+   "sha256": "8e11e922a6f0cdd5fc2627759e204136404f0ece02a6c99252219a89f6ad975f"
+  },
+  {
+   "names": [
+    "Blade Runner"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/alibi85/blade-runner.nvim",
+   "commit": "0f30c9b6412e1b28570d0e9ef70f8507cdf9fe9e",
+   "file": "LICENSE",
+   "sha256": "8ea97b844c74a470f51b8d6bf2be43d1305a410e8d2a687a5e5690431cb25a3e",
+   "copyright": [
+    "Copyright (c) 2026 Jonah Purinton"
+   ]
+  },
+  {
+   "names": [
+    "Blue Dolphin"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/vimiomori/BlueDolphin",
+   "commit": "285b4235a81a2c679cad1f9706b01e1d2a694815",
+   "file": "LICENSE",
+   "sha256": "f40eaccd38c03d3d812584c499e89c8e335a09e2b972e2509013906792a2b30e",
+   "copyright": [
+    "Copyright (c) 2021 Vi Mio"
+   ]
+  },
+  {
+   "names": [
+    "Breadog"
+   ],
+   "license": "0BSD",
+   "source": "https://gitlab.com/warningnonpotablewater/breadog",
+   "by": "Ruby Klover"
+  },
+  {
+   "names": [
+    "Calamity"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/Pustur/calamity-vscode",
+   "commit": "137e271c27884b4dab20a8ec3021312ea49b0e29",
+   "file": "LICENSE",
+   "sha256": "9459305ae1ee4d58b9e63cdf41719473808afcd8e40aac7bbe70a8b867ec75f3",
+   "copyright": [
+    "Copyright (c) 2017 <loris.bettazza@gmail.com>"
+   ]
+  },
+  {
+   "names": [
+    "Callie",
+    "Callie Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/greylocklabs/themes",
+   "commit": "70f2b493a4faf7d7d247bc31188b96de4bc4c15f",
+   "file": "LICENSE",
+   "sha256": "ea2693d2165cf505f1673df7115fa0c71c799db3b74d06203489794545649874",
+   "copyright": [
+    "Copyright (c) 2026 Lara Kelley"
+   ]
+  },
+  {
+   "names": [
+    "Carbonfox",
+    "Dawnfox",
+    "Duskfox",
+    "Nordfox"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/EdenEast/nightfox.nvim",
+   "commit": "4dacd3f0185a2227bdf3b6c0975a8f0bf87cac9a",
+   "file": "LICENSE",
+   "sha256": "280a27a527db4e93e03d525a1226ee66ca96a2cbaedb3517eccfba40ac0d7a9f",
+   "copyright": [
+    "Copyright (c) 2021 James Simpson"
+   ]
+  },
+  {
+   "names": [
+    "Catppuccin Frappe",
+    "Catppuccin Latte",
+    "Catppuccin Macchiato",
+    "Catppuccin Mocha"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/catppuccin/palette",
+   "commit": "07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd",
+   "file": "LICENSE",
+   "sha256": "814096d2c34cc216c624738a49356f32b7237733b4f7edb0685f4e50ef5074ba",
+   "copyright": [
+    "Copyright (c) 2021 Catppuccin"
+   ]
+  },
+  {
+   "names": [
+    "CGA"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/jdhmtl/cga-theme",
+   "commit": "8ba6ff45e96f2d82a2ff62bb8beea7e6879ef078",
+   "file": "LICENSE",
+   "sha256": "72f6e2f6ceca8d78f904dda74d0247b392cf93a5f5e0f930518ff1e4f9cbfebc",
+   "copyright": [
+    "Copyright (c) 2021 John Hodges"
+   ]
+  },
+  {
+   "names": [
+    "Challenger Deep"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/challenger-deep-theme/vim",
+   "commit": "e3d5b7d9711c7ebbf12c63c2345116985656da0d",
+   "file": "LICENSE",
+   "sha256": "e0843f3375e43f983265af819132a4c92714b50d12c4477252aa2394ac787f23",
+   "copyright": [
+    "Copyright (c) 2014 MaxSt"
+   ]
+  },
+  {
+   "names": [
+    "Citruszest"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/zootedb0t/citruszest.nvim",
+   "commit": "c8c0017d1b2efa4b891af28995bae8d58c87528a",
+   "file": "LICENSE",
+   "sha256": "3def1a59166207852de0898a03b6546bc360ba14e238a9d830f3930dcf7f9a98",
+   "copyright": [
+    "Copyright (c) 2023 zootedb0t"
+   ]
+  },
+  {
+   "names": [
+    "Clear Paper"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/chirag127/clear-paper",
+   "commit": "1196207a591538c4ca0f605754e216c627ad7a4c",
+   "file": "LICENSE",
+   "sha256": "4713cb584093b9357d4d84c58f9e22a3d33bacb557bff9d9e9ec1b2ea4409e43",
+   "copyright": [
+    "Copyright (c) 2026 Clear Paper contributors"
+   ]
+  },
+  {
+   "names": [
+    "Clearsight",
+    "Clearsight Light",
+    "Clearsight Soft"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/tms-outsource/clearsight-vscode",
+   "commit": "1be556266843b2909b3312ebdf49d72aed18510e",
+   "file": "LICENSE",
+   "sha256": "c9b45abab7806ab3437870916f0a2d0bf04c3e1bbedb97a519b9bbfe6655d1cf",
+   "copyright": [
+    "Copyright (c) 2026 TMS Outsource"
+   ]
+  },
+  {
+   "names": [
+    "Cobalt Next",
+    "Cobalt Next Dark",
+    "Cobalt Next Minimal"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/davidleininger/cobaltnext-vscode",
+   "commit": "bfd077cfe67911687c249d58f1c1e7af36959cc0",
+   "file": "LICENSE",
+   "sha256": "8b92ad8ccfb0139f79d01db24176e0bb37ac7dd8a6f4374fc9340b3c67599150",
+   "copyright": [
+    "Copyright (c) 2017 David Leininger"
+   ]
+  },
+  {
+   "names": [
+    "Condo — Couple on Blue Striped Chair",
+    "Condo — Dancing to Miles",
+    "Condo — Green and Purple Head",
+    "Condo — Lost at Sea",
+    "Condo — Nude 33",
+    "Condo — The Fallen Butler",
+    "Condo — Untitled 1983",
+    "De Amaral — Alquimia Plata",
+    "De Amaral — Bruma D1",
+    "De Amaral — Cenit 2",
+    "De Amaral — Lienzo B",
+    "De Amaral — Moya F",
+    "De Amaral — Nébula 8",
+    "De Amaral — Pirámide D",
+    "Demuth — Buildings Lancaster",
+    "Demuth — Calla Lilies",
+    "Demuth — End of the Parade",
+    "Demuth — My Egypt",
+    "Demuth — Provincetown Dunes",
+    "Demuth — Sail in Two Movements",
+    "Demuth — Welcome to Our City",
+    "Monet — Brume",
+    "Monet — Crépuscule",
+    "Monet — Effet du Matin",
+    "Monet — Lumière Dorée",
+    "Monet — Nymphéas",
+    "Monet — Plein Soleil",
+    "Monet — Soleil Couchant",
+    "Pelton — Ahmi in Egypt",
+    "Pelton — Messengers",
+    "Pelton — Orbits",
+    "Pelton — Sea Change",
+    "Pelton — Tall Ginger",
+    "Pelton — The Fountains",
+    "Pelton — Winter",
+    "Riley — Cataract",
+    "Riley — Fall",
+    "Riley — Ka",
+    "Riley — Late Morning",
+    "Riley — Nataraja",
+    "Riley — Red with Red 1",
+    "Riley — To a Summer's Day",
+    "Rothko — Black and Gray",
+    "Rothko — Blue and Gray",
+    "Rothko — Blue Divided by Blue",
+    "Rothko — Four Darks in Red",
+    "Rothko — No. 4",
+    "Rothko — Untitled 1957",
+    "Rothko — Untitled 1969",
+    "Tanaka — Electric Dress",
+    "Tanaka — Gate of Hell",
+    "Tanaka — Late Clarity",
+    "Tanaka — Neon District",
+    "Tanaka — Red and Black",
+    "Tanaka — Thanks Sam",
+    "Tanaka — The Void"
+   ],
+   "license": "CC-BY-4.0",
+   "source": "https://terminalthemes.com",
+   "by": "BigCactusLabs"
+  },
+  {
+   "names": [
+    "Cyberpunk"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/Murderlon/cyberpunk-iterm",
+   "commit": "aef5eb1e14ad11edde56dc6816ef3dd67d6acaf2",
+   "file": "README.md",
+   "sha256": "5e110478209a28fcb782789be531478778f2aa6522bf810ac55212f07ec771f7",
+   "by": "Murderlon"
+  },
+  {
+   "names": [
+    "Dark 2026",
+    "Dark Modern",
+    "Dark+",
+    "Light 2026"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/microsoft/vscode",
+   "commit": "d08eaec48943b0e5b29966b65fe53a7b09af2785",
+   "file": "LICENSE.txt",
+   "sha256": "9480271317925265e806a9a196aaa33410a962fa9d4d1e248a4a5187bc8c9df9",
+   "copyright": [
+    "Copyright (c) 2015 - present Microsoft Corporation"
+   ]
+  },
+  {
+   "names": [
+    "Dayfox",
+    "Nightfox",
+    "Terafox"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/edeneast/nightfox.nvim",
+   "commit": "4dacd3f0185a2227bdf3b6c0975a8f0bf87cac9a",
+   "file": "LICENSE",
+   "sha256": "280a27a527db4e93e03d525a1226ee66ca96a2cbaedb3517eccfba40ac0d7a9f",
+   "copyright": [
+    "Copyright (c) 2021 James Simpson"
+   ]
+  },
+  {
+   "names": [
+    "Daylight"
+   ],
+   "license": "MIT",
+   "source": "https://terminalthemes.com",
+   "by": "Woodwose"
+  },
+  {
+   "names": [
+    "Dimidium"
+   ],
+   "license": "Zlib",
+   "source": "https://github.com/dofuuz/dimidium",
+   "commit": "abda1406c5cc55fc9416866099e719acff55b73a",
+   "file": "LICENSE",
+   "sha256": "fa2ab3403c16879f89d4c994efbba4f38eac90f112b3db74c036db4cdcb89865",
+   "copyright": [
+    "Copyright (c) 2024 Myungchul Keum"
+   ]
+  },
+  {
+   "names": [
+    "Doom One",
+    "Doom Peacock"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/doomemacs/themes",
+   "commit": "0177f6cb960f347dc354f83780e8328a2c03f5a5",
+   "file": "LICENSE",
+   "sha256": "8371c98e3dbab48497b43f8c688626ef4b780d353e292e49aa0f43d9b2cd6ce2",
+   "copyright": [
+    "Copyright (c) 2016-2026 Henrik Lissner."
+   ]
+  },
+  {
+   "names": [
+    "Dot Gov"
+   ],
+   "license": "CC0-1.0",
+   "source": "https://v1.designsystem.digital.gov/components/colors/",
+   "by": "the U.S. Web Design Standards"
+  },
+  {
+   "names": [
+    "Dracula"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/dracula/ghostty",
+   "commit": "b0e64590232331d9837c82cc1c5138e11ea39f76",
+   "file": "LICENSE",
+   "sha256": "2d58b85d277b33f4866b1c3d11e0f43c72e0767ac4bfd70effb24ceda98abe69",
+   "copyright": [
+    "Copyright (c) 2023 Dracula Theme"
+   ]
+  },
+  {
+   "names": [
+    "Duckbones",
+    "Kanagawabones",
+    "Neobones Dark",
+    "Neobones Light",
+    "Seoulbones Dark",
+    "Seoulbones Light",
+    "Vimbones",
+    "Zenbones",
+    "Zenbones Dark",
+    "Zenburned",
+    "Zenwritten Dark",
+    "Zenwritten Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/zenbones-theme/zenbones.nvim",
+   "commit": "8304d8df9b823ff11e103afa62f38c39f534abe6",
+   "file": "LICENSE",
+   "sha256": "b6da6bf42bdadbc049acc8b32dfee99564e06650886a88a17a9e6f4ea1e96a97",
+   "copyright": [
+    "Copyright (c) 2022 Michael Chris Lopez"
+   ]
+  },
+  {
+   "names": [
+    "Duotone Dark"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/simurai/duotone-dark-syntax",
+   "commit": "d0ce468711a82a60b177bfcfc963426e78c9b388",
+   "file": "LICENSE",
+   "sha256": "af2262255793e44a157659a555ae27edca5cf79b28814495078b77caafaea50f",
+   "copyright": [
+    "Copyright (c) 2015 simurai"
+   ]
+  },
+  {
+   "names": [
+    "Edge Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sainnhe/edge",
+   "commit": "b0b2253c256df7b1fb446b91e62302e994b53b81",
+   "file": "LICENSE",
+   "sha256": "9c5940be37a85db6645f5db65db313011131b732358b5d1a0fc1400bc20f38ef",
+   "copyright": [
+    "Copyright (c) 2019 Sainnhepark"
+   ]
+  },
+  {
+   "names": [
+    "Electron Highlighter",
+    "Electron Highlighter Day"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/electron-highlighter/ghostty",
+   "commit": "fdf0827c36ca3a4b9e39ff3d5b420af6a21f934f",
+   "file": "LICENSE",
+   "sha256": "78b8acb69758e12436705fc12a0cbab593ac9ca001c9a3e587290ed7e8ae36d4",
+   "copyright": [
+    "Copyright (c) 2023 Electron Highlighter"
+   ]
+  },
+  {
+   "names": [
+    "Embark"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/embark-theme/vim",
+   "commit": "2331671b548abcade22b0197fde58e11744c99bb",
+   "file": "LICENSE",
+   "sha256": "ebc1f96c1cd7ee245c5300155cd16877644d90c5b69ed66601e346b93e348307",
+   "copyright": [
+    "Copyright (c) 2020 embark-theme"
+   ]
+  },
+  {
+   "names": [
+    "Everblush"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/Everblush/everblush",
+   "commit": "03f4cb21f0afc2ceb9416f671a6a2e1a312c4fcc",
+   "file": "LICENSE",
+   "sha256": "719e8d58a743a16f34d1b6ccfe1613131269fc2d11329fa209bff6b7712b82d7",
+   "copyright": [
+    "Copyright (c) 2022 Everblush"
+   ]
+  },
+  {
+   "names": [
+    "Everforest Dark Hard",
+    "Everforest Light Med"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/icewind/everforest.iterm2",
+   "commit": "95dd64db6a69dbabd9b5b8286ef18587d53874c2",
+   "file": "LICENSE",
+   "sha256": "a7a48db93ee4efbb218a5569ad4505fb00e39b845a7711274f1b50364f005160",
+   "copyright": [
+    "Copyright (c) 2021 Nikolai Osaulenko"
+   ]
+  },
+  {
+   "names": [
+    "Everforest Dark Med",
+    "Everforest Dark Soft",
+    "Everforest Light Hard",
+    "Everforest Light Soft"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sainnhe/everforest",
+   "commit": "755cfac99d7390ca5c23de120a5145267e73f496",
+   "file": "LICENSE",
+   "sha256": "6504b9e62794cb58b61c90ea5fe598274086119f2126b8d8245708b2bfcc0e36",
+   "copyright": [
+    "Copyright (c) 2019 sainnhe"
+   ]
+  },
+  {
+   "names": [
+    "everslate"
+   ],
+   "license": "MIT",
+   "source": "https://terminalthemes.com",
+   "by": "zeroskull"
+  },
+  {
+   "names": [
+    "Fairyfloss"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sailorhg/fairyfloss",
+   "commit": "408352ba0966d1c3d93a3e35b261dda8519acc75",
+   "file": "package.json",
+   "sha256": "72a98767faff6fcbc990cc6b9197792923a4f1608af3a91986468952c4524cbc",
+   "by": "Amy Wibowo"
+  },
+  {
+   "names": [
+    "Farmhouse Dark",
+    "Farmhouse Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/mattly/iterm-colors-farmhouse",
+   "commit": "964cffc9f87ca28381dd0fb746cdf8514e20018a",
+   "file": "Readme.md",
+   "sha256": "29916d36946abd5bdf3e25f0bf28350c50d5cb9d674628af7aa919cda2b9deef",
+   "copyright": [
+    "Copyright (c) 2015 Matthew Lyon"
+   ]
+  },
+  {
+   "names": [
+    "Flexoki Dark",
+    "Flexoki Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/kepano/flexoki",
+   "commit": "8d723bac4a9ac46adfdf99d42155286977aac72a",
+   "file": "LICENSE",
+   "sha256": "b0aeda2f9ebf5e09c6bfbf9323813ebeaedeabcc8cb441323c9f47aef9b05ba3",
+   "copyright": [
+    "Copyright (c) 2023 Steph Ango"
+   ]
+  },
+  {
+   "names": [
+    "Galaxy"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/jglovier/galaxy-theme-iterm",
+   "commit": "354a696ea60f6ca41b150b565af9148a71eb501d",
+   "file": "LICENSE.txt",
+   "sha256": "26bb0fcf21bf813206fa2d3ce033458a7587fecf03330f6edb5866e3adae200e",
+   "copyright": [
+    "Copyright (c) 2015 Joel Glovier"
+   ]
+  },
+  {
+   "names": [
+    "Galizur"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/razielanarki/vscode-galizur-theme",
+   "commit": "dfd817a55203c1dc7c0dfb3ef146f0e35b9cdef6",
+   "file": "LICENSE.md",
+   "sha256": "dcabb4d887bdf1b889a7f6ea6826201ade5a7c5f57c2b21214279b81f2a25646",
+   "copyright": [
+    "Copyright © 2022 - 2024 Raziel Anarki"
+   ]
+  },
+  {
+   "names": [
+    "Ghostty Default Style Dark"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/ghostty-org/ghostty",
+   "commit": "dfee099cf7a4b4f229bc9ecb1a258bc36c6f2a52",
+   "file": "LICENSE",
+   "sha256": "386211873e5b7a02f663ae4d7adf96285999f91608f8f9f31fecfd0f4095e6f1",
+   "copyright": [
+    "Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors"
+   ]
+  },
+  {
+   "names": [
+    "Gilded-Forest-Dark"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sudhanchitgopkar/Gilded-Forest",
+   "commit": "e09db3a93bc789ee21b4825922ac8843bec7aef6",
+   "file": "LICENSE",
+   "sha256": "14125440e5d8930a2a20ea2121aebb1a0816af47796a4a0aec88a2396a1a6766",
+   "copyright": [
+    "Copyright (c) 2026 Sudhan Chitgopkar"
+   ]
+  },
+  {
+   "names": [
+    "GitHub Dark",
+    "GitHub Dark Colorblind",
+    "GitHub Dark Default",
+    "GitHub Dark Dimmed",
+    "GitHub Dark High Contrast",
+    "GitHub Light Colorblind",
+    "GitHub Light Default",
+    "GitHub Light High Contrast"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/primer/github-vscode-theme",
+   "commit": "1e960fb071d57598692ffa72dad62edceb18b229",
+   "file": "LICENSE",
+   "sha256": "e2c871bb6effe9f6ec8d94d6596db33c4bfe4dd94969a6a9a2fb0473ebe6442e",
+   "copyright": [
+    "Copyright (c) 2020 Primer"
+   ]
+  },
+  {
+   "names": [
+    "GitLab Dark",
+    "GitLab Dark Grey",
+    "GitLab Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/albertorestifo/gitlab-webide-theme",
+   "commit": "b372d44ae235920ac9f08d23783cceb66a7f7bed",
+   "file": "LICENSE",
+   "sha256": "3b8f5c348932836a29595ad85c89b0a1f793fc6ba415ef733fa7a6bf48a7861c",
+   "copyright": [
+    "Copyright (c) 2022-present GitLab B.V."
+   ]
+  },
+  {
+   "names": [
+    "Gotham Noir - Arkham Slate",
+    "Gotham Noir - Batcomputer",
+    "Gotham Noir - Vengeance",
+    "Gotham Noir - Year One"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/thezaynahmed/gotham-noir",
+   "commit": "e5b5cbf8cdeb1b3bf80f122f0fc129d85f79440b",
+   "file": "LICENSE",
+   "sha256": "037acbb374c365912c63bec1c7397dac319eac742a856bc25faec2b8fb19e929",
+   "copyright": [
+    "Copyright (c) 2026 Zain Ahmed"
+   ]
+  },
+  {
+   "names": [
+    "Gruber Darker",
+    "Gruber Darker Legacy"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/rexim/gruber-darker-theme",
+   "commit": "2e9f99c41fe8ef0557e9ea0f3b94ef50c68b5557",
+   "file": "gruber-darker-theme.el",
+   "sha256": "e27c9668d7eddf75373fa6b07475ae2d6892185f07ebed037eedf783318761d7",
+   "copyright": [
+    "Copyright (C) 2013-2016 Alexey Kutepov a.k.a rexim",
+    "Copyright (C) 2009-2010 Jason R. Blevins"
+   ]
+  },
+  {
+   "names": [
+    "Gruvbox Dark",
+    "Gruvbox Dark Hard",
+    "Gruvbox Light",
+    "Gruvbox Light Hard"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/morhetz/gruvbox",
+   "commit": "ef8864bb42bf244f0295d1c5a403b27e3d139695",
+   "file": "README.md",
+   "sha256": "6e6575904dc53bdfc5745ec3edcf019b3e44b43b9a96570d59a33465ed2b954c",
+   "by": "morhetz"
+  },
+  {
+   "names": [
+    "Gruvbox Material",
+    "Gruvbox Material Dark",
+    "Gruvbox Material Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sainnhe/gruvbox-material",
+   "commit": "831b471aa32642bbe0ee746bb972759176ef9383",
+   "file": "LICENSE",
+   "sha256": "1578c1d9fe713f0ee479ff822b82baddbd2dfecf1f247a3f72bbdae5e0162e7e",
+   "copyright": [
+    "Copyright (c) 2020 sainnhe"
+   ]
+  },
+  {
+   "names": [
+    "High Ocean"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/TmNguyen12/high-ocean-theme",
+   "commit": "1e62e48977b0592550c6723c77ba0f2161f71e67",
+   "file": "LICENSE",
+   "sha256": "ee33ed96569d04a28513d8880ad2456f7327e6524439dbbfde4ac52ac9eab033",
+   "copyright": [
+    "Copyright (c) 2026 Truong Nguyen"
+   ]
+  },
+  {
+   "names": [
+    "Hivacruz"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/kinoute/hivacruz-itermcolors",
+   "commit": "12dac937c0548a7fce0351485028f3ade21da465",
+   "file": "LICENSE",
+   "sha256": "f96ae08724694b0fdf7ca56fd9d7cc1a518d8803a309e46b88de0d7564ba286f",
+   "copyright": [
+    "Copyright (c) 2019 Yann Defretin"
+   ]
+  },
+  {
+   "names": [
+    "Hopscotch",
+    "Hopscotch.256"
+   ],
+   "license": "CC0-1.0",
+   "source": "https://github.com/idleberg/Hopscotch",
+   "commit": "a99b908a03f0171b6005ba221898d70c077f93fb",
+   "file": "README.md",
+   "sha256": "56dc450cbce05fd230d894c0ecc4f7de8aed22784d617c7a669e9d43cdbf548a",
+   "by": "Jan T. Sott"
+  },
+  {
+   "names": [
+    "Horizon",
+    "Horizon Bright"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/jolaleye/horizon-theme-vscode",
+   "commit": "5ae91b6d49bf291e0a34c0a1cb277d9738aadd90",
+   "file": "LICENSE",
+   "sha256": "97483fdadb8769f3e6f44a13a65e2538a7661950210558982fd23d1427306d84",
+   "copyright": [
+    "Copyright (c) 2018 Jonathan Olaleye"
+   ]
+  },
+  {
+   "names": [
+    "Hybrid"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/w0ng/vim-hybrid",
+   "commit": "cc58baabeabc7b83768e25b852bf89c34756bf90",
+   "file": "colors/hybrid.vim",
+   "sha256": "18403d434bcff33371a7e8ef6295698405381294c0850daee3b14b5c853eefe2",
+   "copyright": [
+    "Copyright (c) 2011 Ethan Schoonover",
+    "Copyright (c) 2009-2012 NanoTech",
+    "Copyright (c) 2012 w0ng"
+   ]
+  },
+  {
+   "names": [
+    "Hyper"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/vercel/hyper",
+   "commit": "890a332ed9c35ed87343647d3ec6611b8045b157",
+   "file": "LICENSE",
+   "sha256": "07a1ce5a08f3f385ea6f2aef0c8246c2d9bdd7c8dd21235b76b1cb7116efc13f",
+   "copyright": [
+    "Copyright (c) 2018 Vercel, Inc."
+   ]
+  },
+  {
+   "names": [
+    "Iceberg Dark",
+    "Iceberg Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/cocopon/iceberg.vim",
+   "commit": "23835d5ed696436f716cbfdb56a93a7850fe3b18",
+   "file": "LICENSE.txt",
+   "sha256": "2a097c66a9be7645245c475e41afd60e646a769589f728e0184cca3127a67486",
+   "copyright": [
+    "Copyright (c) 2014 cocopon <cocopon@me.com>"
+   ]
+  },
+  {
+   "names": [
+    "iglass Dark",
+    "iglass Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/vukkt/iglass",
+   "commit": "fae626e3d2b0cd2f8e4788a163b23011f2d373f2",
+   "file": "LICENSE",
+   "sha256": "ce989a4f81fd5a0b5e813fd43f67ce9bc42a249ed11b291ad36c106f9f172863",
+   "copyright": [
+    "Copyright (c) 2026 Vuk Topalovic"
+   ]
+  },
+  {
+   "names": [
+    "Japanesque"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/aereal/vim-colors-japanesque",
+   "commit": "7dc8864d1e82f202c311da257fc1157b200e3e7b",
+   "file": "README.md",
+   "sha256": "eabc0d7a087c59d01961e2367d83d96c7892cf9e8a22984eea8c65a788334c54",
+   "by": "aereal"
+  },
+  {
+   "names": [
+    "Kanagawa Dragon",
+    "Kanagawa Lotus",
+    "Kanagawa Wave"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/rebelot/kanagawa.nvim",
+   "commit": "bb85e4bfc8d89b0e62c8fa53ccdd13d12e2f77b3",
+   "file": "LICENSE",
+   "sha256": "dfce81e2e5bf5b5b1b440269abc551ddf96a673be9fdf64f082d5802787a4b04",
+   "copyright": [
+    "Copyright (c) 2021 Tommaso Laurenzi"
+   ]
+  },
+  {
+   "names": [
+    "Kanso Ink",
+    "Kanso Mist",
+    "Kanso Pearl",
+    "Kanso Zen"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/webhooked/kanso.nvim",
+   "commit": "1afbbb449aa0254823dbe1932e3cbb51886ff9fe",
+   "file": "LICENSE",
+   "sha256": "ccff964b06222ef0335659ad63d954f586bcab9011488b8c4ee363d40e0a99b3",
+   "copyright": [
+    "Copyright (c) 2025 Webhooked"
+   ]
+  },
+  {
+   "names": [
+    "Karawang Industrial",
+    "Karawang Pakisjaya",
+    "Karawang Sanggabuana"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/karawangdev/karawang-theme",
+   "commit": "528d8ac14cffbe394e507f915ba0dafa38d03921",
+   "file": "LICENSE",
+   "sha256": "e7de321e09681d75ade4bbc744175e5127a8f611801d1d2f6e372a95d4a46d55",
+   "copyright": [
+    "Copyright (c) 2026 KarawangDev"
+   ]
+  },
+  {
+   "names": [
+    "Karazuri Kami",
+    "Karazuri Umi",
+    "Karazuri Yoru"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/karazuri/extras",
+   "by": "Rishit"
+  },
+  {
+   "names": [
+    "Karma Dark",
+    "Karma Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sreetamdas/karma",
+   "commit": "174d147ff6dc73eb6afdce2cdda7b5435619f420",
+   "file": "LICENSE.md",
+   "sha256": "c55605788140ca9142eaf0decaea2ab4ad181f0a466e7b3d0a108c5d8b36acc3",
+   "copyright": [
+    "Copyright (c) 2022 Sreetam Das"
+   ]
+  },
+  {
+   "names": [
+    "Knafeh"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/far-ouq/knafeh",
+   "commit": "3d09fd3f0c24fa5929a46ed9caa9387141dc062d",
+   "file": "LICENSE",
+   "sha256": "93ff1f61b2ae57cbc7e932884d10ea7af802cc249460fa7cb8788a901f6582bd",
+   "copyright": [
+    "Copyright (c) 2026 Knafeh contributors"
+   ]
+  },
+  {
+   "names": [
+    "Knurl Brass Dark",
+    "Knurl Brass Light",
+    "Knurl Enamel Dark",
+    "Knurl Enamel Light",
+    "Knurl Patina Dark",
+    "Knurl Patina Light",
+    "Knurl Poster Dark",
+    "Knurl Poster Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/knurl-theme/ghostty",
+   "commit": "ce318be0316a3e9b1a974311746e41213c6b212f",
+   "file": "LICENSE",
+   "sha256": "562ecec8a75e57844b0b480b0daa0bf7dd555bb5a3d4afac1cfe68af292d5ee5",
+   "copyright": [
+    "Copyright (c) 2026 campfireshuffle"
+   ]
+  },
+  {
+   "names": [
+    "Kurayami Original"
+   ],
+   "license": "Apache-2.0",
+   "source": "https://terminalthemes.com",
+   "by": "Kevin M"
+  },
+  {
+   "names": [
+    "Light Owl",
+    "Night Owl"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sdras/night-owl-vscode-theme",
+   "commit": "cc291eba7976b20d7c66bde6883c27b902196b07",
+   "file": "LICENSE.md",
+   "sha256": "7167d2a386e197ad4bf85f9bc60653ddce195bfc1243733dc92975e77dc94968",
+   "copyright": [
+    "Copyright (c) 2018 Sarah Drasner"
+   ]
+  },
+  {
+   "names": [
+    "Lumina Aurora Dark",
+    "Lumina Aurora Light",
+    "Lumina Canopy Dark",
+    "Lumina Canopy Light",
+    "Lumina Cherenkov Dark",
+    "Lumina Cherenkov Light",
+    "Lumina Dusk Dark",
+    "Lumina Dusk Light",
+    "Lumina Ember Dark",
+    "Lumina Ember Light",
+    "Lumina Espresso Dark",
+    "Lumina Espresso Light",
+    "Lumina Harbor Dark",
+    "Lumina Harbor Light",
+    "Lumina Lagoon Dark",
+    "Lumina Lagoon Light",
+    "Lumina Nebula Dark",
+    "Lumina Nebula Light",
+    "Lumina Olive Dark",
+    "Lumina Olive Light",
+    "Lumina Oxblood Dark",
+    "Lumina Oxblood Light",
+    "Lumina Parchment Dark",
+    "Lumina Parchment Light",
+    "Lumina Polaire Dark",
+    "Lumina Polaire Light",
+    "Lumina Quartz Dark",
+    "Lumina Quartz Light",
+    "Lumina Rayleigh Dark",
+    "Lumina Rayleigh Light",
+    "Lumina Vitrail Dark",
+    "Lumina Vitrail Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/RazikSF/lumina-themes",
+   "commit": "f3f63a599d81bcf3647e014b4f346ad5b1ae27ca",
+   "file": "LICENSE",
+   "sha256": "f9b97bbaee0f908c14a029078afb34491d70a1f5d3c13a6fc187f49f855490dd",
+   "copyright": [
+    "Copyright (c) 2026 Razik Ikhlef"
+   ]
+  },
+  {
+   "names": [
+    "Material",
+    "Material Ocean"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/kaicataldo/material.vim",
+   "commit": "32f423c825ee89a37d66e3d8f00e777c7d8a41ab",
+   "file": "LICENSE",
+   "sha256": "3021ce83c5fcbab4b97c5b8d3b1dac0206bdaf220fdd7cbfdbf36c94bafd0179",
+   "copyright": [
+    "Copyright (c) 2017 Kai Cataldo"
+   ]
+  },
+  {
+   "names": [
+    "Material Darker"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/mbadolato/iTerm2-Color-Schemes/pull/241"
+  },
+  {
+   "names": [
+    "Material Design Colors"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/MartinSeeler/iterm2-material-design",
+   "commit": "2b5256774842f607081c431889da4bb3e7ce658b",
+   "file": "LICENSE",
+   "sha256": "49a2aa83baae3cec11a41d688f4fd2d68149b3af8379d052b610f54fe697b469",
+   "copyright": [
+    "Copyright (c) 2015 Martin Seeler"
+   ]
+  },
+  {
+   "names": [
+    "Matrix"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/i3d/vim-jimbothemes",
+   "commit": "b526de6839b26dabdecd32fd22131479e1e36189",
+   "file": "LICENSE",
+   "sha256": "8e982c30c2a5f8eed6309fadfc966dd65de52606735571e7f3a91176c09015c3",
+   "copyright": [
+    "Copyright (c) 2021 i3d"
+   ]
+  },
+  {
+   "names": [
+    "Melange Dark",
+    "Melange Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/savq/melange-nvim",
+   "commit": "ce42f6b629beeaa00591ba73a77d3eeac4cf28ce",
+   "file": "LICENSE",
+   "sha256": "4df621ea2945e50eacc21c6d54f6ac6910a5784c70b8bdb2dfa1f3915fb5d4c9",
+   "copyright": [
+    "Copyright (c) 2021 Sergio Alejandro Vargas"
+   ]
+  },
+  {
+   "names": [
+    "Mellifluous"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/ramojus/mellifluous.nvim",
+   "commit": "ec0575bdb63594c5e7fba6eb9607b009aa1fb74e",
+   "file": "LICENSE",
+   "sha256": "aa03481142a88d7b6e463f8444e43d032a44daf784bcb94a9fdfd0ef261373cf",
+   "copyright": [
+    "Copyright (c) 2024 Ramojus Lapinskas"
+   ]
+  },
+  {
+   "names": [
+    "Mellow"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/mellow-theme/mellow.nvim",
+   "commit": "6273b7f0ddf6ac2b75021b3bc0bd8b3305cfeef1",
+   "file": "LICENSE",
+   "sha256": "5588b09d6c5482bab877ef9eb4e44abf8dacba7d4e8898349137172d536b9030",
+   "copyright": [
+    "Copyright (c) 2023 Rohit K Viswanath"
+   ]
+  },
+  {
+   "names": [
+    "Miasma"
+   ],
+   "license": "CC0-1.0",
+   "source": "https://github.com/xero/miasma.nvim",
+   "commit": "627f2e1cac91de0d1d4dd7472b506a30f41b2b7d",
+   "file": "LICENSE",
+   "sha256": "6a1ee543e5282cd9061881edf462e6fdab181f328da71fc2c9a6950a80e94d01",
+   "by": "xero"
+  },
+  {
+   "names": [
+    "mistpine"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/mistpine/mistpine",
+   "commit": "a53526351e9f8af5a9a2489c0ef10e7a0248bb94",
+   "file": "LICENSE",
+   "sha256": "6abd385daa5415aeeb2edf99875b9add56ece93a035e65d50452ea276e86ed95",
+   "copyright": [
+    "Copyright (c) 2026 Luan Utimura"
+   ]
+  },
+  {
+   "names": [
+    "Molokai"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/tomasr/molokai",
+   "commit": "c67bdfcdb31415aa0ade7f8c003261700a885476",
+   "file": "LICENSE.md",
+   "sha256": "263e96052648ab398088d855a62bf28c1dc1b13de88ea6138bb0c8c1adab6dee",
+   "copyright": [
+    "monokai theme copyright Wimer Hazenberg.",
+    "Copyright (c) 2011 Tomas Restrepo"
+   ]
+  },
+  {
+   "names": [
+    "Moonfly"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/bluz71/vim-moonfly-colors",
+   "commit": "2b11ac6a8c9c1befac06c0069d0c465991b06340",
+   "file": "LICENSE",
+   "sha256": "edd11671f979344729adb1b4beab3a2a0762a451c231d6e9179fd73c05a1a3e0",
+   "copyright": [
+    "Copyright (c) 2017-present vim-moonfly-colors authors"
+   ]
+  },
+  {
+   "names": [
+    "Moss Rose",
+    "Moss Rose Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/nlebedevinc/moss-rose",
+   "commit": "83c0b2aab9999cec15e18b91836b0382d52a3bd3",
+   "file": "LICENSE",
+   "sha256": "a06cf7dcb05ac055b79fc81ad2dd8e9211aa7f0c9f23b7d9ca2eb2f5b1231b12",
+   "copyright": [
+    "Copyright (c) 2026 Nikolay Lebedev"
+   ]
+  },
+  {
+   "names": [
+    "Nephrite Forest",
+    "Nephrite Jade",
+    "Nephrite Mint"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/Nephrite-theme/terminal",
+   "by": "Nephrite"
+  },
+  {
+   "names": [
+    "Night Owlish Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/praveenpuglia/night-owlish-theme",
+   "commit": "b17092ea17fbef41851b2baa594239120efac6e4",
+   "by": "praveenpuglia"
+  },
+  {
+   "names": [
+    "Noctis",
+    "Noctis Azureus",
+    "Noctis Bordo",
+    "Noctis Hibernus",
+    "Noctis Lilac",
+    "Noctis Lux",
+    "Noctis Minimus",
+    "Noctis Obscuro",
+    "Noctis Sereno",
+    "Noctis Uva",
+    "Noctis Viola"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/liviuschera/noctis",
+   "commit": "4a82370b2c064e36726c23e94f27ed3782bd6ecd",
+   "file": "LICENSE.md",
+   "sha256": "65dc11e7f91a5fb378631d57d227ec9ec1da05e1e4c5382672f9dff53c073c6f",
+   "copyright": [
+    "Copyright (c) 2018 Liviu Schera"
+   ]
+  },
+  {
+   "names": [
+    "Nord",
+    "Nord Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/nordtheme/iterm2",
+   "commit": "233a2462e04e07a9676386a52dad0c2ff6666d72",
+   "file": "license",
+   "sha256": "25ac8188d670bd2ad2ce2f4f55ab88573010ee9f7a4502543cb1eea1e2274f8a",
+   "copyright": [
+    "Copyright (c) 2016-present Sven Greb <development@svengreb.de> (https://www.svengreb.de)"
+   ]
+  },
+  {
+   "names": [
+    "Nord Wave"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/dimitrisnl/nord-wave",
+   "commit": "a5834a6aa1d2368c722155552308da26ef80d233",
+   "file": "LICENSE",
+   "sha256": "c5ad59b9a45153bc521de65e0fe6bb77fab5e4604a5c1768309ff2f87a7d997b",
+   "copyright": [
+    "Copyright (c) 2026 Dimitrios Lytras"
+   ]
+  },
+  {
+   "names": [
+    "NOTT Dagr",
+    "NOTT Nótt"
+   ],
+   "license": "MIT",
+   "source": "https://terminalthemes.com",
+   "by": "NOTT"
+  },
+  {
+   "names": [
+    "NOTT Rökkr"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/nott-theme/iterm2",
+   "commit": "aa4e86e1df426aa2e0df48c5da9cac776693bccf",
+   "file": "LICENSE",
+   "sha256": "ad0b764a7dfa549211e24735b439ffc356cd76763b87e972441ca3e566b2ff7d",
+   "copyright": [
+    "Copyright (c) 2026 NOTT"
+   ]
+  },
+  {
+   "names": [
+    "Numix Dark",
+    "Numix Light"
+   ],
+   "license": "MIT",
+   "source": "https://terminalthemes.com",
+   "by": "Tom Hardy"
+  },
+  {
+   "names": [
+    "Nvim Dark",
+    "Nvim Light"
+   ],
+   "license": "Apache-2.0",
+   "source": "https://github.com/neovim/neovim",
+   "commit": "f16f2989921a4497fcc9108fbd1f96292de813f9",
+   "file": "LICENSE.txt",
+   "sha256": "80fe079a606c23be836bfa4a2b130a8255293b518d9a7b8e82ae1f73644ee6e3",
+   "copyright": [
+    "Copyright Neovim contributors. All rights reserved."
+   ]
+  },
+  {
+   "names": [
+    "Oceanic Material"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/rahulpatel/oceanic-material-iterm",
+   "commit": "982e358d953f1db5045b588466253459ae8e7297",
+   "file": "LICENSE",
+   "sha256": "02f67f9645892e51a0780a706a1b5e4ed04890a7a261c0ce471e72fab08bc5c4",
+   "copyright": [
+    "Copyright (c) 2015 Rahul Patel"
+   ]
+  },
+  {
+   "names": [
+    "Oceanic Next"
+   ],
+   "license": "Apache-2.0",
+   "source": "https://github.com/mhartington/oceanic-next",
+   "commit": "09833f72d5ba23de2e8bcae18f479f326f5f677a",
+   "file": "license.txt",
+   "sha256": "3e744a73cf6a15903827a7068980b7d15d7d8afaa05f1f83e2f3cb6ff2744d70",
+   "by": "mhartington"
+  },
+  {
+   "names": [
+    "One Dark Classic - Cool",
+    "One Dark Classic - Cool Light",
+    "One Dark Classic - Dark",
+    "One Dark Classic - Darker",
+    "One Dark Classic - Darker Light",
+    "One Dark Classic - Deep",
+    "One Dark Classic - Deep Light",
+    "One Dark Classic - Light",
+    "One Dark Classic - Warm",
+    "One Dark Classic - Warm Light",
+    "One Dark Classic - Warmer",
+    "One Dark Classic - Warmer Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/navarasu/onedark.nvim",
+   "commit": "b011f0eb58f2ffb2d84dc10017e28f3adf6db5a3",
+   "file": "LICENSE",
+   "sha256": "cc590ee6a1f03e28ec44ad1120a0dbb592bc09f8214c851e771be10be16910eb",
+   "copyright": [
+    "Copyright (c) 2021 Navarasu"
+   ]
+  },
+  {
+   "names": [
+    "One Half Dark",
+    "One Half Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sonph/onehalf",
+   "commit": "75eb2e97acd74660779fed8380989ee7891eec56",
+   "file": "LICENSE.txt",
+   "sha256": "bb4a23db094e79ed8ffd9a38fbc6ff45cbdf9a1f4182fc7ff2667793a012c9a1",
+   "copyright": [
+    "Copyright (c) 2019 Son A. Pham <sp@sonpham.me>"
+   ]
+  },
+  {
+   "names": [
+    "OneDark-Pro"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/VictorPLopes/OneDark-Pro-Terminal",
+   "commit": "ed9219e7d9dccd4f47cb939e6dbe362f8fcc371e",
+   "file": "LICENSE.txt",
+   "sha256": "87e91a99c29d44332eb6cf77c235a08531581b8dafd20106cab7c28618228039",
+   "copyright": [
+    "Copyright (c) 2026 Victor Probio Lopes"
+   ]
+  },
+  {
+   "names": [
+    "Onenord",
+    "Onenord Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/rmehri01/onenord.nvim",
+   "commit": "5240bfb79bcab7e03508626c5283cfc417b79169",
+   "file": "LICENSE",
+   "sha256": "06de20de0797cd9990a4667be5f79521e200f06b632bf6b024b32ea2b982cf4a",
+   "copyright": [
+    "Copyright (c) 2021 Ryan Mehri"
+   ]
+  },
+  {
+   "names": [
+    "OpenCode Dark",
+    "OpenCode Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sst/opencode",
+   "commit": "730406d683bfbdaba14f32047fb4b9a8aa019650",
+   "file": "LICENSE",
+   "sha256": "625f0f619133f89bbbb2abe37369613dfa1885eba1e50d02170deb62bb42cb6b",
+   "copyright": [
+    "Copyright (c) 2025 opencode"
+   ]
+  },
+  {
+   "names": [
+    "Operator Mono Dark"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/vharadkou/OperatorMonoThemes",
+   "commit": "f9634c8fa9f83b09efb6a947a6e69c2ac9f05330",
+   "file": "LICENSE",
+   "sha256": "ee22d9cc854a7f44d2551dd14496fb994702d5d8ac3feceed8d7648a23e303f0",
+   "copyright": [
+    "Copyright (c) 2023 Valiantsin Haradkou"
+   ]
+  },
+  {
+   "names": [
+    "Overnight Slumber"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/cevr/overnight",
+   "commit": "8fcfa2fd767b81fbc0025e31ad9eafc5bd4eef27",
+   "by": "Cristian Velasquez Ramos"
+  },
+  {
+   "names": [
+    "Overprint Night"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/vincentkoc/overprint",
+   "commit": "003a1c7d726f858db59302fce8127eb09ee0548e",
+   "file": "LICENSE-MIT",
+   "sha256": "021abf1cacb291c2b0be92ab078d6c336f859f1bec9a3a3afbc039362971e31e",
+   "copyright": [
+    "Copyright (c) 2026 Vincent Koc"
+   ]
+  },
+  {
+   "names": [
+    "Oxocarbon"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/nyoom-engineering/oxocarbon.nvim",
+   "commit": "cd6523a0836d6e8ee823d343149fd06c7b71fdde",
+   "file": "LICENSE",
+   "sha256": "e22b998dba1ee4b843284b96352f9b43f30db68549f062d98331eb705ea03139",
+   "copyright": [
+    "Copyright (c) 2022 Riccardo Mazzarini"
+   ]
+  },
+  {
+   "names": [
+    "Oxocarbon Grey"
+   ],
+   "license": "MIT",
+   "source": "https://terminalthemes.com",
+   "by": "Viraj"
+  },
+  {
+   "names": [
+    "Paul Millr"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/paulmillr/dotfiles",
+   "commit": "74f410545f17ffbb0bd091c3fa8c1701f7ceb1a9",
+   "file": "README.md",
+   "sha256": "19221dc0c7ab8ce98b770418feb9716c50d8c58f6b9c240c72de17f785b24209",
+   "copyright": [
+    "Copyright (c) 2011 Paul Miller (paulmillr.com) (https://paulmillr.com)"
+   ]
+  },
+  {
+   "names": [
+    "Pencil Dark",
+    "Pencil Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/preservim/vim-colors-pencil",
+   "commit": "1101118fa3e3038568541e9a67511513aac5d19b",
+   "file": "LICENSE",
+   "sha256": "847a596561307b9115e1875347c5369bea44c28043e057ba0ddb01700edb44d0",
+   "copyright": [
+    "Copyright (c) 2013,2014 Reed Esau"
+   ]
+  },
+  {
+   "names": [
+    "Penumbra Dark",
+    "Penumbra Dark (Semantic 6)",
+    "Penumbra Dark+",
+    "Penumbra Dark+ (Semantic 6)",
+    "Penumbra Dark++",
+    "Penumbra Dark++ (Semantic 6)",
+    "Penumbra Light",
+    "Penumbra Light (Semantic 6)"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/nealmckee/penumbra",
+   "commit": "4e2761dd960c995238aec35a6a77bdfbef86eaef",
+   "file": "LICENSE.txt",
+   "sha256": "266109e200244ff9d7ae0d0b290097e4733187a7de167e5122eaeeaca49f9983",
+   "copyright": [
+    "Copyright (c) 2021-2026 Neal McKee"
+   ]
+  },
+  {
+   "names": [
+    "Phosglow"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/itigancov/phosglow",
+   "commit": "a332b6d354bd10bf3ab5565ac37652855371e798",
+   "file": "LICENSE",
+   "sha256": "d4fb0cb7ee9fe6617259a5d66fec93cb3f7a8043961f6552f611db470d5162b2",
+   "copyright": [
+    "Copyright (c) 2026 Igor Tigancov"
+   ]
+  },
+  {
+   "names": [
+    "Pigment Ink",
+    "Pigment Paper"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/proseandpigment-app/pigment-themes",
+   "commit": "e1ec3e249a85fdde466ae6fd5f14305840041ed6",
+   "file": "LICENSE",
+   "sha256": "f76d803ea131b5020a0d43c9f0dd39eb081ed43c4de8d491fa8ac663a66eb019",
+   "copyright": [
+    "Copyright (c) 2026 Zane Robinson"
+   ]
+  },
+  {
+   "names": [
+    "Poimandres",
+    "Poimandres Darker",
+    "Poimandres Storm",
+    "Poimandres White"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/drcmda/poimandres-theme",
+   "commit": "737d14190aa77865fbde8264bd21e5af18511608",
+   "file": "LICENSE",
+   "sha256": "0855f81bd8af0b0ab73436f731bd826d620d4036a6362b54545c7e4511ca3f9d",
+   "copyright": [
+    "Copyright (c) 2023 drcmda"
+   ]
+  },
+  {
+   "names": [
+    "Popping And Locking"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/hedinne/popping-and-locking-vscode",
+   "commit": "18c7632206c0ee944b4a6d33847d84ab37c0c779",
+   "file": "LICENSE",
+   "sha256": "6e19a315e03f36020f37dedcb1dd93b4eba6ebfd94ccdd13ec55b940776fb55e",
+   "by": "Hedinn Eiriksson"
+  },
+  {
+   "names": [
+    "Primary"
+   ],
+   "license": "Apache-2.0",
+   "source": "https://github.com/google/vim-colorscheme-primary",
+   "commit": "97a6523106e4b4202e591352e97ce366d930044d",
+   "file": "LICENSE",
+   "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+   "by": "jayanthkoushik"
+  },
+  {
+   "names": [
+    "Rainbows and Unicorns",
+    "Rainbows and Unicorns Arcade",
+    "Rainbows and Unicorns Den",
+    "Rainbows and Unicorns EGA 85",
+    "Rainbows and Unicorns Mane",
+    "Rainbows and Unicorns Miami",
+    "Rainbows and Unicorns Paper White",
+    "Rainbows and Unicorns Sorbet",
+    "Rainbows and Unicorns VHS",
+    "Rainbows and Unicorns Workbench"
+   ],
+   "license": "MIT OR Apache-2.0",
+   "source": "https://github.com/reactivepixels/sparklebios",
+   "commit": "9e90be6d9b45678d02cdeca0f20dbaf1164f4745",
+   "file": "LICENSE-MIT",
+   "sha256": "b91cd2efcdc64b8308932644aeb307759f70725645284821461c7dc8347d33e6",
+   "copyright": [
+    "Copyright (c) 2026 Rod Leviton and SparkleBIOS contributors"
+   ]
+  },
+  {
+   "names": [
+    "Rapture"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/Pustur/rapture-vscode",
+   "commit": "ed423cc6238758db0ef8e7a00568cd2889183cae",
+   "file": "LICENSE",
+   "sha256": "a32ddd50bfd1831b446ad69a6fe93273d543b5218bd34ba86c768104cd48c122",
+   "copyright": [
+    "Copyright (c) 2020 <loris.bettazza@gmail.com>"
+   ]
+  },
+  {
+   "names": [
+    "Rebecca"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/vic/rebecca-theme",
+   "commit": "feca16a9387247d8a1a0f5069148150cd1d9e258",
+   "file": "LICENSE",
+   "sha256": "8751712fa6dd2b18d27c46d6b4344f91556f73eb80376e6169348d6f88d40784",
+   "copyright": [
+    "Copyright (c) 2016 Victor Hugo Borja"
+   ]
+  },
+  {
+   "names": [
+    "Red Planet"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/eliquious/Red-Planet-Theme",
+   "commit": "2a0421e0aaa8936ca0949e5fceca8d225a00e825",
+   "file": "package.json",
+   "sha256": "39d8eb59275c3ba2d938e7378ab09e5a7842019ae458a2e780d7da595e8ccfdc",
+   "by": "ibrokemypie"
+  },
+  {
+   "names": [
+    "Relaxed"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/Relaxed-Theme/relaxed-terminal-themes",
+   "commit": "651228263a005fc8c51a4966216963c422fb453c",
+   "file": "LICENSE",
+   "sha256": "f1532049553a76145cf1344bd64f03c6a5a289e63a6ebe8bc6dc5aa8cfedb5e7",
+   "copyright": [
+    "Copyright (c) Michael Kühnel <mail@michael-kuehnel.de>"
+   ]
+  },
+  {
+   "names": [
+    "Rose Pine",
+    "Rose Pine Dawn",
+    "Rose Pine Moon"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/rose-pine/build",
+   "commit": "1111ed6c610e13eeec99a5112aa937942f663b1d",
+   "file": "LICENSE",
+   "sha256": "0e691132d5d92a848a1688b90fd4c662f62f78f3bd550ba46826ec31ec98fc70",
+   "copyright": [
+    "Copyright (c) mvllow"
+   ]
+  },
+  {
+   "names": [
+    "Rouge 2"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/josefaidt/rouge-theme",
+   "commit": "4b2115c4a9da5859250937c2efe7418bd99d00d6",
+   "file": "LICENSE",
+   "sha256": "4144a813bec4f971b7f3e523269f1b94f88d0338e00247915017dfadaa714ce7",
+   "copyright": [
+    "Copyright (c) 2017 josef"
+   ]
+  },
+  {
+   "names": [
+    "Ryuuko"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/dylanaraps/ryuuko",
+   "commit": "34bd83cc90d01b3b694cae19be5b5a00a345b251",
+   "file": "LICENSE.md",
+   "sha256": "cffa7361f5d5b64eaf58f456d763ac4e1094d94d886aca73407bd1a524eb986f",
+   "copyright": [
+    "Copyright (c) 2017 Dylan Araps"
+   ]
+  },
+  {
+   "names": [
+    "Selenized Black",
+    "Selenized Dark",
+    "Selenized Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/jan-warchol/selenized",
+   "commit": "9a753d5c575c48e29eeb2be745d9571b4cec42b3",
+   "file": "LICENSE.txt",
+   "sha256": "5e6a14d9542f4b61e1f50928420fac7b757460f55f170e7145d52e1056997e39",
+   "copyright": [
+    "Copyright (c) 2021 Jan Warchoł"
+   ]
+  },
+  {
+   "names": [
+    "Serendipity Midnight",
+    "Serendipity Morning",
+    "Serendipity Sunset"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/Serendipity-Theme/serendipity",
+   "commit": "b7b07d0347d14211f31a9289099275583d8673be",
+   "file": "LICENSE",
+   "sha256": "a3b4019030998ab679195140e0dfba38ca4bd82db1c945a658576bac0457f1f7",
+   "copyright": [
+    "Copyright (c) 2022 Serendipity"
+   ]
+  },
+  {
+   "names": [
+    "Seti"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/jesseweed/seti-syntax",
+   "commit": "4b4fe13af9c77a71153341b00b629cf47b9c6906",
+   "file": "LICENSE.md",
+   "sha256": "d4d2d888c6a0a220a7b0e2d6013cf37539b0e05ef937002b3b33bdb364575b88",
+   "copyright": [
+    "Copyright (c) 2014 Jesse Weed"
+   ]
+  },
+  {
+   "names": [
+    "Shades Of Purple"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/ahmadawais/shades-of-purple-iterm2",
+   "commit": "3cc9eb14ee23bc186c2ff78b3c27d43580c04905",
+   "file": "readme.md",
+   "sha256": "f541cc34693ad6fb2ac0c36ae5b81d33b0e27b675ebdada4d88d50011b73e660",
+   "by": "Ahmad Awais"
+  },
+  {
+   "names": [
+    "SilkCircuit Dawn",
+    "SilkCircuit Glow",
+    "SilkCircuit Neon",
+    "SilkCircuit Soft",
+    "SilkCircuit Vibrant"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/hyperb1iss/silkcircuit",
+   "commit": "a644f0bccaf6bd3070bb1ac2efbc3ffb26b51c7e",
+   "file": "LICENSE",
+   "sha256": "3f91b118a93cbe9318f488ff3c8115d8741ddc1abb71c4d8501dc2b4d826b53b",
+   "copyright": [
+    "Copyright (c) 2024 Stefanie Jane"
+   ]
+  },
+  {
+   "names": [
+    "Smyck"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/hukl/Smyck-Color-Scheme",
+   "commit": "c9cedcba463263ac5cd0433374f5d72799d96142",
+   "file": "LICENSE",
+   "sha256": "c9716621dc1ec358b240a3e923d2c38ac08edcd1d898b7398c3882bd6b9ccf5a",
+   "copyright": [
+    "Copyright (c) 2012 John-Paul Bader"
+   ]
+  },
+  {
+   "names": [
+    "Snazzy"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sindresorhus/iterm2-snazzy",
+   "commit": "27b3156992a87ccb36c44448592e85da70f61acc",
+   "file": "license",
+   "sha256": "5c932d88256b4ab958f64a856fa48e8bd1f55bc1d96b8149c65689e0c61789d3",
+   "copyright": [
+    "Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com)"
+   ]
+  },
+  {
+   "names": [
+    "Snazzy Soft"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/mbadolato/iTerm2-Color-Schemes/pull/474",
+   "by": "liby"
+  },
+  {
+   "names": [
+    "Solarized Dark",
+    "Solarized Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/altercation/solarized",
+   "commit": "62f656a02f93c5190a8753159e34b385588d5ff3",
+   "file": "LICENSE",
+   "sha256": "494aefdabf86acce06bd63001ad8aedad4ee38da23509d3f917d95aa3368b9a6",
+   "copyright": [
+    "Copyright (c) 2011 Ethan Schoonover"
+   ]
+  },
+  {
+   "names": [
+    "Solarized Osaka Night"
+   ],
+   "license": "Apache-2.0",
+   "source": "https://github.com/craftzdog/solarized-osaka.nvim",
+   "commit": "a21176efde15fab21fabda0bf2ba123ed6d7332d",
+   "file": "LICENSE",
+   "sha256": "9d6646760f242c7797b148512f0cdaf71ecb6ba6fa9be2a0ca2dc09aec1aed7c",
+   "copyright": [
+    "Copyright 2024 Takuya Matsuyama"
+   ]
+  },
+  {
+   "names": [
+    "Sonokai"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sainnhe/sonokai",
+   "commit": "87b181cdf2041bf996d74eb392307bd1b631cdbf",
+   "file": "LICENSE",
+   "sha256": "1578c1d9fe713f0ee479ff822b82baddbd2dfecf1f247a3f72bbdae5e0162e7e",
+   "copyright": [
+    "Copyright (c) 2020 sainnhe"
+   ]
+  },
+  {
+   "names": [
+    "Spacedust"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/hallski/spacedust-theme",
+   "commit": "bb5d0a364da614cb5205476aec0d7d486d0667f1",
+   "file": "LICENSE",
+   "sha256": "024422361856b7d147f2f397fe83d97e7775b415c3e0a0a05b5c3d0cb9dc8d0f",
+   "copyright": [
+    "Copyright (c) 2021 Mikael Hallendal"
+   ]
+  },
+  {
+   "names": [
+    "Spacegray",
+    "Spacegray Eighties"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/SublimeText/Spacegray",
+   "commit": "4d76bfce0df58c1122ce811ccf5ff64ff94f38b6",
+   "file": "LICENSE",
+   "sha256": "147e20059008ac3cc71b67c9c61cfed59739b23cb3610d333e83afc10680bf0f",
+   "copyright": [
+    "Copyright (c) 2024 Sublime Text Packages"
+   ]
+  },
+  {
+   "names": [
+    "Spacegray Bright"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/mbadolato/iTerm2-Color-Schemes/pull/452",
+   "by": "nicksay"
+  },
+  {
+   "names": [
+    "Spacegray Eighties Dull"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/mbadolato/iTerm2-Color-Schemes/commit/843cf2bb81ae932df2a5288d4e3f34135408ce9a",
+   "by": "mhkeller"
+  },
+  {
+   "names": [
+    "Squirrelsong Dark"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sapegin/squirrelsong",
+   "commit": "abc58593cc1bf684783f041d0eacc918a872755c",
+   "file": "License.md",
+   "sha256": "34056ab5e132b6ad0b512aa4a2c4f7481c24e3821cbe6863e22585af6fd8b69d",
+   "copyright": [
+    "Copyright © 2016 Artem Sapegin (http://sapegin.me), contributors"
+   ]
+  },
+  {
+   "names": [
+    "Srcery"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/srcery-colors/srcery-terminal",
+   "commit": "87e646625c6604e3a753d22ac8f31a88eb3ccb61",
+   "file": "LICENSE",
+   "sha256": "7bb32120d7f150fe8d005da9840680982245feea63f91d39c0189ce764a931ba",
+   "copyright": [
+    "Copyright (c) 2018 Daniel Berg",
+    "Copyright (c) 2018 Srcery Contributers"
+   ]
+  },
+  {
+   "names": [
+    "Stag Dark"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/AntlerCode/stag-theme",
+   "commit": "e2c201a7973ccabb3b2430b53cec63c13ef71a18",
+   "file": "LICENSE",
+   "sha256": "726f181595ceff78f5f12fe652a9eb0f19259be6f88e77441ba542bd24394b31",
+   "copyright": [
+    "Copyright (c) 2026 AntlerCode"
+   ]
+  },
+  {
+   "names": [
+    "Starlight"
+   ],
+   "license": "Unlicense",
+   "source": "https://github.com/CosmicToast/starlight",
+   "commit": "aa80053c0409377b58f239079a7342df6b1310dc",
+   "file": "UNLICENSE",
+   "sha256": "6b0382b16279f26ff69014300541967a356a666eb0b91b422f6862f6b7dad17e"
+  },
+  {
+   "names": [
+    "Stone"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/kpurdon/iTerm2-Color-Schemes/blob/feat/stone-theme/yaml/Stone.yml",
+   "by": "Kyle Purdon"
+  },
+  {
+   "names": [
+    "Stranger Theme Dimension X",
+    "Stranger Theme Hawkins",
+    "Stranger Theme Starcourt",
+    "Stranger Theme The Lab",
+    "Stranger Theme Tigers",
+    "Stranger Theme Upside Down"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/stranger-theme/stranger-theme",
+   "commit": "2aac5e8855af42f48e92f35409398ffd5dcab8a8",
+   "file": "LICENSE",
+   "sha256": "eb444d3e227a6b3a5dbd113ad9bf4573ddd048bc436c4bcd8047527a066ad413",
+   "copyright": [
+    "Copyright (c) 2025 Stranger Things Theme"
+   ]
+  },
+  {
+   "names": [
+    "Sublette"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/sublee/sublette",
+   "commit": "f3e84e83b29c37a05ba8365bd3cfb2812e6df9f3",
+   "file": "LICENSE",
+   "sha256": "ef0947521b247263dbb191005e0ed1661896fb640ac68524d4ebf1f05e250e47",
+   "copyright": [
+    "Copyright (c) 2019 Heungsub Lee"
+   ]
+  },
+  {
+   "names": [
+    "Subliminal"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/gdsrosa/subliminal-itermcolors",
+   "commit": "ce1ce998579a1a2f5aa6bbdafea0d5fe3b2c5223",
+   "file": "LICENSE",
+   "sha256": "d5f51fda9bde4de088882d884ae9f4eec742b7418d9725fd6231d851f06908e0",
+   "copyright": [
+    "Copyright (c) 2019 Gabriel Rosa"
+   ]
+  },
+  {
+   "names": [
+    "Sugarplum"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/lemonlime0x3C33/iTerm2-Color-Schemes-Sugarplum",
+   "commit": "c0c7b9513cf4b1c2f0ce82c06874056dc0b49d9b",
+   "file": "LICENSE",
+   "sha256": "2373168614b527494dff99eb393024608216db79f687d58bad420f6c1e0ad192",
+   "copyright": [
+    "Copyright (c) 2011 to Present Mark Badolato"
+   ]
+  },
+  {
+   "names": [
+    "Sumi Ink"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/EldinBegano/sumi-ink",
+   "commit": "0e186a331af587c0252ffea91212feed420da0a2",
+   "file": "LICENSE",
+   "sha256": "5891df9bf1c1c4b0c2ede8c834361f481302ed96c103a8fd40bccba00d06e0d2",
+   "copyright": [
+    "Copyright (c) 2026 EldinBegano"
+   ]
+  },
+  {
+   "names": [
+    "Synthwave Everything"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/robb0wen/synthwave-vscode",
+   "commit": "ecfa2fe1279f7233663fa3f98a96e6756000567b",
+   "file": "LICENSE",
+   "sha256": "4f58ea71ef4a8d224c4abc85143cee79325708ea18c6c3684c14901e337129d5",
+   "copyright": [
+    "Copyright (c) 2019 Robb Owen"
+   ]
+  },
+  {
+   "names": [
+    "Tearout"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/leobeosab/tearout.nvim",
+   "commit": "f6211dece57291e1f58131528df88806111e2b4c",
+   "file": "LICENSE",
+   "sha256": "108e985fb8572940adf074d1ad09a9f3080758105433d84952dd3c9fa14d3193",
+   "copyright": [
+    "Copyright (c) 2025 Ryan Wise"
+   ]
+  },
+  {
+   "names": [
+    "TokyoNight",
+    "TokyoNight Day",
+    "TokyoNight Moon",
+    "TokyoNight Night",
+    "TokyoNight Storm"
+   ],
+   "license": "Apache-2.0",
+   "source": "https://github.com/folke/tokyonight.nvim",
+   "commit": "590951094a8f0b422b17c45788500fd719de86aa",
+   "file": "LICENSE",
+   "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+  },
+  {
+   "names": [
+    "Tomorrow",
+    "Tomorrow Night",
+    "Tomorrow Night Blue",
+    "Tomorrow Night Bright",
+    "Tomorrow Night Eighties"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/chriskempson/tomorrow-theme",
+   "commit": "ccf6666d888198d341b26b3a99d0bc96500ad503",
+   "file": "LICENSE.md",
+   "sha256": "a9773fd575f48ea3648b54eeaf09d1512a9f0c7c20d284dc3f8295bd92123bf9",
+   "copyright": [
+    "Copyright (C) 2011 Chris Kempson (https://github.com/chriskempson)"
+   ]
+  },
+  {
+   "names": [
+    "Tomorrow Night Burns"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/mbadolato/iTerm2-Color-Schemes/pull/123",
+   "by": "ashwinv11"
+  },
+  {
+   "names": [
+    "Vague"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/vague-theme/vague.nvim",
+   "commit": "73f8aaa866bf3d14dd0b0ab9e48c11794c1cb7ab",
+   "file": "LICENSE",
+   "sha256": "02835157c09540f8d6364cf8109792cd0bd4407b9c3bda7be9796772e946e8fe",
+   "copyright": [
+    "Copyright (c) 2024 Alberto Hernandez"
+   ]
+  },
+  {
+   "names": [
+    "Vesper"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/raunofreiberg/vesper",
+   "commit": "9043f3849b776949445f0cd4990365959cca35a3",
+   "file": "LICENSE.md",
+   "sha256": "c44ea9c10305dd82182e64c1431b678871562150a1439ccdb9484728dd536099",
+   "copyright": [
+    "Copyright (c) 2023 Rauno Freiberg"
+   ]
+  },
+  {
+   "names": [
+    "Warm Burnout Dark",
+    "Warm Burnout Light"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/felipefdl/warm-burnout",
+   "commit": "6e1f75fd769adf2ecd45ac1e46f7c7e705b2356c",
+   "file": "LICENSE",
+   "sha256": "7ab7a3da0607f4368fb5a4b8e9bfc5bafccb868a0fa37fa23a7fbedee6ca5fb8",
+   "copyright": [
+    "Copyright (c) 2026 Felipe Lima"
+   ]
+  },
+  {
+   "names": [
+    "Wasteland Terminal"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/chlp/ghostty-fallout-theme",
+   "commit": "64ac2a70a39a73d121435b2677999874da1b1fce",
+   "file": "LICENSE",
+   "sha256": "2aed677a1ae2cfc5ec497d4e6eb5c344998d8f04bb12aa6c2a185c3bd4510e82",
+   "copyright": [
+    "Copyright (c) 2026 Aleksei Rytikov"
+   ]
+  },
+  {
+   "names": [
+    "Whimsy"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/rod/iterm2-whimsy",
+   "commit": "c73fcbeb0e366feb8bcb5abed4b2ada349891dd7",
+   "file": "LICENSE",
+   "sha256": "3a82a38c114ecaae4bdb3e674ea0ae8d71b6d92bdecf2fb7cdc1dd23f0fb42fa",
+   "copyright": [
+    "Copyright (c) Rodney Dennis"
+   ]
+  },
+  {
+   "names": [
+    "Wild Cherry"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/mashaal/wild-cherry",
+   "commit": "79542e3b9c0987e50cfef26d5ad580fd221907d7",
+   "file": "package.json",
+   "sha256": "abc925185afefa23e26ce5506c180b059909e45add44425e8362503c3da56c62"
+  },
+  {
+   "names": [
+    "X",
+    "X Berlin",
+    "X Bogota",
+    "X Helsinki",
+    "X Lahabana"
+   ],
+   "license": "MIT",
+   "source": "https://terminalthemes.com",
+   "by": "Xscriptor"
+  },
+  {
+   "names": [
+    "Xcode Dark",
+    "Xcode Dark hc",
+    "Xcode Light",
+    "Xcode Light hc",
+    "Xcode WWDC"
+   ],
+   "license": "ISC",
+   "source": "https://github.com/lunacookies/vim-colors-xcode",
+   "commit": "2329a3ed092b4f72e9361a94567a5431e36e7d9c",
+   "file": "LICENSE",
+   "sha256": "511f657f3a5b55265b1799c8e65e22f3fa5a14ab861823e98758efe94abd503f",
+   "copyright": [
+    "Copyright (c) 2020, Luna Razzaghipour"
+   ]
+  },
+  {
+   "names": [
+    "Zacess Cream",
+    "Zacess Dark",
+    "Zacess Deep Contrast Dark",
+    "Zacess Deep Contrast Light",
+    "Zacess High Contrast Dark",
+    "Zacess High Contrast Light",
+    "Zacess Light",
+    "Zacess Warm Dark",
+    "Zacess Warm Light",
+    "Zacess Yellow on Black"
+   ],
+   "license": "MIT",
+   "source": "https://github.com/zacesshq/themes",
+   "commit": "20ce269aaac4a58f56502858d09caacc13758878",
+   "file": "LICENSE",
+   "sha256": "3d3d11b57114672e3b69a7bf950b6014c20f2bae350fcd7cd0fada9ef7f85f3b",
+   "copyright": [
+    "Copyright (c) 2026 Zacess <https://zacess.com>"
+   ]
+  }
+ ]
+}

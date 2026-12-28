@@ -95,8 +95,11 @@ fn in_time<T: Send + 'static>(what: &str, act: impl FnOnce() -> T + Send + 'stat
     (done, began.elapsed())
 }
 
+/// Where a stand-in cannot tell whether it was asked once more. Whoever waits does so for the whole
+/// limit of 5 seconds, and a slow machine takes less than that for all else.
+#[cfg(unix)]
 fn at_once(what: &str, took: Duration) {
-    assert!(took < Duration::from_secs(1), "{what} waited once more, for {took:?}");
+    assert!(took < Duration::from_secs(5), "{what} waited once more, for {took:?}");
 }
 
 /// The next that is asked, or none once the line has ended.
@@ -173,13 +176,19 @@ fn one_that_does_not_greet_is_given_up_and_no_other_takes_its_place() {
 fn one_that_only_greets_is_waited_for_once() {
     let place = Place::new("greets");
     let socket = place.socket();
-    stands(&socket, Some(PROTOCOL));
+    let (tells, told) = channel();
+    lines::serve(&socket, move |line| {
+        greet(&line, PROTOCOL);
+        let tells = tells.clone();
+        thread::spawn(move || tells.send(std::iter::from_fn(|| asked(&line)).count()));
+    });
     let daemon = Arc::new(Daemon::connect(&socket, nobody).unwrap());
     let asks = daemon.clone();
     assert!(in_time("asking for shells", move || asks.list().is_err()).0);
-    let (none, took) = in_time("asking again", move || daemon.list().is_err() && daemon.left().is_empty() && daemon.kept().is_empty());
+    let (none, _) = in_time("asking again", move || daemon.list().is_err() && daemon.left().is_empty() && daemon.kept().is_empty());
     assert!(none);
-    at_once("the second question", took);
+    // The line has ended with the last who had the daemon. Only what is asked is waited for.
+    assert_eq!(told.recv_timeout(LIMIT).unwrap(), 1, "it was asked again");
 }
 
 #[test]
@@ -196,17 +205,18 @@ fn one_that_reads_nothing_more_holds_nobody_up_twice() {
     let much = "w".repeat(4 << 20);
     let (says, again) = (daemon.clone(), much.clone());
     in_time("telling of windows", move || says.keep(&much));
-    let says = daemon.clone();
-    let ((), took) = in_time("telling once more", move || says.keep(&again));
-    at_once("the second message", took);
-    // The line is still there, as what it has would be read by both otherwise. It ends with the last
-    // who has the daemon, in the middle of that message.
+    // From here on there is room on the line. A second message would go out, and stand where the rest
+    // of the first is missing.
     let (tells, over) = channel();
     thread::spawn(move || {
         let ended = asked(&line).is_none();
         tells.send(ended)
     });
-    assert!(over.try_recv().is_err(), "the line was closed");
+    let says = daemon.clone();
+    in_time("telling once more", move || says.keep(&again));
+    // The line is still there, as what it has would be read by both otherwise. It ends with the last
+    // who has the daemon, in the middle of that message.
+    assert!(over.try_recv().is_err(), "the line was closed, or more was said");
     drop(daemon);
     assert!(over.recv_timeout(LIMIT).unwrap());
 }
@@ -254,14 +264,14 @@ fn older_ones_that_hang_cost_the_time_of_one_and_hide_none_that_answers() {
     let (left, took) = look(&both);
     // The limit of one is 5 seconds.
     assert!(left.is_empty() && both.is_silent() && took < Duration::from_secs(9), "{left:?} after {took:?}");
-    let (_, again) = look(&both);
-    at_once("the second look", again);
-    assert_eq!(came.map(|c| c.load(Ordering::Relaxed)), [1, 1]);
+    look(&both);
+    // Whoever is waited for was gone to before.
+    assert_eq!(came.map(|c| c.load(Ordering::Relaxed)), [1, 1], "the second look waited once more");
 
     // One that answers stands beside one that does not greet, and beside one that says no more than that.
     for greets in [None, Some(3)] {
         let place = Place::new(if greets.is_some() { "beside" } else { "mixed" });
-        stands(&place.of(3), greets);
+        let came = stands(&place.of(3), greets);
         lines::serve(&place.of(4), |line| {
             thread::spawn(move || {
                 greet(&line, 4);
@@ -273,10 +283,9 @@ fn older_ones_that_hang_cost_the_time_of_one_and_hide_none_that_answers() {
         let older = Arc::new(Older::new(&place.socket()));
         assert_eq!(look(&older).0, [8]);
         assert!(older.is_silent());
-        let (left, took) = look(&older);
-        assert_eq!(left, [8]);
-        at_once("the second look", took);
+        assert_eq!(look(&older).0, [8]);
         assert!(older.with(8).is_some());
+        assert_eq!(came.load(Ordering::Relaxed), 1, "the second look waited once more");
     }
 }
 

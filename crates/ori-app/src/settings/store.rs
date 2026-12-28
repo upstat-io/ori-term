@@ -13,8 +13,9 @@ use crate::pane::Rules;
 use crate::theme::{self, Theme};
 use ori_config::{Change, Gathered, Problem, Settings, Watch};
 use ori_core::{Registry, Values};
+use ori_theme::Shade;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -414,13 +415,34 @@ impl Store {
         value(registry, &self.file, "shell.hidden", None)
     }
 
-    /// The names of the themes there are.
-    pub fn schemes(&self) -> Vec<String> {
+    /// The names of our own themes and of the person's.
+    fn own_schemes(&self) -> Vec<String> {
         let files = std::fs::read_dir(self.themes_folder()).into_iter().flatten().flatten();
         let mut names: Vec<_> = files.filter_map(|e| Some(e.path().file_stem()?.to_str()?.to_string())).filter(|n| !n.starts_with('.')).collect();
         names.sort_by_key(|n| n.to_lowercase());
         names.dedup();
         theme::built_in_names().map(String::from).chain(names).collect()
+    }
+
+    /// The names of the themes there are: ours, the person's, and the others that come with the
+    /// app, which are many. The shade is told of those alone, as it takes no look into a file.
+    pub fn schemes_with_shades(&self) -> Vec<(String, Option<Shade>)> {
+        let own = self.own_schemes();
+        let taken: HashSet<String> = own.iter().map(|n| n.to_lowercase()).collect();
+        let shipped = theme::shipped_names().into_iter().filter(|(name, _)| !taken.contains(&name.to_lowercase()));
+        let shipped: Vec<_> = shipped.map(|(name, shade)| (name, Some(shade))).collect();
+        own.into_iter().map(|name| (name, None)).chain(shipped).collect()
+    }
+
+    pub fn schemes(&self) -> Vec<String> {
+        self.schemes_with_shades().into_iter().map(|s| s.0).collect()
+    }
+
+    /// The themes among which the other half of one is. For one of the person's that is what the
+    /// person has, or it would change by itself with what comes with the app.
+    pub fn schemes_beside(&self, name: &str) -> Vec<String> {
+        let own = self.own_schemes();
+        if own.iter().any(|n| n.eq_ignore_ascii_case(name)) { own } else { self.schemes() }
     }
 
     pub fn profiles(&self) -> impl Iterator<Item = &str> {
@@ -451,7 +473,7 @@ impl Store {
         // A profile with a scheme of its own keeps it from the light one of all.
         let from = if set(LIGHT) || set(EVER) { profile } else { None };
         let light: Option<String> = if from.is_some() && !set(LIGHT) { None } else { value(registry, &self.file, LIGHT, from) };
-        let name = light.unwrap_or_else(|| theme::light_half(&usual, &self.schemes()).cloned().unwrap_or(usual));
+        let name = light.unwrap_or_else(|| theme::light_half(&usual, &self.schemes_beside(&usual)).cloned().unwrap_or(usual));
         (LIGHT, from.map(String::from), name)
     }
 
@@ -541,7 +563,7 @@ mod tests {
 
     #[test]
     fn where_a_mistake_is_can_be_told_without_what_was_written_there() {
-        let scratch = Scratch::new("place");
+        let scratch = Scratch::new("untold");
         for text in ["text.size = 15\ninput.keys = 'no-secret'\n", "text.size = 15\nshell.environment = { A = ['no-secret'] }\n", "text.size = 15\ninput.keys.f5 = { run = 'edit.paste', text = ['no-secret'] }\n"] {
             let store = scratch.store(text);
             let place = store.problem_place().unwrap();
@@ -883,6 +905,32 @@ mod tests {
         let own = "[colors]\nlight_scheme = 'Paper'\n[profiles.work.colors]\nscheme = 'Stone'\n[profiles.home.colors]\nlight_scheme = 'Stone'\n[profiles.other]\n";
         assert_eq!([None, Some("work"), Some("home"), Some("other")].map(|p| with(own, true, p)), ["Paper", "Stone", "Stone", "Paper"]);
         assert_eq!([None, Some("work"), Some("home")].map(|p| with(own, false, p)), ["Brutal", "Stone", "Brutal"]);
+    }
+
+    #[test]
+    fn the_schemes_that_come_along_stand_last_and_change_none_of_the_persons() {
+        let (registry, scratch) = (registry(), Scratch::new("along"));
+        let put = |name: &str| std::fs::write(scratch.0.join(format!("themes/{name}.json")), ori_theme::export(&theme::built_in("Brutal").unwrap())).unwrap();
+        for name in ["zebra", "nord", "Apple"] {
+            put(name);
+        }
+        let mut store = scratch.store("colors = { mode = 'light', scheme = 'Nord' }\n[profiles.work]\ncolors.scheme = 'One Half Dark'\n");
+        assert_eq!(store.problems, []);
+        let names = store.schemes();
+        assert_eq!(names[..5], ["Brutal", "Brutal Light", "Apple", "nord", "zebra"]);
+        assert!(names[5..].is_sorted_by_key(|n| n.to_lowercase()) && !names.contains(&"Nord".into()) && names.contains(&"Nord Light".into()));
+        // The person's has no light half, and one that comes along is not taken for it.
+        assert_eq!((store.scheme_of(None).2.as_str(), store.scheme_of(Some("work")).2.as_str()), ("Nord", "One Half Light"));
+        assert_eq!(store.theme(None).ground(), Theme::built_in().ground());
+        // Once the file is gone, the pair that comes along counts.
+        std::fs::remove_file(scratch.0.join("themes/nord.json")).unwrap();
+        store.load(&registry);
+        assert_eq!((store.scheme_of(None).2.as_str(), &store.problems), ("Nord Light", &vec![]));
+        // A file counts before one that comes along from the next reading on.
+        let shipped = store.theme(None).clone();
+        put("Nord Light");
+        store.load(&registry);
+        assert!(store.theme(None) != &shipped && store.theme(None).ground() == Theme::built_in().ground());
     }
 
     #[test]

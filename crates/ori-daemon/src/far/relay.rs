@@ -182,6 +182,9 @@ struct Relay<'a> {
     host: &'a dyn Host,
     line: Writer,
     shells: Arc<Shells>,
+    /// Those that somebody asked for before they were among the shells. Looked at and changed only
+    /// while those are locked.
+    missed: Arc<Mutex<Vec<u64>>>,
     looks: Arc<Looks>,
 }
 
@@ -195,21 +198,21 @@ fn begun(to: impl Write + Send + 'static) -> Result<Writer> {
 
 /// Serves whoever is at the other end of the line until it ends, and then leaves the shells.
 pub fn relay(host: &dyn Host, mut from: impl Read, to: impl Write + Send + 'static) -> Result<()> {
-    let relay = Relay { host, line: begun(to)?, shells: Arc::default(), looks: Arc::default() };
+    let relay = Relay { host, line: begun(to)?, shells: Arc::default(), missed: Arc::default(), looks: Arc::default() };
     let watching = (relay.looks.clone(), Arc::downgrade(&relay.shells));
     let watcher = thread::Builder::new().name("watch".into()).stack_size(128 << 10).spawn(move || watch(&watching.0, &watching.1))?;
-    let shells = Arc::downgrade(&relay.shells);
+    let (shells, missed) = (Arc::downgrade(&relay.shells), relay.missed.clone());
     host.yields(Box::new(move |number| {
         // The one who asks may be the same person, whose line broke without a word here.
         let Some(shells) = shells.upgrade() else { return };
         let mut shells = lock(&shells);
-        let Some(shell) = shells.iter().find(|(_, s)| s.source.number() == Some(number)).map(|s| *s.0) else { return };
+        let Some(shell) = shells.iter().find(|(_, s)| s.source.number() == Some(number)).map(|s| *s.0) else {
+            // It may be on its way here, and nobody asks twice.
+            return lock(&missed).push(number);
+        };
         let shown = shells.remove(&shell);
         drop(shells);
-        if let Some(shown) = shown {
-            let _ = shown.passing.say(&News::Exited { code: 0 }, &[]);
-            shown.leave();
-        }
+        shown.into_iter().for_each(Shown::give_up);
     }));
     let ended = relay.listen(&mut from);
     lock(&relay.looks.due).over = true;
@@ -246,6 +249,12 @@ fn watch(looks: &Looks, shells: &Weak<Shells>) {
 }
 
 impl Shown {
+    /// Somebody else is to have it.
+    fn give_up(self) {
+        let _ = self.passing.say(&News::Exited { code: 0 }, &[]);
+        self.leave();
+    }
+
     fn leave(self) {
         self.passing.hush();
         let Self { source, passing, .. } = self;
@@ -300,6 +309,10 @@ impl Relay<'_> {
             }
             Order::Take { number } => {
                 self.is_free(shell)?;
+                // Only who asks from now on wants it from here.
+                let shells = lock(&self.shells);
+                lock(&self.missed).retain(|n| *n != number);
+                drop(shells);
                 let (line, looks) = (self.line.clone(), self.looks.clone());
                 let given = Arc::new(Mutex::new(None));
                 let give = given.clone();
@@ -387,7 +400,16 @@ impl Relay<'_> {
     }
 
     fn show(&self, shell: u64, source: Box<dyn Source>, passing: Arc<Passing>) {
-        lock(&self.shells).insert(shell, Shown { source, passing, said: (None, None) });
+        let (number, shown) = (source.number(), Shown { source, passing, said: (None, None) });
+        let mut shells = lock(&self.shells);
+        let mut missed = lock(&self.missed);
+        if let Some(at) = missed.iter().position(|n| Some(*n) == number) {
+            missed.swap_remove(at);
+            drop((missed, shells));
+            return shown.give_up();
+        }
+        shells.insert(shell, shown);
+        drop((missed, shells));
         // One that was taken up may say nothing for hours, and is in a folder all the same.
         self.looks.at(shell);
     }

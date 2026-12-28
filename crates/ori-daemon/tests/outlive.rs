@@ -141,6 +141,13 @@ fn until(receiver: &Receiver<Got>, seen: &mut String, wanted: &str) {
     }
 }
 
+/// Waits until a process has gone, and whoever started it knows.
+fn until_ended(id: &str) {
+    while Command::new("kill").args(["-0", id]).stderr(Stdio::null()).status().unwrap().success() {
+        std::thread::yield_now();
+    }
+}
+
 fn numbers(text: &str) -> Vec<u32> {
     text.split_whitespace().filter_map(|word| word.trim_start_matches(|c: char| c != 'n').strip_prefix('n')?.parse().ok()).collect()
 }
@@ -286,9 +293,9 @@ fn a_daemon_that_was_reached_over_a_line_leaves_nothing_of_what_was_typed_or_sho
     use std::os::unix::fs::PermissionsExt;
     let place = Place::new("trace");
     let daemon = place.connect();
-    let (here, there) = std::os::unix::net::UnixStream::pair().unwrap();
-    let relaying = std::thread::spawn(move || ori_daemon::far::relay(&daemon, there.try_clone().unwrap(), there));
-    let far = ori_daemon::far::Far::on(here, |_| {}).unwrap();
+    let ((orders, asks), (hears, news)) = (std::io::pipe().unwrap(), std::io::pipe().unwrap());
+    let relaying = std::thread::spawn(move || ori_daemon::far::relay(&daemon, orders, news));
+    let far = ori_daemon::far::Far::over(hears, asks, |_| {}).unwrap();
     far.keep("a title of theirs");
     let (running, heard) = start(&far, &shell("echo sh\"\"own; read x; echo got $x; exec cat"));
     let mut seen = String::new();
@@ -342,8 +349,10 @@ fn shells_live_on_without_the_daemon() {
     let (running, heard) = start(&daemon, &shell("echo parent $PPID.; exec cat"));
     let mut seen = String::new();
     until(&heard, &mut seen, ".");
-    let parent = seen.split_whitespace().nth(1).unwrap().trim_end_matches('.');
+    let parent = &seen.split_whitespace().nth(1).unwrap().trim_end_matches('.').to_string();
     assert!(Command::new("kill").args(["-9", parent]).status().unwrap().success());
+    // It may answer for a moment after that.
+    until_ended(parent);
     running.writer().write("still here\n");
     until(&heard, &mut seen, "still here");
     // And nobody waits for a daemon that is gone.
@@ -376,9 +385,7 @@ fn a_daemon_whose_socket_was_taken_away_still_ends() {
     let id = seen.split_whitespace().nth(1).unwrap().trim_end_matches('.').to_string();
     std::fs::remove_file(place.socket()).unwrap();
     drop((running, daemon));
-    while Command::new("kill").args(["-0", &id]).stderr(Stdio::null()).status().unwrap().success() {
-        std::thread::yield_now();
-    }
+    until_ended(&id);
 }
 
 #[test]

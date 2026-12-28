@@ -19,7 +19,7 @@ Oriterm does not check for newer versions, contact a server about them, or updat
 - **Panes, tabs, and windows**: Tabs hold splits and floating panes, tab groups have a name and color, and one shortcut shows and hides a quick terminal from any program. Drag a tab or pane into another window or out into its own. [Docs](https://oriterm.com/features/multiplexer/)
 - **Background sessions**: Programs survive crashes and can keep running after a window closes; windows come back. Workspaces save by name, panes run on remote hosts over ssh, and tmux session windows show as tabs and splits. [Docs](https://oriterm.com/docs/daemon/)
 - **Keyboard and search**: A command palette lists every action. Search the scrollback, select and open links from the keyboard, and move from prompt to prompt. [Docs](https://oriterm.com/docs/keybindings/)
-- **Appearance and settings**: A settings screen shows a preview, color schemes can be imported from other terminals, and light and dark follow the desktop. Text supports ligatures, right-to-left and Indic scripts, and color emoji. [Docs](https://oriterm.com/docs/theming/)
+- **Appearance and settings**: A settings screen has a preview, and light and dark follow the desktop. Oriterm comes with over 700 color schemes, imports more from other terminals, and draws ligatures, right-to-left and Indic scripts, and color emoji. [Docs](https://oriterm.com/docs/theming/)
 - **Images and output**: Images use kitty, Sixel, and iTerm2 protocols. Programs, also over ssh, can show notifications, write to the clipboard, and start file transfers; clipboard reads and each transfer ask first, but notifications and writes do not. [Docs](https://oriterm.com/docs/images/)
 - **Plugins and automation**: Plugins are written in Lua, each with permissions you set. Every action can be run from a shell or by a client over the Model Context Protocol, which stays off until enabled. [Docs](https://oriterm.com/docs/plugins/)
 
@@ -35,7 +35,7 @@ The website documentation lists all settings, actions, shortcuts, and events.
 | Windows | Windows 11 in virtual machines, without a real GPU. |
 | macOS | Finished packages were tested on macOS 14 in virtual machines with an Intel processor, without a GPU. Development builds of 0.10.0 ran on a Mac with Apple's M4 processor and macOS 27.0.1. |
 
-On Windows, terminals get program output through a console. The system console drops what it does not know, so the installer includes a newer Microsoft console, used unless `shell.console` is set otherwise. Sixel images, `tmux -CC`, text in several sizes, and kitty's protocols for images, file transfers, dropping files onto a program, and the clipboard work with the newer console, not the system one. Either console works for images and file transfers using iTerm2's protocol.
+On Windows, the installer includes a newer Microsoft console, used by default with no setup. Oriterm needs it for images, `tmux -CC`, text in several sizes, and kitty's protocols for the clipboard, file transfers, and dropping files onto a program. If `shell.console` is set to the system console, kitty and Sixel images do not show; iTerm2 images show, but following text lands on them and lines get out of order. File transfers over iTerm2's protocol work with both consoles.
 
 ## Build
 
@@ -78,4 +78,4 @@ The `extensions` folder holds example plugins that are not part of Oriterm. Plug
 
 ## License
 
-Oriterm uses the MIT license. Three parts are by others: the IBM Plex Mono font in `assets/fonts` (SIL Open Font License); wgpu-core 31.0.1 by the gfx-rs developers in `libraries/wgpu-core` (MIT or Apache-2.0); and winit 0.30.13 by its contributors in `libraries/winit` (Apache-2.0). Each library has one change for Oriterm. Each package has `LICENSES.txt` beside the app with all bundled third-party licenses.
+Oriterm's source is under MIT. Four parts are by others. IBM Plex Mono in `assets/fonts` uses the SIL Open Font License. In `assets/themes`, `collection.json.gz` has over 700 color schemes under free licenses, and `credits.json` lists each license, origin, and author where stated. `libraries/wgpu-core` (31.0.1, gfx-rs developers; MIT or Apache-2.0) and `libraries/winit` (0.30.13, winit contributors; Apache-2.0) are each changed in one respect for Oriterm. Each package has `LICENSES.txt` beside the app with licenses for all built-in third-party work.

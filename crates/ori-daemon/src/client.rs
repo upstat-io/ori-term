@@ -1,7 +1,7 @@
 //! A window's side: finding the daemon or starting it, and shells that belong to it.
 
 use crate::system::{self, FETCHES, Line, Note, private};
-use crate::wire::{Ask, Listed, PROTOCOL, ShellId, Tell, With, pack, receive, send};
+use crate::wire::{Ask, Listed, PROTOCOL, Received, ShellId, Tell, With, pack, receive, send};
 use crate::{LONG_PATIENCE, PACE, PATIENCE, gate};
 #[cfg(unix)]
 use crate::view::{Bodies, Body};
@@ -50,6 +50,9 @@ pub fn is_late(why: &anyhow::Error) -> bool {
 pub struct Daemon(Arc<Link>);
 
 struct Link {
+    /// Tells the thread that reads that the line is shut.
+    #[cfg(target_os = "macos")]
+    shuts: Line,
     way: Arc<Speaks>,
     /// Answers come in the order of the questions, so one is asked at a time.
     answers: Mutex<Receiver<Answer>>,
@@ -337,14 +340,19 @@ impl Daemon {
         let bodies = Arc::new(Bodies::new(socket, quiet.clone()));
         #[cfg(unix)]
         let shares = bodies.clone();
+        #[cfg(target_os = "macos")]
+        let (shuts, shut) = Line::pair()?;
+        let reading = Comes { line: reading, #[cfg(target_os = "macos")] shut };
         thread::Builder::new().name("daemon".into()).stack_size(256 << 10).spawn(move || {
             listen(&reading, &told, &late, &hears, #[cfg(unix)] &shares);
             ends.store(true, Ordering::Release);
-            drop(told);
+            // A Mac does not always wake a daemon whose line is only shut. It ends once the line is
+            // closed, so none of it may be open here while its end is waited for.
+            drop((told, reading, late));
             // One that this process started leaves its number behind until it is asked for.
             child.map(|mut c| c.wait())
         })?;
-        Ok(Self(Arc::new(Link { way, answers: Mutex::new(answers), owed, quiet, unread: AtomicU64::new(0), wanted, gone, protocol, began, holds: AtomicBool::new(false), shares: AtomicBool::new(false), #[cfg(unix)] bodies })))
+        Ok(Self(Arc::new(Link { #[cfg(target_os = "macos")] shuts, way, answers: Mutex::new(answers), owed, quiet, unread: AtomicU64::new(0), wanted, gone, protocol, began, holds: AtomicBool::new(false), shares: AtomicBool::new(false), #[cfg(unix)] bodies })))
     }
 
     /// The same once it has answered the greeting.
@@ -563,6 +571,34 @@ impl Link {
 
     fn close(&self) {
         let _ = lock(&self.way.line).shutdown(Shutdown::Both);
+        #[cfg(target_os = "macos")]
+        let _ = std::io::Write::write(&mut &self.shuts, &[0]);
+    }
+}
+
+/// What the daemon says.
+struct Comes {
+    line: Line,
+    /// Something comes here once the line is shut on this side.
+    #[cfg(target_os = "macos")]
+    shut: Line,
+}
+
+impl Comes {
+    /// None once either side has left.
+    fn next(&self) -> Result<Option<Received<Tell>>> {
+        // A Mac does not always wake one who begins to read a line just as it is shut. What is
+        // written is never missed.
+        #[cfg(target_os = "macos")]
+        {
+            use rustix::event::{PollFd, PollFlags, poll};
+            let mut both = [PollFd::new(&self.line, PollFlags::IN), PollFd::new(&self.shut, PollFlags::IN)];
+            rustix::io::retry_on_intr(|| poll(&mut both, None))?;
+            if !both[1].revents().is_empty() {
+                return Ok(None);
+            }
+        }
+        receive(&self.line)
     }
 }
 
@@ -624,11 +660,11 @@ fn launch(mut command: Command) -> Result<Child> {
 
 /// Passes on what the daemon says until it is gone. Whoever waits for the end of a shell
 /// then hears that nobody will tell.
-fn listen(stream: &Line, told: &Sender<Answer>, late: &Returns, wanted: &Wanted, #[cfg(unix)] bodies: &Arc<Bodies>) {
+fn listen(from: &Comes, told: &Sender<Answer>, late: &Returns, wanted: &Wanted, #[cfg(unix)] bodies: &Arc<Bodies>) {
     let mut shells: HashMap<ShellId, Sender<u32>> = HashMap::new();
     // One may end while it is on its way here, and that is heard of first.
     let mut ended: HashMap<ShellId, u32> = HashMap::new();
-    while let Ok(Some(received)) = receive::<Tell>(stream) {
+    while let Ok(Some(received)) = from.next() {
         // One that is not known here answers nothing that was asked.
         let Ok(tell) = received.message else { continue };
         let code = match &tell {
@@ -755,7 +791,9 @@ impl Source for Shell {
     }
 
     fn hold(&self, lines: usize) {
-        self.link.hold(self.id, lines);
+        if self.takes_parts() && !self.body.hold(lines) {
+            self.link.hold(self.id, lines);
+        }
     }
 
     fn takes_parts(&self) -> bool {
@@ -919,11 +957,16 @@ mod tests {
         })
     }
 
+    /// Not by its real path, which can be longer, and that of a socket has to be short.
+    fn place() -> PathBuf {
+        let place = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join(".local/test");
+        std::fs::create_dir_all(&place).unwrap();
+        place
+    }
+
     #[test]
     fn what_each_older_version_left_is_reached_beside_that_of_the_others() {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/test");
-        std::fs::create_dir_all(&folder).unwrap();
-        let folder = folder.canonicalize().unwrap().join(format!("both-{}", std::process::id()));
+        let folder = place().join(format!("both-{}", std::process::id()));
         let older = Older::new(&Daemon::socket(&folder));
         // The first is looked at three times, the other twice, and a shell of it is taken then.
         let (three, four) = (old(&folder, 3, 7, "of 3", 3), old(&folder, 4, 8, "of 4", 2));
@@ -949,9 +992,7 @@ mod tests {
 
     #[test]
     fn an_older_daemon_is_let_go_once_its_last_shell_is_gone() {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/test");
-        std::fs::create_dir_all(&folder).unwrap();
-        let folder = folder.canonicalize().unwrap().join(format!("gone-{}", std::process::id()));
+        let folder = place().join(format!("gone-{}", std::process::id()));
         let older = Older::new(&Daemon::socket(&folder));
         let asked = old(&folder, 4, 8, "of 4", 1);
         // What a shell has of its daemon.
@@ -971,10 +1012,7 @@ mod tests {
 
     #[test]
     fn a_daemon_of_the_version_before_is_spoken_to_in_its_own_words() {
-        // The path of a socket has to be short.
-        let place = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/test");
-        std::fs::create_dir_all(&place).unwrap();
-        let folder = place.canonicalize().unwrap().join(format!("old-{}", std::process::id()));
+        let folder = place().join(format!("old-{}", std::process::id()));
         let own = Daemon::socket(&folder);
         let older = Older::new(&own);
         assert!(older.all().is_empty());
@@ -1033,6 +1071,124 @@ mod tests {
             thread::yield_now();
         }
         assert!(link.is_gone());
+    }
+
+    /// A Mac does not always wake a daemon that begins to read just as the line is shut, but does so
+    /// once it is closed. One that is waited for with the line still open would never end.
+    #[test]
+    fn a_daemon_that_was_started_here_is_waited_for_with_its_line_closed() {
+        use std::os::unix::fs::MetadataExt;
+        let (here, there) = Line::pair().unwrap();
+        let known = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        let line = known(&Path::new("/dev/fd").join(std::os::fd::AsRawFd::as_raw_fd(&here).to_string())).unwrap();
+        let open = || std::fs::read_dir("/dev/fd").unwrap().flatten().filter(|f| known(&f.path()) == Some(line)).count();
+        assert_eq!(open(), 1);
+        // It lives for as long as the test wants.
+        let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+        let lives = child.stdin.take().unwrap();
+        let daemon = Daemon::over(Path::new("nobody listens here"), here, Some(child), PROTOCOL).unwrap();
+        drop(daemon);
+        // A bound on a broken test, not a wait.
+        let until = Instant::now() + Duration::from_secs(60);
+        while open() > 0 {
+            assert!(Instant::now() < until, "the line is still open {} times", open());
+            thread::yield_now();
+        }
+        drop((lives, there));
+    }
+
+    /// As if the thread that reads was not woken by the line.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_line_that_is_shut_here_is_read_no_more_though_it_wakes_nobody() {
+        let (here, _there) = Line::pair().unwrap();
+        let daemon = Daemon::over(Path::new("nobody listens here"), here, None, PROTOCOL).unwrap();
+        std::io::Write::write_all(&mut &daemon.0.shuts, &[0]).unwrap();
+        // A bound on a broken test, not a wait.
+        let until = Instant::now() + Duration::from_secs(60);
+        while !daemon.0.gone.load(Ordering::Acquire) {
+            assert!(Instant::now() < until, "it is still read");
+            thread::yield_now();
+        }
+    }
+
+    struct Quiet;
+
+    impl Sink for Quiet {
+        fn output(&mut self, _: &[u8]) {}
+        fn exited(&mut self, _: u32) {}
+        fn state(&mut self) -> Option<Vec<u8>> {
+            Some(Vec::new())
+        }
+    }
+
+    /// What is said on another line than the leaving may be read after it, and would then count as
+    /// the word of whoever still shows the shell.
+    #[test]
+    fn how_much_is_held_is_said_on_the_line_on_which_a_shell_is_left() {
+        let folder = place().join(format!("hold-{}", std::process::id()));
+        let socket = Daemon::socket(&folder);
+        private(&socket).unwrap();
+        // The test is the daemon.
+        let listener = UnixListener::bind(&socket).unwrap();
+        // A bound on a broken test, not a wait: all that is waited for is said. A Mac takes none for a
+        // line that the other side has closed, so each has it from its beginning.
+        let bound = |line: &Line| line.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let hear = |line: &Line| receive::<Ask>(line).expect("nothing was said on this line").unwrap().message.unwrap();
+        let joins = || {
+            let (line, _) = listener.accept().unwrap();
+            bound(&line);
+            assert!(matches!(hear(&line), Ask::Hello { beside: Some(1), .. }));
+            send(&line, &Tell::Hello { protocol: PROTOCOL, version: "new".into(), line: Some(2), clears: true, shares: true, holds: true }, With::default()).unwrap();
+            line
+        };
+        let shell = ShellId(7);
+        let size = Size { rows: 24, columns: 80, width: 640, height: 384 };
+        let holds = |lines| Ask::Hold { shell, lines };
+        for given in [true, false] {
+            let (here, first) = Line::pair().unwrap();
+            bound(&first);
+            let daemon = Daemon::over(&socket, here, None, PROTOCOL).unwrap();
+            daemon.0.holds.store(true, Ordering::Relaxed);
+            daemon.0.bodies.window(Some(1), true);
+            let (program, terminal) = ori_pty::Program::start(&Spec { command: vec!["/bin/cat".into()], ..Spec::default() }, size, None).unwrap();
+            let note = || Note::from(std::os::fd::OwnedFd::from(File::open("/dev/null").unwrap()));
+            let (again, (_ends, code)) = (terminal.copy().unwrap(), channel());
+            let shown = daemon.shell(shell, program.pid(), size, Some((terminal, note())), Some(code), |_| Box::new(Quiet)).unwrap();
+            shown.hold(1);
+            assert_eq!(hear(&first), holds(1));
+
+            send(&first, &Tell::Share { shell }, With::default()).unwrap();
+            let line = joins();
+            assert!(matches!(hear(&line), Ask::Give { .. }));
+            // It is neither alone nor beside others now.
+            shown.hold(2);
+            if given {
+                send(&line, &Tell::Joined { shell, pid: None }, With::default()).unwrap();
+                assert_eq!(hear(&line), holds(2));
+                shown.hold(3);
+                assert_eq!(hear(&line), holds(3));
+                // It is alone again, and leaves on this line still.
+                send(&line, &Tell::Alone { shell }, With { rest: &[], handed: Some(&(again, note())) }).unwrap();
+                assert_eq!(hear(&line), Ask::Got { shell });
+                send(&line, &Tell::Yours, With::default()).unwrap();
+                shown.hold(4);
+                assert_eq!(hear(&line), holds(4));
+                let leaves = thread::spawn(move || hear(&line));
+                assert!(shown.leave(&mut Vec::new));
+                assert_eq!(leaves.join().unwrap(), Ask::Leave { shell });
+            } else {
+                send(&line, &Tell::Refused { why: "no".into() }, With::default()).unwrap();
+                let line = joins();
+                assert_eq!((hear(&line), hear(&line)), (holds(2), Ask::Keeps { shell }));
+                drop(shown);
+                assert_eq!(hear(&first), Ask::End { shell });
+            }
+            drop(daemon);
+            assert!(receive::<Ask>(&first).unwrap().is_none(), "something was said on the line of the window");
+            drop(program);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

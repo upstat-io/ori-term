@@ -1,4 +1,4 @@
-//! Shells at the other end of a line, which here is a pair of sockets.
+//! Shells at the other end of a line, which here is made of pipes, as that of ssh is.
 #![cfg(unix)]
 
 mod ends;
@@ -6,10 +6,11 @@ mod ends;
 use ori_daemon::Daemon;
 use ori_daemon::far::{Far, Said, relay};
 use ori_pty::{Host, Sink, Size, Source, Spec, State, Writer};
-use std::net::Shutdown;
+use std::io::{Read, Write, pipe};
 use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -47,14 +48,40 @@ impl Machine {
     }
 
     /// A line to it, what is said of the line, and what cuts it.
-    fn join(&self) -> (Far, Receiver<Said>, UnixStream) {
-        let (here, there) = UnixStream::pair().unwrap();
+    fn join(&self) -> (Far, Receiver<Said>, Between) {
+        let (between, (hears, asks), (orders, news)) = Between::begin();
         let daemon = self.daemon();
-        std::thread::spawn(move || relay(&daemon, there.try_clone().unwrap(), there));
+        std::thread::spawn(move || relay(&daemon, orders, news));
         let (tell, said) = channel();
-        let far = Far::on(here.try_clone().unwrap(), move |s| drop(tell.send(s))).unwrap();
+        let far = Far::over(hears, asks, move |s| drop(tell.send(s))).unwrap();
         assert_eq!(said.recv_timeout(LIMIT).unwrap(), Said::Hello(env!("CARGO_PKG_VERSION").into()));
-        (far, said, here)
+        (far, said, between)
+    }
+}
+
+/// What passes on all that is said, each way, as ssh does. It ends with the line.
+struct Between([Child; 2]);
+
+/// What one side hears, and where it speaks.
+type Side = (ChildStdout, ChildStdin);
+
+impl Between {
+    /// With the side of whoever shows the shells, and that of the relay.
+    fn begin() -> (Self, Side, Side) {
+        // A Mac hands a pipe on to whatever starts just as it is made, which would keep it open.
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap();
+        let mut both = [(); 2].map(|()| Command::new("/bin/cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+        let [(to_relay, at_relay), (to_far, at_far)] = both.each_mut().map(|one| (one.stdin.take().unwrap(), one.stdout.take().unwrap()));
+        (Self(both), (at_far, to_relay), (at_relay, to_far))
+    }
+
+    /// As if ssh died: the system closes all that it had open.
+    fn cut(self) {
+        for mut one in self.0 {
+            one.kill().unwrap();
+            one.wait().unwrap();
+        }
     }
 }
 
@@ -180,7 +207,7 @@ fn a_cut_line_loses_nothing_and_what_ran_can_be_taken_up() {
     let (far, said, line) = machine.join();
     let (one, heard) = start(&far, "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo n$i; done; echo end; read a; echo $a; exec cat");
     until(&heard, "n20\r\n");
-    line.shutdown(Shutdown::Both).unwrap();
+    line.cut();
     while !matches!(heard.recv_timeout(LIMIT).unwrap(), Got::Lost) {}
     assert_eq!(said.recv_timeout(LIMIT).unwrap(), Said::Gone);
     assert!(!one.leave(&mut Vec::new), "nobody hears that any more");
@@ -252,7 +279,13 @@ fn what_was_left_over_a_line_is_found_over_another_with_its_windows() {
     let (one, heard) = start(&far, "echo here; read x");
     until(&heard, "here");
     far.keep("as it was");
-    let number = one.number().unwrap();
+    // What it prints can come before its number.
+    let number = loop {
+        if let Some(number) = one.number() {
+            break number;
+        }
+        std::thread::yield_now();
+    };
     assert!(one.leave(&mut Vec::new));
     far.set_down("set down", &[number]);
     let (other, said, _) = machine.join();
@@ -298,16 +331,14 @@ fn one_that_floods_and_is_not_read_holds_up_nobody_and_can_be_ended() {
 
 #[test]
 fn an_end_that_speaks_something_else_is_named() {
-    let (here, there) = UnixStream::pair().unwrap();
+    let ((_asked, asks), (hears, mut other)) = (pipe().unwrap(), pipe().unwrap());
     let (tell, said) = channel();
     // More than some systems hold for a line, so somebody has to read meanwhile.
-    let other = there.try_clone().unwrap();
-    let writes = std::thread::spawn(move || drop(std::io::Write::write_all(&mut &other, &b"This account is not available.\n".repeat(3000))));
-    let _far = Far::on(here, move |s| drop(tell.send(s))).unwrap();
+    let writes = std::thread::spawn(move || drop(other.write_all(&b"This account is not available.\n".repeat(3000))));
+    let _far = Far::over(hears, asks, move |s| drop(tell.send(s))).unwrap();
     assert!(matches!(said.recv_timeout(LIMIT).unwrap(), Said::Strange(_)));
     assert_eq!(said.recv_timeout(LIMIT).unwrap(), Said::Gone);
     // Nobody reads the rest, and it ends with the line.
-    there.shutdown(std::net::Shutdown::Both).unwrap();
     writes.join().unwrap();
 }
 
@@ -319,11 +350,11 @@ fn words(shell: u64, words: &str) -> Vec<u8> {
 
 #[test]
 fn a_version_that_speaks_another_language_is_named_before_anything_of_it_is_misread() {
-    let (here, there) = UnixStream::pair().unwrap();
+    let ((_asked, asks), (hears, mut other)) = (pipe().unwrap(), pipe().unwrap());
     let all = [b"\0ori-term shells\n".to_vec(), words(0, r#"{"hello":{"language":9,"version":"7.0"}}"#), words(1, r#"{"now":"something else"}"#)].concat();
-    std::io::Write::write_all(&mut &there, &all).unwrap();
+    other.write_all(&all).unwrap();
     let (tell, said) = channel();
-    let _far = Far::on(here, move |s| drop(tell.send(s))).unwrap();
+    let _far = Far::over(hears, asks, move |s| drop(tell.send(s))).unwrap();
     let said: Vec<_> = said.iter().take_while(|s| *s != Said::Gone).collect();
     let [Said::Unlike(why)] = said.as_slice() else { panic!("{said:?}") };
     assert!(why.contains("7.0 on the remote host") && why.contains(env!("CARGO_PKG_VERSION")), "{why}");
@@ -333,7 +364,7 @@ fn a_version_that_speaks_another_language_is_named_before_anything_of_it_is_misr
 #[cfg(target_os = "linux")]
 #[test]
 fn a_folder_that_is_no_text_is_told_to_who_can_read_it_and_left_out_for_an_older_version() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader};
     let machine = Machine::new("odd");
     let odd = machine.folder.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"f\xfcr"));
     std::fs::create_dir(&odd).unwrap();
@@ -351,12 +382,12 @@ fn a_folder_that_is_no_text_is_told_to_who_can_read_it_and_left_out_for_an_older
     until(&beside, "f 374   r");
 
     // The same as 0.8.0 greets and asks, which says nothing of folders.
-    let (here, there) = UnixStream::pair().unwrap();
+    let ((orders, mut to), (from, news)) = (pipe().unwrap(), pipe().unwrap());
     let daemon = machine.daemon();
-    let relaying = std::thread::spawn(move || relay(&daemon, there.try_clone().unwrap(), there));
+    let relaying = std::thread::spawn(move || relay(&daemon, orders, news));
     let start = format!(r#"{{"start":{{"spec":{{"command":["/bin/sh","-c",{script:?}],"directory":null,"environment":{{}}}},"size":{{"rows":24,"columns":80,"width":640,"height":384}}}}}}"#);
-    (&here).write_all(&[words(0, r#"{"hello":{"language":1,"version":"0.8.0"}}"#), words(1, &start)].concat()).unwrap();
-    let mut from = BufReader::new(&here);
+    to.write_all(&[words(0, r#"{"hello":{"language":1,"version":"0.8.0"}}"#), words(1, &start)].concat()).unwrap();
+    let mut from = BufReader::new(from);
     from.skip_until(b'\n').unwrap();
     let mut told = Vec::new();
     while told.len() < 2 {
@@ -366,13 +397,13 @@ fn a_folder_that_is_no_text_is_told_to_who_can_read_it_and_left_out_for_an_older
         from.read_exact(&mut body).unwrap();
         if head[0] == b's' && body[4..].starts_with(br#"{"now""#) {
             told.push(String::from_utf8(body.split_off(4)).unwrap());
-            (&here).write_all(&[&b"b"[..], &1_u64.to_le_bytes(), &1_u32.to_le_bytes(), b"\n"].concat()).unwrap();
+            to.write_all(&[&b"b"[..], &1_u64.to_le_bytes(), &1_u32.to_le_bytes(), b"\n"].concat()).unwrap();
         }
     }
     assert!(told[0].contains(r#""directory":null"#), "{told:?}");
     assert!(told[1].contains(&format!(r#""directory":"{}""#, machine.real().display())), "{told:?}");
-    (&here).write_all(&words(1, r#""end""#)).unwrap();
-    here.shutdown(Shutdown::Write).unwrap();
+    to.write_all(&words(1, r#""end""#)).unwrap();
+    drop(to);
     relaying.join().unwrap().unwrap();
 }
 
@@ -391,9 +422,9 @@ impl Sink for Holding {
 
 #[test]
 fn a_machine_that_sends_more_than_it_may_is_cut_off() {
-    let (here, there) = UnixStream::pair().unwrap();
+    let ((_asked, asks), (hears, mut other)) = (pipe().unwrap(), pipe().unwrap());
     let (tell, said) = channel();
-    let far = Far::on(here, move |s| drop(tell.send(s))).unwrap();
+    let far = Far::over(hears, asks, move |s| drop(tell.send(s))).unwrap();
     let (go_on, held) = channel();
     let (sender, heard) = channel();
     let _shell = far.start(&shell("true"), SIZE, Box::new(|_| Box::new(Holding(held, Forward(sender))))).unwrap();
@@ -402,7 +433,7 @@ fn a_machine_that_sends_more_than_it_may_is_cut_off() {
     piece.extend((64_u32 << 10).to_le_bytes());
     piece.resize(piece.len() + (64 << 10), b'x');
     let flood = [b"\0ori-term shells\n".to_vec(), piece.repeat(20)].concat();
-    let flooding = std::thread::spawn(move || std::io::Write::write_all(&mut &there, &flood));
+    let flooding = std::thread::spawn(move || other.write_all(&flood));
     assert!(matches!(said.recv_timeout(LIMIT).unwrap(), Said::Strange(why) if why.contains("more than")));
     assert_eq!(said.recv_timeout(LIMIT).unwrap(), Said::Gone);
     drop(go_on);
@@ -456,7 +487,7 @@ fn what_was_cleared_here_is_not_there_when_it_is_taken_up() {
         one.writer().write("new\n");
         until(&heard, "new\r\nnew");
         if cut {
-            line.shutdown(Shutdown::Both).unwrap();
+            line.cut();
         } else {
             assert!(one.leave(&mut Vec::new));
         }
@@ -469,19 +500,18 @@ fn what_was_cleared_here_is_not_there_when_it_is_taken_up() {
 
 #[test]
 fn an_older_end_is_not_told_to_clear_and_keeps_its_line() {
-    use std::io::{Read, Write};
-    let (here, there) = UnixStream::pair().unwrap();
+    let ((mut asked, asks), (hears, mut other)) = (pipe().unwrap(), pipe().unwrap());
     // The same as 0.9.1 greets, which ends the line at an order that it does not know.
-    (&there).write_all(&[b"\0ori-term shells\n".to_vec(), words(0, r#"{"hello":{"language":1,"version":"0.9.1"}}"#)].concat()).unwrap();
+    other.write_all(&[b"\0ori-term shells\n".to_vec(), words(0, r#"{"hello":{"language":1,"version":"0.9.1"}}"#)].concat()).unwrap();
     let (tell, said) = channel();
-    let far = Far::on(here, move |s| drop(tell.send(s))).unwrap();
+    let far = Far::over(hears, asks, move |s| drop(tell.send(s))).unwrap();
     assert_eq!(said.recv_timeout(LIMIT).unwrap(), Said::Hello("0.9.1".into()));
     let (one, _heard) = start(&far, "cat");
     assert!(!one.clear(true));
     assert!(one.leave(&mut Vec::new));
     drop(far);
     let mut told = Vec::new();
-    (&there).read_to_end(&mut told).unwrap();
+    asked.read_to_end(&mut told).unwrap();
     let told = String::from_utf8_lossy(&told);
     assert!(told.contains("start") && told.contains("leave") && !told.contains("clear"), "{told:?}");
 }

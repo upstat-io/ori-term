@@ -1,11 +1,16 @@
 //! Colours from a theme file, ours or that of another terminal.
 
+use flate2::read::GzDecoder;
 use ori_render::quad::{Rgba, opaque};
-use ori_theme::{Format, READABLE, Scheme};
+use ori_theme::{Format, READABLE, Scheme, Shade};
 use ori_vt::palette::{Palette, Rgb, Slot, Style, legible};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Those that come with the app, the usual one first.
+/// Schemes that others made and that come with the app: one on a line, in our format and by name.
+const COLLECTION: &[u8] = include_bytes!("../../../assets/themes/collection.json.gz");
+
+/// Those of our own, the usual one first.
 const BUILT_IN: [(&str, &str); 2] = [(BUILT_IN_NAME, include_str!("../../../assets/themes/brutal.json")), ("Brutal Light", include_str!("../../../assets/themes/brutal-light.json"))];
 
 /// The name in the settings of the one that counts without any.
@@ -219,6 +224,46 @@ pub fn built_in_names() -> impl Iterator<Item = &'static str> {
     BUILT_IN.iter().map(|(name, _)| *name)
 }
 
+/// What stands beside a scheme's name in a list.
+pub fn shade_title(shade: Shade) -> &'static str {
+    if shade == Shade::Light { "Light" } else { "Dark" }
+}
+
+/// The text of `COLLECTION`, which is unpacked for each use and not kept.
+fn collection() -> String {
+    let mut text = String::new();
+    GzDecoder::new(COLLECTION).read_to_string(&mut text).expect("a test unpacks it");
+    text
+}
+
+/// The name in a line of it and the shade, which come first and in this order.
+fn heading(line: &str) -> (String, Shade) {
+    let line = line.strip_prefix("{\"name\":").unwrap_or_default();
+    let mut words = serde_json::Deserializer::from_str(line).into_iter::<String>();
+    let name = words.next().and_then(Result::ok).unwrap_or_default();
+    let light = line[words.byte_offset()..].starts_with(",\"variant\":\"light\"");
+    (name, if light { Shade::Light } else { Shade::Dark })
+}
+
+fn scheme_of(line: &str) -> Option<Scheme> {
+    Some(ori_theme::import_as(Format::OriTerm, None, line.as_bytes()).ok()?.swap_remove(0))
+}
+
+/// The schemes of others that come with the app, by name, with their shades. A file of the
+/// person's with such a name counts before it.
+pub fn shipped_names() -> Vec<(String, Shade)> {
+    collection().lines().map(heading).collect()
+}
+
+/// The same with all of their colors.
+pub fn shipped() -> Vec<Scheme> {
+    collection().lines().filter_map(scheme_of).collect()
+}
+
+fn shipped_as(name: &str) -> Option<Scheme> {
+    collection().lines().find(|line| heading(line).0.eq_ignore_ascii_case(name)).and_then(scheme_of)
+}
+
 /// The one of these that is the light half of a theme: `Paper Light` for `Paper` and for
 /// `Paper Dark`.
 pub fn light_half<'a>(name: &str, all: &'a [String]) -> Option<&'a String> {
@@ -261,9 +306,25 @@ pub fn read(path: &Path, format: Option<Format>) -> Result<Vec<Scheme>, Unread> 
     read.map_err(|e| Unread { broken: matches!(e, ori_theme::Error::Broken { .. }), ..told(&e) })
 }
 
+/// Whether the first scheme in a file is light. Our own format says so in a word, and the colors of
+/// hundreds of files are not looked at for it.
+pub fn shade_of(path: &Path) -> Option<Shade> {
+    #[derive(serde::Deserialize)]
+    struct Told {
+        variant: String,
+    }
+    let ours = path.extension().is_some_and(|e| e == "json") && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= ori_theme::MOST_BYTES as u64);
+    let told = ours.then(|| serde_json::from_slice::<Told>(&std::fs::read(path).ok()?).ok()).flatten();
+    match told.as_ref().map(|t| t.variant.as_str()) {
+        Some("light") => Some(Shade::Light),
+        Some("dark") => Some(Shade::Dark),
+        _ => Some(read(path, None).ok()?[0].shade),
+    }
+}
+
 /// The scheme of a name: ours, the first in the file at that path, or in one in the
-/// directory whose name without its ending is the same but for its case. With the file
-/// it came from.
+/// directory whose name without its ending is the same but for its case, or else one that comes
+/// with the app. With the file it came from.
 pub fn find(name: &str, path: &Path, directory: &Path) -> Result<(Scheme, Option<PathBuf>), String> {
     if let Some(scheme) = built_in(name) {
         return Ok((scheme, None));
@@ -277,7 +338,11 @@ pub fn find(name: &str, path: &Path, directory: &Path) -> Result<(Scheme, Option
     } else {
         // The first by name, so that it is always the same one.
         let files = std::fs::read_dir(directory).into_iter().flatten().flatten().map(|e| e.path());
-        files.filter(same).min().ok_or_else(|| format!("Color scheme \"{name}\" was not found in the folder \"{}\". Check the name or add it there.", directory.display()))?
+        let Some(file) = files.filter(same).min() else {
+            let shipped = shipped_as(name).map(|scheme| (scheme, None));
+            return shipped.ok_or_else(|| format!("Color scheme \"{name}\" was not found in the folder \"{}\". Check the name or add it there.", directory.display()));
+        };
+        file
     };
     let mut all = read(&source, None)?;
     Ok((all.swap_remove(0), Some(source)))
@@ -339,6 +404,42 @@ mod tests {
             for (what, text, ground) in printed.chain(chrome).chain([("selected".into(), s.foreground, s.selection_background)]) {
                 let contrast = ori_theme::color::contrast(text, ground);
                 assert!(contrast >= 4.5, "{name}, {what}: {contrast:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_scheme_that_comes_along_is_whole_and_has_a_name_of_its_own() {
+        let (names, all) = (shipped_names(), shipped());
+        assert!(names.len() > 500 && names.len() == all.len());
+        let lower: Vec<String> = names.iter().map(|n| n.0.to_lowercase()).collect();
+        assert!(lower.is_sorted());
+        let one: std::collections::HashSet<&String> = lower.iter().collect();
+        assert_eq!(one.len(), names.len(), "two have the same name");
+        for ((name, shade), scheme) in names.iter().zip(&all) {
+            assert_eq!((name, *shade, &scheme.notes), (&scheme.name, scheme.shade, &vec![]), "{name}");
+            assert!(!is_built_in(name) && !name.is_empty() && name.trim() == name && !name.contains(['/', '\\']), "{name}");
+            let light = ori_theme::color::luminance(scheme.background) > ori_theme::color::luminance(scheme.foreground);
+            assert_eq!(light, *shade == Shade::Light, "{name}");
+            assert_eq!(Theme::from(scheme).color(Slot::Style(Style::Bold)), None, "{name}");
+        }
+        for known in ["Dracula", "Nord", "Gruvbox Dark", "Solarized Dark", "Solarized Light", "TokyoNight", "Catppuccin Mocha", "Rose Pine", "One Half Light"] {
+            assert!(names.iter().any(|n| n.0 == known), "{known}");
+        }
+    }
+
+    /// What their makers chose stays as it is, so only what nobody could read is refused. The
+    /// person can have more by the setting for the least contrast.
+    #[test]
+    fn text_can_be_read_on_every_scheme_that_comes_along() {
+        for scheme in shipped() {
+            let contrast = |ground| ori_theme::color::contrast(scheme.foreground, ground);
+            assert!(contrast(scheme.background) >= 2.6, "{}: {:.2}", scheme.name, contrast(scheme.background));
+            let c = Theme::from(&scheme).chrome;
+            for ink in [c.text, c.text_muted, c.text_bright, c.accent, c.danger] {
+                for ground in [c.base, c.surface, c.hover] {
+                    assert!(ori_theme::color::contrast(rgb(ink), rgb(ground)) >= READABLE - 0.01, "{}: {ink:?} on {ground:?}", scheme.name);
+                }
             }
         }
     }

@@ -179,7 +179,7 @@ impl App {
             let alone = waits.filter(|_| drafted.is_none()).and_then(|c| c.value.as_ref());
             let value = alone.unwrap_or_else(|| store.file.get(setting, profile)).clone();
             let offers = match setting.id.as_str() {
-                "colors.scheme" | "colors.light_scheme" => store.schemes().iter().map(|n| item(n, "Color scheme", json!(n))).collect(),
+                "colors.scheme" | "colors.light_scheme" => store.schemes_with_shades().iter().map(|(n, shade)| item(n, shade.map_or("Color scheme", crate::theme::shade_title), json!(n))).collect(),
                 "text.family" | "text.bold_family" | "text.italic_family" => fonts(Font::Mono),
                 "window.interface_font" => fonts(Font::Interface),
                 "app.profile" => std::iter::once(item("None", "Uses Global settings", json!(""))).chain(store.profiles().map(|p| item(p, "Profile", json!(p)))).collect(),

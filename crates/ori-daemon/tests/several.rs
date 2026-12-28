@@ -711,13 +711,21 @@ fn clear((shell, pane): &Shell) {
 
 const OLD: &str = "echo old; exec cat";
 
+/// Its end may come by itself, and until then the cursor stands in that line, which is kept when a
+/// screen is cleared.
+fn until_old(pane: &Pane) {
+    pane.until("the whole line", |s| s.bytes.ends_with(b"old\r\n").then_some(()));
+}
+
 /// What is there for the next once every window is gone.
 fn found(place: &Place) -> String {
     let daemon = place.connect();
+    let begun = std::time::Instant::now();
     let left = loop {
         if let Some(left) = daemon.left().first() {
             break *left;
         }
+        assert!(begun.elapsed() < LIMIT, "no shell was left");
         std::thread::yield_now();
     };
     let pane = Arc::new(Pane::default());
@@ -732,7 +740,7 @@ fn what_the_only_window_cleared_is_gone_however_it_goes() {
         let place = Place::new(if dies { "onedies" } else { "oneleaves" });
         let one = place.connect();
         let of = start(&one, OLD);
-        of.1.until_text("old");
+        until_old(&of.1);
         clear(&of);
         of.0.writer().write("new\n");
         of.1.until_text("new\nnew");
@@ -752,7 +760,7 @@ fn what_one_of_several_cleared_is_gone_once_all_have_died() {
     let place = Place::new("cleared");
     let (one, two) = (place.connect(), place.connect());
     let of = start(&one, OLD);
-    of.1.until_text("old");
+    until_old(&of.1);
     let (beside, other) = join_as(&two, &*of.0, SIZE, true, Pane::default());
     assert!(!beside.clear(true), "one that only watches clears nothing for others");
     clear(&of);
@@ -773,7 +781,7 @@ fn what_one_of_several_cleared_does_not_come_back_from_the_other() {
     let place = Place::new("other");
     let (one, two) = (place.connect(), place.connect());
     let of = start(&one, OLD);
-    of.1.until_text("old");
+    until_old(&of.1);
     let (beside, other) = join(&two, &*of.0);
     clear(&of);
     of.0.writer().write("new\n");
@@ -789,7 +797,7 @@ fn what_is_cleared_while_it_comes_to_be_shared_is_gone_as_well() {
     let place = Place::new("giving");
     let (one, two) = (place.connect(), place.connect());
     let of = start_as(&one, OLD, Pane { stops: Some(At::Given), ..Pane::default() });
-    of.1.until_text("old");
+    until_old(&of.1);
     let number = of.0.number().unwrap();
     std::thread::scope(|scope| {
         let joins = scope.spawn(|| {
@@ -817,7 +825,7 @@ fn what_is_cleared_while_it_goes_back_to_one_is_gone_if_that_one_dies() {
     let place = Place::new("handing");
     let (one, two) = (place.connect(), place.connect());
     let of = start_as(&one, OLD, Pane { stops: Some(At::Resized), ..Pane::default() });
-    of.1.until_text("old");
+    until_old(&of.1);
     let (beside, other) = join_as(&two, &*of.0, SMALL, false, Pane::default());
     // The small size is the first that stops it, and then it has the terminal to come.
     beside.writer().write("new\n");
@@ -842,10 +850,12 @@ fn one_window_shows_the_same_shell_twice() {
     for turn in 0..3 {
         let (second, other) = join(&one, &*first);
         other.until_text("old");
-        second.writer().write(format!("b{turn}\n"));
-        first.writer().write(format!("a{turn}\n"));
-        for p in [&pane, &other] {
-            p.until("both, once each", |s| [format!("a{turn}"), format!("b{turn}")].iter().all(|w| text(s).matches(w.as_str()).count() == 2).then_some(()));
+        // One after the other, as the echo of a line can come in the middle of what a program prints.
+        for (writer, typed) in [(second.writer(), format!("b{turn}")), (first.writer(), format!("a{turn}"))] {
+            writer.write(format!("{typed}\n"));
+            for p in [&pane, &other] {
+                p.until("it in both, once each", |s| (text(s).matches(&typed).count() == 2).then_some(()));
+            }
         }
         // Exactly one answers.
         let answers = [&pane, &other].map(|p| p.seen.lock().unwrap().answers);
@@ -858,6 +868,9 @@ fn one_window_shows_the_same_shell_twice() {
     // The first goes, and the second has it alone.
     let (second, other) = join(&one, &*first);
     drop(first);
+    // It is closed on a line of its own. If that were read only after the others have died, it would
+    // be the last that goes, and take the shell with it.
+    other.until("that it answers now", |s| (s.answers != Some(false)).then_some(()));
     second.writer().write("alone\n");
     other.until_text("alone\nalone");
     // The app dies with both open.

@@ -104,9 +104,80 @@ pub fn on(first: Option<u32>, foreground: u32, question: &Question) -> Option<St
 /// The same with what it was told.
 #[cfg(unix)]
 pub fn with_arguments(first: Option<u32>, foreground: u32, _: &Question) -> Option<Running> {
-    let mut arguments = arguments(foreground)?;
-    let program = (!arguments.is_empty()).then(|| arguments.remove(0))?;
-    Some(Running { name: at_work(&program, &arguments, first == Some(foreground))?, arguments: Some(arguments) })
+    if let Some((program, arguments)) = told(foreground) {
+        return Some(Running { name: at_work(&program, &arguments, first == Some(foreground))?, arguments: Some(arguments) });
+    }
+    // Nobody may be ended because the system does not say what it does. A Mac refuses that for a
+    // program of another user, as sudo is, and for any that is just being started. A shell that
+    // waits at its prompt is neither.
+    if let Some(name) = name(foreground) {
+        return Some(Running { name: stem(&name).into(), arguments: None });
+    }
+    // The first of a pipe has ended, and the others go by its number.
+    let last = group(foreground).into_iter().max()?;
+    Some(Running { name: stem(&name(last)?).into(), arguments: told(last).map(|(_, arguments)| arguments) })
+}
+
+/// The program that a process was started as, and its arguments, if the system says them.
+#[cfg(unix)]
+fn told(pid: u32) -> Option<(String, Vec<String>)> {
+    let mut all = arguments(pid)?;
+    (all.first().is_some_and(|program| !program.is_empty())).then(|| (all.remove(0), all))
+}
+
+/// The state of a process and all that follows it, and its name, which may have anything in it.
+#[cfg(target_os = "linux")]
+fn state(pid: u32) -> Option<(Vec<String>, String)> {
+    let line = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let (from, to) = (line.iter().position(|b| *b == b'(')?, line.iter().rposition(|b| *b == b')')?);
+    let after = String::from_utf8_lossy(&line[to + 1..]).split_whitespace().map(String::from).collect();
+    Some((after, String::from_utf8_lossy(line.get(from + 1..to)?).into_owned()))
+}
+
+/// The name of a process, if it has not ended.
+#[cfg(target_os = "linux")]
+fn name(pid: u32) -> Option<String> {
+    let (after, name) = state(pid)?;
+    (!matches!(after.first()?.as_str(), "Z" | "X")).then_some(name)
+}
+
+/// The processes of a group that have not ended.
+#[cfg(target_os = "linux")]
+fn group(id: u32) -> Vec<u32> {
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok());
+    let is_in = |pid: &u32| state(*pid).is_some_and(|(after, _)| after.get(2).is_some_and(|g| *g == id.to_string()));
+    all.filter(is_in).filter(|pid| name(*pid).is_some()).collect()
+}
+
+/// The same from the short description, which a Mac gives for programs of others too.
+#[cfg(target_os = "macos")]
+fn name(pid: u32) -> Option<String> {
+    // SAFETY: plain numbers and bytes, for which zeros are valid.
+    let mut all: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = size_of_val(&all) as i32;
+    // SAFETY: the system writes at most `size` bytes, and says how many it did.
+    let wrote = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDT_SHORTBSDINFO, 0, (&raw mut all).cast(), size) };
+    let name: Vec<u8> = all.pbsi_comm.iter().map(|c| *c as u8).take_while(|b| *b != 0).collect();
+    (wrote == size && all.pbsi_status != libc::SZOMB).then(|| String::from_utf8_lossy(&name).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn group(id: u32) -> Vec<u32> {
+    let mut all = vec![0_i32; 1024];
+    // SAFETY: the system writes at most as many bytes as are said.
+    let count = unsafe { libc::proc_listpgrppids(id as i32, all.as_mut_ptr().cast(), size_of_val(&all[..]) as i32) };
+    all.truncate(usize::try_from(count).unwrap_or(0));
+    all.into_iter().filter_map(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0 && name(*pid).is_some()).collect()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn name(_: u32) -> Option<String> {
+    None
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn group(_: u32) -> Vec<u32> {
+    Vec::new()
 }
 
 #[cfg(target_os = "linux")]
@@ -196,15 +267,60 @@ struct Asks<'a> {
     arguments: &'a dyn Fn(u32) -> Option<Vec<String>>,
     /// Which console it is on.
     console: &'a dyn Fn(u32) -> Option<usize>,
+    began: Began<'a>,
+    /// Whether it is known to have ended.
+    has_ended: &'a dyn Fn(u32) -> bool,
+}
+
+/// When a process began, if it says that.
+#[cfg(any(windows, test))]
+type Began<'a> = &'a dyn Fn(u32) -> Option<u64>;
+
+/// What a process has started, by its place among all of them. Windows soon gives a number again, so
+/// one that names it as its parent may mean another that had it before and has ended.
+///
+/// That one is older than its parent, and is left out only if both its place in the list and the time
+/// at which it began say so. Nobody promises the order of the list, and the clock may have been set
+/// back since. In doubt it is kept: a stranger costs one question too many, and a child that is left
+/// out would be ended without any.
+#[cfg(any(windows, test))]
+fn children<'a>(place: usize, all: &'a [Process], began: Began) -> impl DoubleEndedIterator<Item = (usize, &'a Process)> {
+    let own = all[place].0;
+    let is_older = move |number| began(number).zip(began(own)).is_some_and(|(one, other)| one < other);
+    all.iter().enumerate().filter(move |(at, (number, parent, name))| *parent == own && !is_host(name) && !(*at < place && is_older(*number)))
+}
+
+/// Whether something runs at one place, or below it. A process that has ended stays in the list for as
+/// long as anybody has it open, and others end just after the list was made. A shell of Git leaves
+/// such a copy of itself behind for each program. What they started may run on.
+#[cfg(any(windows, test))]
+fn runs(place: usize, all: &[Process], asks: &Asks) -> bool {
+    let (mut left, mut seen) = (vec![place], vec![place]);
+    while let Some(place) = left.pop() {
+        if !(asks.has_ended)(all[place].0) {
+            return true;
+        }
+        for (next, _) in children(place, all, asks.began) {
+            if !seen.contains(&next) {
+                seen.push(next);
+                left.push(next);
+            }
+        }
+    }
+    false
 }
 
 /// The number and the name of what runs in a terminal that was opened for `first`: what that
-/// started last, or itself. All processes come in the order in which they were started.
+/// started last, or itself.
 #[cfg(any(windows, test))]
 fn started_by(first: u32, all: &[Process], asks: &Asks) -> Option<(u32, String)> {
-    let place = all.iter().position(|(number, ..)| *number == first);
-    let own = place.map_or("", |at| stem(&all[at].2));
-    let found = below(first, own, first, all, asks);
+    let Some(place) = all.iter().position(|(number, ..)| *number == first) else {
+        // It has ended, and what it started may run on.
+        let mut left = all.iter().enumerate().rev().filter(|(_, (_, parent, name))| *parent == first && !is_host(name));
+        return left.find(|(at, _)| runs(*at, all, asks)).map(|(_, (number, _, name))| (*number, stem(name).to_string()));
+    };
+    let own = stem(&all[place].2);
+    let found = below(place, first, all, asks);
     if found.is_some() || !is_one_of(&OF_UNIX, own) {
         return found;
     }
@@ -212,37 +328,40 @@ fn started_by(first: u32, all: &[Process], asks: &Asks) -> Option<(u32, String)>
     // of Git too, as its vim and its ssh are, the copy ends at once and nobody seems to have started
     // it. It is still on the console of the shell.
     let console = (asks.console)(first)?;
-    let later = all.iter().enumerate().skip(place? + 1).rev();
-    later.filter(|(at, (number, parent, name))| {
+    let others = all.iter().enumerate().rev().filter(|(at, _)| *at != place);
+    others.filter(|(at, (number, parent, name))| {
         // A parent that was started later is another one with its number.
         let is_alone = !all[..*at].iter().any(|(number, ..)| number == parent);
-        is_alone && !is_host(name) && (asks.console)(*number) == Some(console)
+        is_alone && !is_host(name) && (asks.console)(*number) == Some(console) && runs(*at, all, asks)
     })
-    .find_map(|(_, (number, _, name))| {
+    .find_map(|(at, (number, _, name))| {
         let name = stem(name);
-        if is_shell(name) { below(*number, name, first, all, asks) } else { Some((*number, name.to_string())) }
+        if is_shell(name) { below(at, first, all, asks) } else { Some((*number, name.to_string())) }
     })
 }
 
-/// The same for what descends from one process of that terminal. Shells that started the same
-/// shell are passed over: Git's do so for each program, and a person may on purpose.
+/// The same for what descends from the process at one place, which is of that terminal. Shells that
+/// started the same shell are passed over: Git's do so for each program, and a person may on purpose.
 #[cfg(any(windows, test))]
-fn below(from: u32, own: &str, first: u32, all: &[Process], asks: &Asks) -> Option<(u32, String)> {
-    // Numbers are used again, so the parents of parents can be a ring.
-    let (mut at, mut seen) = (from, vec![from]);
-    while let Some((number, _, name)) = all.iter().rev().find(|(number, parent, name)| *parent == at && !seen.contains(number) && !is_host(name)) {
+fn below(mut place: usize, first: u32, all: &[Process], asks: &Asks) -> Option<(u32, String)> {
+    let own = stem(&all[place].2);
+    // The parents of parents can be a ring where one was kept that is no child.
+    let mut seen = vec![place];
+    while let Some((next, (number, _, name))) = children(place, all, asks.began).rev().find(|(next, _)| !seen.contains(next) && runs(*next, all, asks)) {
         let name = stem(name);
         if !is_shell(own) || !name.eq_ignore_ascii_case(own) {
             return Some((*number, name.to_string()));
         }
-        at = *number;
-        seen.push(at);
+        place = next;
+        seen.push(place);
     }
+    let at = all[place].0;
     if at == first {
         return Some((at, at_work(own, &[], true)?));
     }
     // One that does not say whether it waits is taken to be at work, so that nobody ends it unasked.
-    let Some(arguments) = (asks.arguments)(at) else { return Some((at, own.to_string())) };
+    // It may have ended just now.
+    let Some(arguments) = (asks.arguments)(at) else { return (!(asks.has_ended)(at)).then(|| (at, own.to_string())) };
     // A copy of the first was told the same.
     let is_first = !arguments.is_empty() && (asks.arguments)(first).as_ref() == Some(&arguments);
     Some((at, at_work(own, &arguments, is_first)?))
@@ -251,15 +370,12 @@ fn below(from: u32, own: &str, first: u32, all: &[Process], asks: &Asks) -> Opti
 /// The names of a process and of all that descend from it, as told by all processes there are.
 /// Empty if it is not among them.
 #[cfg(any(windows, test))]
-fn descent(first: u32, all: &[Process]) -> Vec<String> {
-    let (mut names, mut left, mut seen) = (Vec::new(), vec![first], std::collections::BTreeSet::from([first]));
-    while let Some(next) = left.pop() {
-        match all.iter().find(|(number, ..)| *number == next) {
-            Some((.., name)) => names.push(stem(name).to_string()),
-            None => return Vec::new(),
-        }
-        let children = all.iter().filter(|(_, parent, name)| *parent == next && !is_host(name));
-        left.extend(children.map(|(number, ..)| *number).filter(|n| seen.insert(*n)));
+fn descent(first: u32, all: &[Process], began: Began) -> Vec<String> {
+    let (mut names, mut left) = (Vec::new(), Vec::from_iter(all.iter().position(|(number, ..)| *number == first)));
+    let mut seen = std::collections::BTreeSet::from_iter(left.iter().copied());
+    while let Some(place) = left.pop() {
+        names.push(stem(&all[place].2).to_string());
+        left.extend(children(place, all, began).map(|(next, _)| next).filter(|next| seen.insert(*next)));
     }
     names
 }
@@ -268,7 +384,7 @@ fn descent(first: u32, all: &[Process]) -> Vec<String> {
 /// them may read what is typed, as Windows does not say which. Empty if that cannot be known.
 #[cfg(windows)]
 pub fn family(first: u32) -> Vec<String> {
-    processes().map(|listed| descent(first, &listed.all)).unwrap_or_default()
+    processes().map(|listed| descent(first, &listed.all, &|number| began(number, listed.at))).unwrap_or_default()
 }
 
 /// Elsewhere the system says which program is in the foreground.
@@ -295,7 +411,12 @@ pub fn with_arguments(first: Option<u32>, _: u32, question: &Question) -> Option
 #[cfg(windows)]
 impl Listed {
     fn started_by(&self, first: u32) -> Option<(u32, String)> {
-        started_by(first, &self.all, &Asks { arguments: &|number| arguments(number, self.at), console: &|number| console(number, self.at) })
+        started_by(first, &self.all, &Asks {
+            arguments: &|number| arguments(number, self.at),
+            console: &|number| console(number, self.at),
+            began: &|number| began(number, self.at),
+            has_ended: &|number| has_ended(number, self.at),
+        })
     }
 }
 
@@ -309,26 +430,85 @@ fn counted(time: windows_sys::Win32::Foundation::FILETIME) -> u64 {
     u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
 }
 
+#[cfg(windows)]
+fn now() -> u64 {
+    let mut now = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: it only writes the time there.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime(&mut now) };
+    counted(now)
+}
+
+/// Whether a process that is there now was not there yet at that time. When one began is told by the
+/// clock on the wall, which the system corrects, by whole hours where another system has set it. One
+/// that seems to begin later than now began before the clock was set back.
+#[cfg(any(windows, test))]
+fn is_later(began: u64, at: u64, now: u64) -> bool {
+    began > at && began <= now
+}
+
+/// When a process began, if it was there at that time.
+#[cfg(windows)]
+fn began(number: u32, at: u64) -> Option<u64> {
+    Opened::new(number, at).map(|process| process.began)
+}
+
+/// Whether a process that was there at that time has ended since, or had already.
+#[cfg(windows)]
+fn has_ended(number: u32, at: u64) -> bool {
+    use windows_sys::Win32::Foundation::STILL_ACTIVE;
+    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+    let process = match Opened::open(number, at) {
+        Ok(process) => process,
+        Err(why) => return why == Shut::Gone,
+    };
+    let mut code = 0;
+    // SAFETY: it is open, and the code is written to where it says.
+    let told = unsafe { GetExitCodeProcess(process.handle, &mut code) } != 0;
+    told && code != STILL_ACTIVE as u32
+}
+
+/// Why a process cannot be opened.
+#[cfg(windows)]
+#[derive(PartialEq)]
+enum Shut {
+    /// There is none with that number, or another one by now.
+    Gone,
+    Refused,
+}
+
 /// A process that is open to be asked what everybody may know.
 #[cfg(windows)]
-struct Opened(windows_sys::Win32::Foundation::HANDLE);
+struct Opened {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    began: u64,
+}
 
 #[cfg(windows)]
 impl Opened {
     /// None if it was not there at that time: its number may have gone to another since.
     fn new(number: u32, at: u64) -> Option<Self> {
-        use windows_sys::Win32::Foundation::FILETIME;
+        Self::open(number, at).ok()
+    }
+
+    fn open(number: u32, at: u64) -> Result<Self, Shut> {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME};
         use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
         // SAFETY: no pointers are passed.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, number) };
         if handle.is_null() {
-            return None;
+            let is_none = std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+            return Err(if is_none { Shut::Gone } else { Shut::Refused });
         }
-        let process = Self(handle);
+        let mut process = Self { handle, began: 0 };
         let [mut began, mut ended, mut kernel, mut user] = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
         // SAFETY: each is written once, and the process is open.
-        let told = unsafe { GetProcessTimes(process.0, &mut began, &mut ended, &mut kernel, &mut user) } != 0;
-        (told && counted(began) <= at).then_some(process)
+        let told = unsafe { GetProcessTimes(handle, &mut began, &mut ended, &mut kernel, &mut user) } != 0;
+        process.began = counted(began);
+        match told {
+            false => Err(Shut::Refused),
+            true if is_later(process.began, at, now()) => Err(Shut::Gone),
+            true => Ok(process),
+        }
     }
 }
 
@@ -336,7 +516,7 @@ impl Opened {
 impl Drop for Opened {
     fn drop(&mut self) {
         // SAFETY: opened above and closed once.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
     }
 }
 
@@ -348,7 +528,7 @@ fn console(number: u32, at: u64) -> Option<usize> {
     const HOST: PROCESSINFOCLASS = 49;
     let (process, mut host) = (Opened::new(number, at)?, 0_usize);
     // SAFETY: it writes one number of this size.
-    let status = unsafe { NtQueryInformationProcess(process.0, HOST, (&raw mut host).cast(), size_of::<usize>() as u32, std::ptr::null_mut()) };
+    let status = unsafe { NtQueryInformationProcess(process.handle, HOST, (&raw mut host).cast(), size_of::<usize>() as u32, std::ptr::null_mut()) };
     // The two lowest bits are no part of the number. Without the first it is that of the parent, and
     // a program that has let go of its console, as those that wait in the background do, has none.
     (status >= 0 && host & 1 == 1 && host > 3).then_some(host)
@@ -368,14 +548,14 @@ fn command_line(number: u32, at: u64) -> Option<String> {
     let process = Opened::new(number, at)?;
     let mut size = 0;
     // SAFETY: there is no room to write to, so only the size that it takes is told.
-    unsafe { NtQueryInformationProcess(process.0, ProcessCommandLineInformation, std::ptr::null_mut(), 0, &mut size) };
+    unsafe { NtQueryInformationProcess(process.handle, ProcessCommandLineInformation, std::ptr::null_mut(), 0, &mut size) };
     if !(size_of::<UNICODE_STRING>() as u32..=MOST).contains(&size) {
         return None;
     }
     // Numbers of this size stand where the system wants its own to stand.
     let mut answer = vec![0_u64; (size as usize).div_ceil(8)];
     // SAFETY: the system writes at most `size` bytes, for which there is room.
-    let status = unsafe { NtQueryInformationProcess(process.0, ProcessCommandLineInformation, answer.as_mut_ptr().cast(), size, &mut size) };
+    let status = unsafe { NtQueryInformationProcess(process.handle, ProcessCommandLineInformation, answer.as_mut_ptr().cast(), size, &mut size) };
     if status < 0 {
         return None;
     }
@@ -391,17 +571,14 @@ fn command_line(number: u32, at: u64) -> Option<String> {
 
 #[cfg(windows)]
 fn processes() -> Option<Listed> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
-    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
     // SAFETY: no pointers are passed.
     let all = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if all == INVALID_HANDLE_VALUE {
         return None;
     }
-    let mut at = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    // SAFETY: it only writes the time there.
-    unsafe { GetSystemTimePreciseAsFileTime(&mut at) };
+    let at = now();
     // SAFETY: plain numbers, for which zeros are valid.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
@@ -416,12 +593,23 @@ fn processes() -> Option<Listed> {
     }
     // SAFETY: opened above and closed once.
     unsafe { CloseHandle(all) };
-    Some(Listed { all: found, at: counted(at) })
+    Some(Listed { all: found, at })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Asks, Running, at_work, descent, split, started_by};
+    use super::{Asks, Running, at_work, descent, is_later, split, started_by};
+
+    #[test]
+    fn a_process_from_before_the_clock_was_set_back_is_no_later_one() {
+        // It began at 100. The list was made at 200, and is asked about at 203.
+        assert!(!is_later(100, 200, 203));
+        assert!(!is_later(200, 200, 203));
+        assert!(is_later(201, 200, 203), "its number is another's by now");
+        // Then the clock was set back by 150, before the list was made and between both.
+        assert!(!is_later(100, 50, 53));
+        assert!(!is_later(100, 200, 53));
+    }
 
     #[test]
     fn a_command_line_of_windows_is_taken_apart_as_programs_do() {
@@ -456,7 +644,7 @@ mod tests {
     #[test]
     fn all_that_descend_from_a_process_are_found_however_deep() {
         let of = |all: &[(u32, u32, &str)]| {
-            let mut names = descent(1, &all.iter().map(|(n, p, name)| (*n, *p, name.to_string())).collect::<Vec<_>>());
+            let mut names = descent(1, &all.iter().map(|(n, p, name)| (*n, *p, name.to_string())).collect::<Vec<_>>(), &|_| None);
             // Only the place of the first is told.
             names.get_mut(1..).unwrap_or_default().sort();
             names.join(" ")
@@ -469,6 +657,27 @@ mod tests {
         assert_eq!(of(&[(1, 1, "cmd.exe")]), "cmd");
         assert_eq!(of(&[(2, 1, "cmd.exe")]), "", "the first has ended");
         assert_eq!(of(&[]), "");
+    }
+
+    /// A process that names the shell's number as its parent, and began at 100 or at 300 where the shell
+    /// did at 200. In the list it stands before the shell or after it.
+    #[test]
+    fn who_has_the_number_of_a_shell_for_a_parent_is_no_child_only_if_list_and_clock_say_so() {
+        let (shell, other) = ((1, 9, "cmd.exe".to_string()), (8, 1, "DismHost.exe".to_string()));
+        for (first, began, is_child) in [
+            (true, Some(100), false),
+            (true, Some(300), true),
+            (false, Some(100), true),
+            (false, Some(300), true),
+            // It does not say when.
+            (true, None, true),
+        ] {
+            let all = if first { [other.clone(), shell.clone()] } else { [shell.clone(), other.clone()] };
+            let began_at = |number| if number == 1 { Some(200) } else { began };
+            let asks = Asks { arguments: &|_| None, console: &|_| None, began: &began_at, has_ended: &|_| false };
+            assert_eq!(started_by(1, &all, &asks), is_child.then(|| (8, "DismHost".into())), "first: {first}, {began:?}");
+            assert_eq!(descent(1, &all, &began_at).len(), 1 + usize::from(is_child), "first: {first}, {began:?}");
+        }
     }
 
     #[test]
@@ -504,12 +713,34 @@ mod tests {
     /// What runs in the terminal of process 1, where each process is told with its console and with
     /// what follows its name, if it says that.
     fn found(all: &[(u32, u32, &str, usize, Option<&str>)]) -> Option<(u32, String)> {
+        found_without(&[], all)
+    }
+
+    /// The same where some of them have ended.
+    fn found_without(ended: &[u32], all: &[(u32, u32, &str, usize, Option<&str>)]) -> Option<(u32, String)> {
         let of = |number: u32| all.iter().find(|a| a.0 == number);
         let asks = Asks {
             arguments: &|number| of(number)?.4.map(|a| a.split_whitespace().map(String::from).collect()),
             console: &|number| of(number).map(|a| a.3).filter(|c| *c != 0),
+            began: &|_| None,
+            has_ended: &|number| ended.contains(&number),
         };
         started_by(1, &all.iter().map(|(n, p, name, ..)| (*n, *p, name.to_string())).collect::<Vec<_>>(), &asks)
+    }
+
+    #[test]
+    fn what_has_ended_does_not_run_though_it_is_in_the_list_and_what_it_started_may() {
+        let (first, copy) = ((1, 9, "bash.exe", 5, Some("-i")), (2, 1, "bash.exe", 5, None));
+        assert_eq!(found_without(&[2], &[first, copy]), None, "a copy of the shell");
+        assert_eq!(found_without(&[2], &[first, copy, (3, 2, "vim.exe", 5, None)]), Some((3, "vim".into())), "that program has lost its parent");
+        assert_eq!(found_without(&[2, 3], &[first, copy, (3, 2, "vim.exe", 5, None)]), None);
+        assert_eq!(found_without(&[3], &[first, (3, 7, "vim.exe", 5, None)]), None, "nobody seems to have started it");
+        // The latest has ended, and one before it runs.
+        let shell = (1, 9, "cmd.exe", 5, None);
+        assert_eq!(found_without(&[3], &[shell, (2, 1, "ping.exe", 5, None), (3, 1, "node.exe", 5, None)]), Some((2, "ping".into())));
+        assert_eq!(found_without(&[2], &[shell, (2, 1, "node.exe", 5, None), (3, 2, "esbuild.exe", 5, None)]), Some((2, "node".into())), "something of it runs");
+        assert_eq!(found_without(&[2], &[(2, 1, "ping.exe", 5, None)]), None, "the shell has ended too");
+        assert_eq!(found_without(&[2, 3], &[shell, (2, 3, "ping.exe", 5, None), (3, 2, "ping.exe", 5, None)]), None, "a ring");
     }
 
     #[test]
@@ -536,6 +767,7 @@ mod tests {
         assert_eq!(with(&[(4, 3, "bash.exe", 5, None)]), "bash 4", "it does not say what it does");
         // Without the launcher before it.
         assert_eq!(found(&[(1, 9, "sh.exe", 5, None), (3, 2, "vim.exe", 5, None)]), Some((3, "vim".into())));
+        assert_eq!(found(&[(3, 2, "vim.exe", 5, None), (1, 9, "sh.exe", 5, None)]), Some((3, "vim".into())), "its console says enough, whatever the order");
         assert_eq!(found(&[(1, 9, "sh.exe", 0, None), (3, 2, "vim.exe", 0, None)]), None, "no console is not one that both are on");
     }
 
@@ -547,6 +779,8 @@ mod tests {
         assert_eq!(found(&[first, (2, 1, "cmd.exe", 5, Some("")), (3, 2, "ssh.exe", 5, None)]), Some((3, "ssh".into())));
         // Programs that are no shells are not passed over, though they start themselves too.
         assert_eq!(found(&[first, (2, 1, "python.exe", 5, None), (3, 2, "python.exe", 5, None)]), Some((2, "python".into())));
+        // The shell has ended, and what it started has not.
+        assert_eq!(found(&[(5, 1, "conhost.exe", 0, None), (4, 1, "ping.exe", 5, None)]), Some((4, "ping".into())));
         // Nothing that lost its parent is looked for.
         assert_eq!(found(&[first, (4, 3, "vim.exe", 5, None)]), None);
     }
@@ -556,21 +790,76 @@ mod tests {
     fn a_shell_in_a_shell_in_a_shell_is_found() {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Command, Stdio};
-        let mut shell = Command::new("cmd").args(["/d", "/q", "/k", "prompt $g"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        // The innermost one answers, so the others are there too.
-        let mut input = shell.stdin.take().unwrap();
-        input.write_all(b"powershell -NoProfile -Command -\r\ncmd /d /q /k echo inner\r\n").unwrap();
-        assert!(BufReader::new(shell.stdout.take().unwrap()).lines().any(|line| line.unwrap().contains("inner")));
-        assert_eq!(super::family(shell.id()), ["cmd", "powershell", "cmd"]);
         assert_eq!(super::family(u32::MAX), [""; 0]);
-        let question = super::Question::within(std::time::Duration::ZERO);
-        let runs = || super::on(Some(shell.id()), 0, &question);
-        assert_eq!(runs().as_deref(), Some("powershell"));
-        drop(input);
-        // One question has one answer, however many terminals it is about.
-        assert_eq!(runs().as_deref(), Some("powershell"));
-        shell.wait().unwrap();
-        assert_eq!(super::on(Some(shell.id()), 0, &question).as_deref(), Some("powershell"));
+        let shell = || Command::new("cmd").args(["/d", "/q", "/k", "prompt $g"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        with_numbers_of_its_own(shell, |shell| {
+            // The innermost one answers, so the others are there too.
+            let mut input = shell.stdin.take().unwrap();
+            input.write_all(b"powershell -NoProfile -Command -\r\ncmd /d /q /k echo inner\r\n").unwrap();
+            assert!(BufReader::new(shell.stdout.take().unwrap()).lines().any(|line| line.unwrap().contains("inner")));
+            let question = super::Question::within(std::time::Duration::ZERO);
+            numbers_are_its_own(shell.id(), &question)?;
+            assert_eq!(super::family(shell.id()), ["cmd", "powershell", "cmd"]);
+            let runs = || super::on(Some(shell.id()), 0, &question);
+            assert_eq!(runs().as_deref(), Some("powershell"));
+            // One question makes one list, however many terminals it is about.
+            assert!(std::ptr::eq(question.processes().unwrap(), question.processes().unwrap()));
+            drop(input);
+            shell.wait().unwrap();
+            // They are still in that list, and have ended.
+            assert_eq!(super::on(Some(shell.id()), 0, &question), None);
+            Some(())
+        });
+    }
+
+    /// Tries this with one shell after the other, until one has numbers of its own.
+    ///
+    /// What started a process of the system, such as `wininit`, ended long ago, and a shell can have its
+    /// number by now. If the clock was set back since, that process seems to be younger than the shell, and
+    /// where it may not be opened nobody knows its time. Then it is taken for what runs there. That is
+    /// known: it costs a question too many, and no work.
+    #[cfg(windows)]
+    fn with_numbers_of_its_own<T>(start: impl Fn() -> T, test: impl Fn(&mut T) -> Option<()>) {
+        // They keep their numbers until the end, so that the next one gets others.
+        let mut others = Vec::new();
+        while others.len() < 9 {
+            let mut shell = start();
+            if test(&mut shell).is_some() {
+                return;
+            }
+            others.push(shell);
+        }
+        panic!("nine shells in a row have the number of what started a process of the system");
+    }
+
+    /// None if in the list for this question a process that did not begin between the shell and now names
+    /// the shell, or one that did, as its parent. That does not depend on what the answer will be.
+    #[cfg(windows)]
+    fn numbers_are_its_own(shell: u32, question: &super::Question) -> Option<()> {
+        use super::{Opened, Shut};
+        let listed = question.processes().unwrap();
+        let since = Opened::new(shell, listed.at).expect("the shell has ended").began;
+        let began_since = |number| match Opened::open(number, listed.at) {
+            Ok(process) => (since..=super::now()).contains(&process.began),
+            // One that has ended by now may have.
+            Err(why) => why == Shut::Gone,
+        };
+        let is_listed = |number| number != 0 && listed.all.iter().any(|(other, ..)| *other == number);
+        let is_other = |(number, parent, _): &super::Process| is_listed(*parent) && began_since(*parent) && !began_since(*number);
+        (!listed.all.iter().any(is_other)).then_some(())
+    }
+
+    /// It is open here until this ends, so it stays in the list.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_that_has_ended_and_is_still_open_is_known_to_have_ended() {
+        let mut child = std::process::Command::new("cmd").args(["/d", "/c", "exit 3"]).spawn().unwrap();
+        child.wait().unwrap();
+        assert!(super::has_ended(child.id(), u64::MAX));
+        // One of the system may not be opened, and runs.
+        let all = super::processes().unwrap().all;
+        let of_the_system = all.iter().find(|(.., name)| name.eq_ignore_ascii_case("wininit.exe")).unwrap().0;
+        assert!(!super::has_ended(std::process::id(), u64::MAX) && !super::has_ended(of_the_system, u64::MAX));
     }
 
     #[cfg(windows)]
@@ -578,20 +867,23 @@ mod tests {
     fn what_a_program_was_told_is_known_of_it_and_of_no_other() {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Command, Stdio};
-        let mut shell = Command::new("cmd").args(["/d", "/q", "/k", "prompt $g"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let mut input = shell.stdin.take().unwrap();
-        // What follows the `#` means nothing to it. It ends with its input.
-        input.write_all(b"powershell -NoProfile -Command \"echo inner; $null = [Console]::In.ReadLine() #\" \"a b\" \"say \\\"hi\\\"\" \"C:\\a dir\\\\\" x\"y z\" \"\"\r\n").unwrap();
-        let mut output = BufReader::new(shell.stdout.take().unwrap()).lines();
-        assert!(output.any(|line| line.unwrap().contains("inner")));
-        let question = super::Question::within(std::time::Duration::ZERO);
-        let runs = || super::with_arguments(Some(shell.id()), 0, &question).unwrap();
-        let arguments = ["-NoProfile", "-Command", "echo inner; $null = [Console]::In.ReadLine() #", "a b", "say \"hi\"", r"C:\a dir\", "xy z", ""];
-        assert_eq!((runs().name.as_str(), runs().arguments.unwrap()), ("powershell", arguments.map(String::from).into()));
-        drop(input);
-        shell.wait().unwrap();
-        let gone = super::with_arguments(Some(shell.id()), 0, &question).unwrap();
-        assert_eq!((gone.name.as_str(), gone.arguments), ("powershell", None));
+        let shell = || Command::new("cmd").args(["/d", "/q", "/k", "prompt $g"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        with_numbers_of_its_own(shell, |shell| {
+            let mut input = shell.stdin.take().unwrap();
+            // What follows the `#` means nothing to it. It ends with its input.
+            input.write_all(b"powershell -NoProfile -Command \"echo inner; $null = [Console]::In.ReadLine() #\" \"a b\" \"say \\\"hi\\\"\" \"C:\\a dir\\\\\" x\"y z\" \"\"\r\n").unwrap();
+            let mut output = BufReader::new(shell.stdout.take().unwrap()).lines();
+            assert!(output.any(|line| line.unwrap().contains("inner")));
+            let question = super::Question::within(std::time::Duration::ZERO);
+            numbers_are_its_own(shell.id(), &question)?;
+            let runs = || super::with_arguments(Some(shell.id()), 0, &question).unwrap();
+            let arguments = ["-NoProfile", "-Command", "echo inner; $null = [Console]::In.ReadLine() #", "a b", "say \"hi\"", r"C:\a dir\", "xy z", ""];
+            assert_eq!((runs().name.as_str(), runs().arguments.unwrap()), ("powershell", arguments.map(String::from).into()));
+            drop(input);
+            shell.wait().unwrap();
+            assert!(super::with_arguments(Some(shell.id()), 0, &question).is_none(), "it has ended");
+            Some(())
+        });
 
         // As the standard library reads our own, and nothing if the number was another's before.
         let own = std::process::id();
@@ -605,16 +897,20 @@ mod tests {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
-        let mut shells = [(); 2].map(|()| Shell::new("cmd".as_ref(), &["/d", "/q", "/k"]));
-        shells.iter_mut().for_each(|s| s.until("powershell -NoProfile -Command \"echo in''ner; $null = [Console]::In.ReadLine()\"\r\n", "inner"));
         let console = |number| super::console(number, u64::MAX);
-        let of = |shell: &Shell| {
-            let all = super::processes().unwrap().all;
-            let inner = all.iter().find(|(_, parent, name)| *parent == shell.child.id() && !super::is_host(name)).unwrap().0;
-            [console(shell.child.id()).unwrap(), console(inner).unwrap()]
-        };
-        let [[one, inner], [other, _]] = [of(&shells[0]), of(&shells[1])];
-        assert!(one == inner && one != other);
+        with_numbers_of_its_own(|| [(); 2].map(|()| Shell::new("cmd".as_ref(), &["/d", "/q", "/k"])), |shells| {
+            shells.iter_mut().for_each(|s| s.until("powershell -NoProfile -Command \"echo in''ner; $null = [Console]::In.ReadLine()\"\r\n", "inner"));
+            let of = |shell: &Shell| {
+                let question = super::Question::within(std::time::Duration::ZERO);
+                numbers_are_its_own(shell.child.id(), &question)?;
+                let all = &question.processes().unwrap().all;
+                let inner = all.iter().find(|(_, parent, name)| *parent == shell.child.id() && !super::is_host(name)).unwrap().0;
+                Some([console(shell.child.id()).unwrap(), console(inner).unwrap()])
+            };
+            let [[one, inner], [other, _]] = [of(&shells[0])?, of(&shells[1])?];
+            assert!(one == inner && one != other);
+            Some(())
+        });
         // It waits for its input, on no console.
         let mut without = Command::new("powershell").args(["-NoProfile", "-Command", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).creation_flags(DETACHED_PROCESS).spawn().unwrap();
         assert_eq!(console(without.id()), None);
@@ -647,8 +943,8 @@ mod tests {
             assert!(self.output.any(|line| line.unwrap().contains(said)), "{typed:?} never says {said}");
         }
 
-        fn runs(&self) -> Option<Running> {
-            super::with_arguments(Some(self.child.id()), 0, &super::Question::within(std::time::Duration::ZERO))
+        fn runs(&self, question: &super::Question) -> Option<Running> {
+            super::with_arguments(Some(self.child.id()), 0, question)
         }
     }
 
@@ -679,20 +975,26 @@ mod tests {
             eprintln!("skipped: Git for Windows is not here");
         }
         for program in all {
-            let mut shell = Shell::new(&program, &["--login", "-i"]);
-            let runs = |shell: &Shell| shell.runs().map(|r| (r.name, r.arguments.unwrap().join(" "))).unwrap_or_default();
-            let nothing = Default::default();
-            shell.until("echo it wai''ts\n", "it waits");
-            assert_eq!(runs(&shell), nothing, "{program:?}");
-            shell.until("cmd //d //q //k echo of Windows\n", "of Windows");
-            assert_eq!(runs(&shell).0, "cmd", "{program:?}");
-            shell.until("exit\r\necho ba''ck\n", "back");
-            assert_eq!(runs(&shell), nothing, "{program:?}");
-            // Another in it, on purpose.
-            shell.until("sh -i\necho in''ner\n", "inner");
-            assert_eq!(runs(&shell), nothing, "{program:?}");
-            shell.until("cat -\nof Git\n", "of Git");
-            assert_eq!(runs(&shell), ("cat".into(), "-".into()), "{program:?}");
+            let runs = |shell: &Shell| {
+                let question = super::Question::within(std::time::Duration::ZERO);
+                numbers_are_its_own(shell.child.id(), &question)?;
+                Some(shell.runs(&question).map(|r| (r.name, r.arguments.unwrap().join(" "))).unwrap_or_default())
+            };
+            with_numbers_of_its_own(|| Shell::new(&program, &["--login", "-i"]), |shell| {
+                let nothing = Default::default();
+                shell.until("echo it wai''ts\n", "it waits");
+                assert_eq!(runs(shell)?, nothing, "{program:?}");
+                shell.until("cmd //d //q //k echo of Windows\n", "of Windows");
+                assert_eq!(runs(shell)?.0, "cmd", "{program:?}");
+                shell.until("exit\r\necho ba''ck\n", "back");
+                assert_eq!(runs(shell)?, nothing, "{program:?}");
+                // Another in it, on purpose.
+                shell.until("sh -i\necho in''ner\n", "inner");
+                assert_eq!(runs(shell)?, nothing, "{program:?}");
+                shell.until("cat -\nof Git\n", "of Git");
+                assert_eq!(runs(shell)?, ("cat".into(), "-".into()), "{program:?}");
+                Some(())
+            });
         }
     }
 
@@ -717,19 +1019,31 @@ mod tests {
         }
         for (program, systems_console) in of_git().into_iter().flat_map(|p| [true, false].map(|c| (p.clone(), c))) {
             let spec = Spec { command: vec![program.display().to_string(), "--login".into(), "-i".into()], systems_console, ..Spec::default() };
-            let (sender, heard) = channel();
-            let session = Session::spawn(&spec, Size { rows: 24, columns: 80, width: 640, height: 384 }, |w| Forward(sender, w)).unwrap();
-            let until = |typed: &str, said: &str| {
-                session.writer().write(typed);
-                let mut seen = String::new();
-                while !seen.contains(said) {
-                    seen.push_str(&String::from_utf8_lossy(&heard.recv_timeout(std::time::Duration::from_secs(60)).unwrap()));
-                }
+            // A bound on a broken test, not a wait.
+            let limit = std::time::Duration::from_secs(60);
+            let start = || {
+                let (sender, heard) = channel();
+                (Session::spawn(&spec, Size { rows: 24, columns: 80, width: 640, height: 384 }, |w| Forward(sender, w)).unwrap(), heard)
             };
-            until("echo it wai''ts\r", "it waits");
-            assert_eq!(session.running(), None, "{program:?} {systems_console}");
-            until("echo of G''it | cat - /dev/tty\r", "of Git");
-            assert_eq!(session.running().as_deref(), Some("cat"), "{program:?} {systems_console}");
+            with_numbers_of_its_own(start, |(session, heard)| {
+                let until = |typed: &str, said: &str| {
+                    session.writer().write(typed);
+                    let mut seen = String::new();
+                    while !seen.contains(said) {
+                        seen.push_str(&String::from_utf8_lossy(&heard.recv_timeout(limit).unwrap()));
+                    }
+                };
+                let runs = || {
+                    let question = super::Question::within(limit);
+                    numbers_are_its_own(session.pid().unwrap(), &question)?;
+                    Some(session.running_within(&question).unwrap())
+                };
+                until("echo it wai''ts\r", "it waits");
+                assert_eq!(runs()?, None, "{program:?} {systems_console}");
+                until("echo of G''it | cat - /dev/tty\r", "of Git");
+                assert_eq!(runs()?.as_deref(), Some("cat"), "{program:?} {systems_console}");
+                Some(())
+            });
         }
     }
 
@@ -758,7 +1072,7 @@ mod tests {
                 [listed, began.elapsed() - listed]
             }).collect();
             took.sort_by_key(|t| t[1]);
-            println!("{what}, {}: a list {:?}, 30 looks {:?}, longest {:?}: {:?}", program.display(), took[100][0], took[100][1], took[199][1], shells[0].runs().map(|r| r.name));
+            println!("{what}, {}: a list {:?}, 30 looks {:?}, longest {:?}: {:?}", program.display(), took[100][0], took[100][1], took[199][1], shells[0].runs(&super::Question::within(Duration::ZERO)).map(|r| r.name));
         }
     }
 

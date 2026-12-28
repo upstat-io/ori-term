@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use super::limit::as_we_were;
 
@@ -41,18 +41,29 @@ fn list(all: &[CString]) -> Vec<*const c_char> {
     all.iter().map(|s| s.as_ptr()).chain([std::ptr::null()]).collect()
 }
 
-/// A number that a child can write and its parent read.
-struct Shared(*mut AtomicI32);
+/// What a child and its parent both read and write.
+struct Words {
+    /// Why the child did not become the program.
+    error: AtomicI32,
+    /// Whether the parent listens, so that the child may begin.
+    listens: AtomicBool,
+}
+
+struct Shared(*mut Words);
 
 impl Shared {
     fn new() -> io::Result<Self> {
         // SAFETY: it is a new piece of memory, zeroed and large enough.
-        let at = unsafe { libc::mmap(std::ptr::null_mut(), size_of::<AtomicI32>(), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_ANON, -1, 0) };
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), size_of::<Words>(), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_ANON, -1, 0) };
         if at == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(Self(at.cast())) }
     }
+}
 
-    fn number(&self) -> &AtomicI32 {
-        // SAFETY: it is mapped for as long as this lives.
+impl std::ops::Deref for Shared {
+    type Target = Words;
+
+    fn deref(&self) -> &Words {
+        // SAFETY: it is mapped for as long as this lives, and zeros are valid.
         unsafe { &*self.0 }
     }
 }
@@ -60,20 +71,77 @@ impl Shared {
 impl Drop for Shared {
     fn drop(&mut self) {
         // SAFETY: it was mapped with this size, and nobody has it any more.
-        unsafe { libc::munmap(self.0.cast(), size_of::<AtomicI32>()) };
+        unsafe { libc::munmap(self.0.cast(), size_of::<Words>()) };
     }
+}
+
+/// Where the system tells of processes and signals. No child is ever handed one of these.
+fn queue() -> io::Result<OwnedFd> {
+    // SAFETY: it is new and nobody else's.
+    match unsafe { libc::kqueue() } {
+        -1 => Err(io::Error::last_os_error()),
+        // SAFETY: as above.
+        new => Ok(unsafe { OwnedFd::from_raw_fd(new) }),
+    }
+}
+
+/// Listens for this from now on.
+fn listen(events: &OwnedFd, ident: c_int, filter: i16, fflags: u32) -> io::Result<()> {
+    let wanted = libc::kevent { ident: ident as usize, filter, flags: libc::EV_ADD | libc::EV_CLEAR, fflags, data: 0, udata: std::ptr::null_mut() };
+    // SAFETY: it reads one and writes none.
+    match unsafe { libc::kevent(events.as_raw_fd(), &wanted, 1, std::ptr::null_mut(), 0, std::ptr::null()) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Waits for the next of what is listened for.
+fn next(events: &OwnedFd) -> io::Result<libc::kevent> {
+    loop {
+        // SAFETY: plain numbers, for which zeros are valid.
+        let mut news: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: it writes at most one.
+        if unsafe { libc::kevent(events.as_raw_fd(), std::ptr::null(), 0, &mut news, 1, std::ptr::null()) } != -1 {
+            return Ok(news);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Runs in the child, and comes back once the parent listens. It fails if that has ended.
+///
+/// The child does not stop itself for this: a Mac tells of that before it is so, and one that is
+/// told to go on in between stops after that for good.
+fn wait_for_parent(parent: c_int, words: &Words) -> io::Result<()> {
+    let events = queue()?;
+    listen(&events, parent, libc::EVFILT_PROC, libc::NOTE_EXIT)?;
+    listen(&events, libc::SIGCONT, libc::EVFILT_SIGNAL, 0)?;
+    // It says so first and sends the signal then, so one of the two is always seen.
+    while !words.listens.load(Ordering::Acquire) {
+        // SAFETY: it only asks for a number, which is another one once the parent has ended.
+        if unsafe { libc::getppid() } != parent || next(&events)?.filter == libc::EVFILT_PROC {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+    }
+    Ok(())
 }
 
 /// A child of ours that nobody has waited for yet.
 pub struct Child(c_int);
 
 impl Child {
-    /// Its end, or that it stopped if that is asked for.
-    fn wait_for(&self, options: c_int) -> io::Result<ExitStatus> {
+    pub fn id(&self) -> u32 {
+        self.0 as u32
+    }
+
+    pub fn wait(&self) -> io::Result<ExitStatus> {
         let mut status = 0;
         loop {
             // SAFETY: it writes one number.
-            if unsafe { libc::waitpid(self.0, &mut status, options) } == self.0 {
+            if unsafe { libc::waitpid(self.0, &mut status, 0) } == self.0 {
                 return Ok(ExitStatus::from_raw(status));
             }
             let error = io::Error::last_os_error();
@@ -81,14 +149,6 @@ impl Child {
                 return Err(error);
             }
         }
-    }
-
-    pub fn id(&self) -> u32 {
-        self.0 as u32
-    }
-
-    pub fn wait(&self) -> io::Result<ExitStatus> {
-        self.wait_for(0)
     }
 }
 
@@ -104,22 +164,27 @@ pub fn start(plan: Plan, theirs: &OwnedFd, begin: fn(c_int) -> io::Result<()>) -
     });
     let variables = variables.collect::<io::Result<Vec<_>>>()?;
     let (argv, envp) = (list(&words), list(&variables));
-    let (error, most, terminal) = (Shared::new()?, most(), theirs.as_raw_fd());
+    let (shared, most, terminal) = (Shared::new()?, most(), theirs.as_raw_fd());
+    // SAFETY: it only asks for a number.
+    let parent = unsafe { libc::getpid() };
     // SAFETY: the child makes system calls only, with what was made before it.
     let child = match unsafe { libc::fork() } {
         -1 => return Err(io::Error::last_os_error()),
         0 => {
-            let failed = become_program(&file, &place, &argv, &envp, terminal, || begin(most));
-            error.number().store(failed.raw_os_error().unwrap_or(libc::EIO), Ordering::Release);
+            let failed = match wait_for_parent(parent, &shared) {
+                Ok(()) => become_program(&file, &place, &argv, &envp, terminal, || begin(most)),
+                Err(error) => error,
+            };
+            shared.error.store(failed.raw_os_error().unwrap_or(libc::EIO), Ordering::Release);
             // SAFETY: it ends the child, and nothing of ours runs in it any more.
             unsafe { libc::_exit(127) }
         }
         pid => Child(pid),
     };
-    match began(&child) {
+    match began(&child, &shared) {
         Ok(true) => Ok(child),
         // It wrote the error before it ended.
-        Ok(false) => match error.number().load(Ordering::Acquire) {
+        Ok(false) => match shared.error.load(Ordering::Acquire) {
             0 => Err(io::Error::other("something ended it before it began")),
             code => Err(io::Error::from_raw_os_error(code)),
         },
@@ -133,46 +198,25 @@ pub fn start(plan: Plan, theirs: &OwnedFd, begin: fn(c_int) -> io::Result<()>) -
 }
 
 /// Whether the child became the program. If not, it is gone and was waited for.
-fn began(child: &Child) -> io::Result<bool> {
-    // It stops by itself first, so that it cannot begin before we listen. Whoever else had it
-    // go on before we saw that would keep us here until the program ends, but nobody does.
-    if child.wait_for(libc::WUNTRACED)?.stopped_signal().is_none() {
-        return Ok(false);
+fn began(child: &Child, words: &Words) -> io::Result<bool> {
+    let events = queue()?;
+    match listen(&events, child.0, libc::EVFILT_PROC, libc::NOTE_EXEC | libc::NOTE_EXIT) {
+        // It was ended before that.
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return child.wait().map(|_| false),
+        listens => listens?,
     }
-    // No child is ever handed one of these.
-    // SAFETY: it is new and nobody else's.
-    let events = match unsafe { libc::kqueue() } {
-        -1 => return Err(io::Error::last_os_error()),
-        // SAFETY: as above.
-        new => unsafe { OwnedFd::from_raw_fd(new) },
-    };
-    let wanted = libc::kevent { ident: child.0 as usize, filter: libc::EVFILT_PROC, flags: libc::EV_ADD | libc::EV_CLEAR, fflags: libc::NOTE_EXEC | libc::NOTE_EXIT, data: 0, udata: std::ptr::null_mut() };
-    // SAFETY: it reads one and writes none.
-    if unsafe { libc::kevent(events.as_raw_fd(), &wanted, 1, std::ptr::null_mut(), 0, std::ptr::null()) } == -1 {
-        let error = io::Error::last_os_error();
-        // It was ended while it was stopped.
-        return if error.raw_os_error() == Some(libc::ESRCH) { child.wait().map(|_| false) } else { Err(error) };
-    }
+    words.listens.store(true, Ordering::Release);
+    // Nobody ends by this one, whenever it comes.
     // SAFETY: it was not waited for, so the number is still its own.
     unsafe { libc::kill(child.0, libc::SIGCONT) };
-    loop {
-        let mut news = wanted;
-        // SAFETY: it writes at most one.
-        match unsafe { libc::kevent(events.as_raw_fd(), std::ptr::null(), 0, &mut news, 1, std::ptr::null()) } {
-            -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
-            -1 => return Err(io::Error::last_os_error()),
-            // Both may come at once, if the program was a short one.
-            _ if news.fflags & libc::NOTE_EXEC != 0 => return Ok(true),
-            _ => return child.wait().map(|_| false),
-        }
-    }
+    // Both may come at once, if the program was a short one.
+    if next(&events)?.fflags & libc::NOTE_EXEC != 0 { Ok(true) } else { child.wait().map(|_| false) }
 }
 
 /// Runs in the child. It comes back only if it failed.
 fn become_program(file: &CStr, place: &CStr, argv: &[*const c_char], envp: &[*const c_char], terminal: c_int, begin: impl FnOnce() -> io::Result<()>) -> io::Error {
     // SAFETY: these are system calls with numbers, and with names that live here.
     unsafe {
-        libc::kill(libc::getpid(), libc::SIGSTOP);
         for file in 0..3 {
             if libc::dup2(terminal, file) == -1 {
                 return io::Error::last_os_error();
@@ -237,14 +281,34 @@ mod tests {
         drop(held);
     }
 
-    fn stopped() -> Child {
-        // SAFETY: the child makes two system calls.
+    /// One after the other, from the call to the moment that the program has begun.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_start_takes() {
+        let (_, theirs) = std::io::pipe().unwrap();
+        let theirs: OwnedFd = theirs.into();
+        let mut all: Vec<_> = (0..1000)
+            .map(|_| {
+                let plan = Plan { file: "/usr/bin/true".into(), words: vec!["true".into()], variables: Vec::new(), place: "/".into() };
+                let begun = std::time::Instant::now();
+                let child = start(plan, &theirs, |_| Ok(())).unwrap();
+                let took = begun.elapsed();
+                child.wait().unwrap();
+                took
+            })
+            .collect();
+        all.sort();
+        println!("a start takes {:?}, the slowest of a hundred {:?}", all[500], all[990]);
+    }
+
+    /// Waits for its parent and ends then, with 0 if it was told to begin.
+    fn waiting(words: &Words) -> Child {
+        // SAFETY: it only asks for a number.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: the child makes system calls only.
         match unsafe { libc::fork() } {
             // SAFETY: as above, and it ends there.
-            0 => unsafe {
-                libc::kill(libc::getpid(), libc::SIGSTOP);
-                libc::_exit(0)
-            },
+            0 => unsafe { libc::_exit(wait_for_parent(parent, words).is_err().into()) },
             pid => Child(pid),
         }
     }
@@ -252,12 +316,78 @@ mod tests {
     #[test]
     fn one_that_is_ended_before_it_begins_keeps_nobody_waiting() {
         for _ in 0..200 {
-            let child = stopped();
+            let words = Shared::new().unwrap();
+            let child = waiting(&words);
             // SAFETY: it is a child of this test.
             unsafe { libc::kill(child.0, libc::SIGKILL) };
-            assert!(!began(&child).unwrap());
+            assert!(!began(&child, &words).unwrap());
         }
         // One that is ended by itself is no program either.
-        assert!(!began(&stopped()).unwrap());
+        let words = Shared::new().unwrap();
+        assert!(!began(&waiting(&words), &words).unwrap());
+    }
+
+    /// Whether the parent speaks before the child listens or after that.
+    #[test]
+    fn a_child_begins_whichever_of_the_two_is_first() {
+        for _ in 0..200 {
+            let words = Shared::new().unwrap();
+            let child = waiting(&words);
+            words.listens.store(true, Ordering::Release);
+            // SAFETY: it is a child of this test.
+            unsafe { libc::kill(child.0, libc::SIGCONT) };
+            assert_eq!(child.wait().unwrap().code(), Some(0));
+        }
+        let words = Shared::new().unwrap();
+        words.listens.store(true, Ordering::Release);
+        assert_eq!(waiting(&words).wait().unwrap().code(), Some(0));
+    }
+
+    #[test]
+    fn a_child_whose_parent_ends_before_it_speaks_ends_too() {
+        for _ in 0..50 {
+            let words = Shared::new().unwrap();
+            // SAFETY: the one between makes system calls only, and ends there.
+            let between = match unsafe { libc::fork() } {
+                0 => {
+                    words.error.store(waiting(&words).0, Ordering::Release);
+                    // SAFETY: as above.
+                    unsafe { libc::_exit(0) }
+                }
+                pid => Child(pid),
+            };
+            assert_eq!(between.wait().unwrap().code(), Some(0));
+            let left = words.error.load(Ordering::Acquire);
+            let events = queue().unwrap();
+            match listen(&events, left, libc::EVFILT_PROC, libc::NOTE_EXIT) {
+                Ok(()) => assert_ne!(next(&events).unwrap().fflags & libc::NOTE_EXIT, 0),
+                Err(error) => assert_eq!(error.raw_os_error(), Some(libc::ESRCH), "it has ended already"),
+            }
+        }
+    }
+
+    /// Ctrl+C, the jobs of a shell and somebody's own traps go by these.
+    #[test]
+    fn no_signal_is_held_back_from_a_program() {
+        // SAFETY: only this thread holds them back, and a program is started from it.
+        unsafe {
+            let mut some = std::mem::zeroed();
+            libc::sigemptyset(&mut some);
+            for signal in [libc::SIGINT, libc::SIGCONT, libc::SIGTSTP, libc::SIGCHLD] {
+                libc::sigaddset(&mut some, signal);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &some, std::ptr::null_mut());
+        }
+        // A shell cannot trap what was ignored when it began, as it is for all that somebody runs
+        // in the background. So this goes the whole way that programs here do.
+        let (ours, theirs) = super::super::open(crate::Size { rows: 24, columns: 80, width: 0, height: 0 }).unwrap();
+        let script = "ps -o sigmask= -o pending= -p $$; for s in INT CONT TSTP; do trap \"echo $s\" $s; kill -$s $$; done; echo end";
+        let plan = Plan { file: "/bin/bash".into(), words: ["bash", "-c", script].map(OsString::from).into(), variables: vec![("PATH".into(), "/bin:/usr/bin".into())], place: "/".into() };
+        let child = start(plan, &theirs, super::super::begin).unwrap();
+        let lines = std::io::BufRead::lines(std::io::BufReader::new(std::fs::File::from(ours)));
+        let all: Vec<_> = lines.map(|line| line.unwrap().trim().to_owned()).take_while(|line| line != "end").collect();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(all[0].split_whitespace().collect::<Vec<_>>(), ["0", "0"], "{all:?}");
+        assert_eq!(all[1..], ["INT", "CONT", "TSTP"]);
     }
 }

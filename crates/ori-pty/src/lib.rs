@@ -175,17 +175,22 @@ pub struct Late;
 
 /// Asks on a thread of its own, which is left behind if the answer does not come.
 fn within<T: Send + 'static>(limit: Duration, ask: impl FnOnce() -> T + Send + 'static) -> Result<T, Late> {
+    static ASKING: AtomicUsize = AtomicUsize::new(0);
+    within_of(&ASKING, limit, ask)
+}
+
+/// The same, with the count of those that ask at the moment.
+fn within_of<T: Send + 'static>(asking: &'static AtomicUsize, limit: Duration, ask: impl FnOnce() -> T + Send + 'static) -> Result<T, Late> {
     /// Those that are stuck are not joined by more and more.
     const MOST: usize = 4;
-    static ASKING: AtomicUsize = AtomicUsize::new(0);
-    struct Done;
+    struct Done(&'static AtomicUsize);
     impl Drop for Done {
         fn drop(&mut self) {
-            ASKING.fetch_sub(1, Ordering::Relaxed);
+            self.0.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    let before = ASKING.fetch_add(1, Ordering::Relaxed);
-    let done = Done;
+    let before = asking.fetch_add(1, Ordering::Relaxed);
+    let done = Done(asking);
     if before >= MOST {
         return Err(Late);
     }
@@ -844,16 +849,20 @@ mod tests {
 
     #[test]
     fn who_cannot_wait_is_not_held_up_and_the_stuck_do_not_pile_up() {
-        assert_eq!(within(LIMIT, || 7), Ok(7));
+        // Other tests ask at the same time, and would take places of one count for all.
+        static ASKING: AtomicUsize = AtomicUsize::new(0);
+        assert_eq!(within_of(&ASKING, LIMIT, || 7), Ok(7));
         let gates: Vec<Sender<()>> = (0..10)
             .map(|_| {
                 let (gate, opened) = channel::<()>();
-                assert_eq!(within(Duration::ZERO, move || opened.recv().is_ok()), Err(Late));
+                assert_eq!(within_of(&ASKING, Duration::ZERO, move || opened.recv().is_ok()), Err(Late));
                 gate
             })
             .collect();
         // Those past the most were never begun, so nobody holds the other end.
         assert_eq!(gates.iter().filter(|g| g.send(()).is_ok()).count(), 4);
+        // Their places are free again once they are done.
+        while within_of(&ASKING, LIMIT, || 7) != Ok(7) {}
         let (session, receiver) = start(&shell("echo up; read a; exec cat"));
         until(&receiver, &mut String::new(), "up");
         while session.running_within(&Question::within(LIMIT)) == Err(Late) {}
@@ -863,16 +872,61 @@ mod tests {
 
     #[test]
     fn what_runs_is_told_with_its_arguments_each_by_itself() {
-        let (session, receiver) = start(&shell(r#"echo up; read a; exec grep -e "a b" -e "" -e 'c"d\' -"#));
+        // As plain text, or the grep of a Mac refuses the last one and ends.
+        let (session, receiver) = start(&shell(r#"echo up; read a; exec grep -F -e "a b" -e "" -e 'c"d\' -"#));
         until(&receiver, &mut String::new(), "up");
         session.writer().write("\n");
-        let ask = || session.command_within(&Question::within(LIMIT));
-        let running = std::iter::repeat_with(ask).find_map(|r| r.ok().flatten().filter(|r| r.name == "grep")).unwrap();
-        assert_eq!(running.arguments.unwrap(), ["-e", "a b", "-e", "", "-e", "c\"d\\", "-"]);
+        let ask = || {
+            let ended = receiver.try_iter().find(|got| matches!(got, Got::Exited(_)));
+            assert!(ended.is_none(), "it ended before it was seen");
+            session.command_within(&Question::within(LIMIT))
+        };
+        // A Mac says the name first, and what it was started with a moment later.
+        let running = std::iter::repeat_with(ask).find_map(|r| r.ok().flatten().filter(|r| r.name == "grep" && r.arguments.is_some())).unwrap();
+        assert_eq!(running.arguments.unwrap(), ["-F", "-e", "a b", "-e", "", "-e", "c\"d\\", "-"]);
         assert_eq!(session.running_within(&Question::within(LIMIT)), Ok(Some("grep".into())));
         // A shell that waits is nothing at work here either.
-        let (session, _receiver) = start(&Spec { command: vec!["/bin/sh".into()], ..Spec::default() });
+        let (session, receiver) = start(&Spec { command: vec!["/bin/sh".into()], ..Spec::default() });
+        session.writer().write("echo re''ady\n");
+        until(&receiver, &mut String::new(), "ready");
         assert_eq!(session.command_within(&Question::within(LIMIT)), Ok(None));
+    }
+
+    /// Waits for what comes by itself. The limit is for a broken test.
+    fn soon(what: &str, mut is_so: impl FnMut() -> bool) {
+        let begun = std::time::Instant::now();
+        while !is_so() {
+            assert!(begun.elapsed() < LIMIT, "it never came to this: {what}");
+            thread::yield_now();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_last_of_a_pipe_is_at_work_after_the_first_has_ended() {
+        let (session, _receiver) = start(&Spec { command: ["bash", "--norc", "--noprofile", "-i"].map(String::from).into(), ..Spec::default() });
+        let is_gone = |pid: u32| rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid as i32).unwrap()).is_err();
+        session.writer().write("true | sleep 1000\r");
+        // The shell has heard of its end then, and the others go by its number still.
+        soon("the first of the pipe is gone", || session.foreground_pid().is_some_and(is_gone));
+        soon("the last has begun", || session.running().as_deref() == Some("sleep"));
+        assert_eq!(session.command_within(&Question::within(LIMIT)), Ok(Some(Running { name: "sleep".into(), arguments: Some(vec!["1000".into()]) })));
+        session.writer().write("\x03");
+        soon("the shell is in front", || session.foreground_pid() == session.pid());
+        assert_eq!(session.running(), None);
+    }
+
+    /// `top` belongs to the system there, which tells nobody else what it was started with.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_of_another_user_is_at_work_though_its_arguments_are_refused() {
+        let (session, _receiver) = start(&Spec { command: ["bash", "--norc", "--noprofile", "-i"].map(String::from).into(), ..Spec::default() });
+        session.writer().write("top\r");
+        soon("top is in front", || session.running().as_deref() == Some("top"));
+        assert_eq!(session.command_within(&Question::within(LIMIT)), Ok(Some(Running { name: "top".into(), arguments: None })));
+        session.writer().write("q");
+        soon("the shell is in front", || session.foreground_pid() == session.pid());
+        assert_eq!(session.running(), None);
     }
 
     #[test]

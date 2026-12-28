@@ -34,9 +34,11 @@ struct Place(PathBuf);
 
 impl Place {
     fn new(name: &str) -> Self {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../.local/test/k{}-{name}", std::process::id()));
-        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
-        Self(folder.parent().unwrap().canonicalize().unwrap().join(folder.file_name().unwrap()))
+        // Not by its real path, which can be longer, and that of a socket has to be short.
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+        let all = checkout.join(".local/test");
+        std::fs::create_dir_all(&all).unwrap();
+        Self(all.join(format!("k{}-{name}", std::process::id())))
     }
 
     fn words(&self) -> [PathBuf; 2] {
@@ -196,9 +198,9 @@ fn one_that_does_not_say_how_much_has_the_usual() {
 fn another_machine_holds_as_much() {
     let place = Place::new("far");
     let daemon = place.connect();
-    let (here, there) = std::os::unix::net::UnixStream::pair().unwrap();
-    let relaying = std::thread::spawn(move || ori_daemon::far::relay(&daemon, there.try_clone().unwrap(), there));
-    let far = ori_daemon::far::Far::on(here, |_| {}).unwrap();
+    let ((orders, asks), (hears, news)) = (std::io::pipe().unwrap(), std::io::pipe().unwrap());
+    let relaying = std::thread::spawn(move || ori_daemon::far::relay(&daemon, orders, news));
+    let far = ori_daemon::far::Far::over(hears, asks, |_| {}).unwrap();
     check(&left_and_taken(&far, &place, Some(LONG), false), 30_000, LONG);
     check(&left_and_taken(&far, &place, Some(LONG), true), 80_000, LONG);
     check(&left_and_taken(&far, &place, None, false), 30_000, USUAL);
@@ -249,10 +251,10 @@ fn a_state_that_is_longer_than_a_message_comes_whole() {
     const LINES: usize = 180_000;
     let place = Place::new("whole");
     let daemon = place.connect();
-    let (here, there) = std::os::unix::net::UnixStream::pair().unwrap();
+    let ((orders, asks), (hears, news)) = (std::io::pipe().unwrap(), std::io::pipe().unwrap());
     let begun = place.connect();
-    let relaying = std::thread::spawn(move || ori_daemon::far::relay(&begun, there.try_clone().unwrap(), there));
-    let far = ori_daemon::far::Far::on(here, |_| {}).unwrap();
+    let relaying = std::thread::spawn(move || ori_daemon::far::relay(&begun, orders, news));
+    let far = ori_daemon::far::Far::over(hears, asks, |_| {}).unwrap();
     for host in [&daemon as &dyn Host, &far] {
         let first = Pane::new(1_000_000);
         let script = r#"stty -echo; read x; seq 1 180000 | awk '{printf "\033[31m%06d\033[0m \033[1;32ma line\033[0m of text \033[38;5;200msuch as\033[0m programs print, \033[4msome\033[0m\n", $1}'; echo all; while read x; do echo got $x; done"#;

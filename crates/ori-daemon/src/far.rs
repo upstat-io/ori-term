@@ -14,8 +14,6 @@ use frames::{AHEAD, CREDIT, Frame, LANGUAGE, News, Order, begins, bytes, credit,
 use ori_pty::{Hear, HearOn, Host, Sink, Size, Source, Spec, State, Writer};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-#[cfg(unix)]
-use std::{net::Shutdown, os::unix::net::UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -89,36 +87,7 @@ fn plain(words: &str) -> String {
     words.chars().filter(|c| !c.is_control()).take(MOST).collect()
 }
 
-/// One end of a pair of sockets, whose other side hears when this lets go of it, though it is
-/// read here as well.
-#[cfg(unix)]
-struct End(UnixStream);
-
-#[cfg(unix)]
-impl Write for End {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.write(bytes)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
-}
-
-#[cfg(unix)]
-impl Drop for End {
-    fn drop(&mut self) {
-        let _ = self.0.shutdown(Shutdown::Write);
-    }
-}
-
 impl Far {
-    /// The same over a socket.
-    #[cfg(unix)]
-    pub fn on(line: UnixStream, said: impl Fn(Said) + Send + 'static) -> Result<Self> {
-        Self::over(line.try_clone()?, End(line), said)
-    }
-
     /// What stands at the other end is [`relay`]. `said` hears how it goes, on a thread.
     pub fn over(from: impl Read + Send + 'static, to: impl Write + Send + 'static, said: impl Fn(Said) + Send + 'static) -> Result<Self> {
         let link = Arc::new(Link { line: Writer::to(to)?, shells: Mutex::new(Some(HashMap::new())), last: AtomicU64::new(0), clears: OnceLock::new(), holds: OnceLock::new() });
@@ -453,16 +422,16 @@ impl Drop for Shell {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::io::pipe;
 
     /// All that a side is asked that greets so, by an app that says at once how much to hold and
     /// then once more.
     fn asked(holds: bool) -> Vec<Order> {
-        let (here, there) = UnixStream::pair().unwrap();
+        let ((mut from, asks), (hears, mut to)) = (pipe().unwrap(), pipe().unwrap());
         let (hello, greeted) = channel();
-        let far = Far::on(here, move |said| drop(hello.send(said))).unwrap();
+        let far = Far::over(hears, asks, move |said| drop(hello.send(said))).unwrap();
         let (shell, _) = far.shell(Order::Take { number: 7 }, |_| ()).unwrap();
         shell.hold(1);
-        let mut to = there.try_clone().unwrap();
         to.write_all(frames::BEGIN).unwrap();
         let mut greeting = serde_json::to_value(News::Hello { language: LANGUAGE, version: "0.8.0".into(), clears: false, holds }).unwrap();
         if !holds {
@@ -473,7 +442,7 @@ mod tests {
         assert!(matches!(greeted.recv().unwrap(), Said::Hello(_)));
         shell.hold(2);
         drop((shell, far));
-        let (mut from, mut all) = (there, Vec::new());
+        let mut all = Vec::new();
         while let Some((_, frame)) = next::<Order>(&mut from).unwrap() {
             if let Frame::Say(order, _) = frame {
                 all.push(order);
@@ -526,9 +495,8 @@ mod tests {
     /// Takes that shell up as an app does that takes parts or does not. Gives the state, and in how
     /// many messages it came.
     fn taken(state: Vec<u8>, parts: bool) -> (Vec<u8>, usize) {
-        let (here, there) = UnixStream::pair().unwrap();
-        let relaying = thread::spawn(move || relay(&Long(state), there.try_clone().unwrap(), there));
-        let (mut to, mut from) = (here.try_clone().unwrap(), here);
+        let ((orders, mut to), (mut from, news)) = (pipe().unwrap(), pipe().unwrap());
+        let relaying = thread::spawn(move || relay(&Long(state), orders, news));
         let mut hello = serde_json::to_value(Order::Hello { language: LANGUAGE, version: "0.8.0".into(), any_folder: true, parts }).unwrap();
         if !parts {
             // One of before does not even know the word.
@@ -567,6 +535,80 @@ mod tests {
         drop((to, from));
         let _ = relaying.join().unwrap();
         (all, messages)
+    }
+
+    /// Somebody else asks for each shell before the one who brings it has it in its hands.
+    struct Hasty {
+        asks: Mutex<Box<dyn Fn(u64) + Send>>,
+        left: Sender<()>,
+    }
+
+    struct Given(Sender<()>);
+
+    impl Source for Given {
+        fn writer(&self) -> Writer {
+            Silent.writer()
+        }
+        fn resize(&self, _: Size) -> Result<()> {
+            Ok(())
+        }
+        fn running(&self) -> Option<String> {
+            None
+        }
+        fn directory(&self) -> Option<PathBuf> {
+            None
+        }
+        fn number(&self) -> Option<u64> {
+            Some(7)
+        }
+        fn leave(self: Box<Self>, _: &mut dyn FnMut() -> Vec<u8>) -> bool {
+            self.0.send(()).is_ok()
+        }
+    }
+
+    impl Host for Hasty {
+        fn start(&self, _: &Spec, _: Size, hear: Hear) -> Result<Box<dyn Source>> {
+            drop(hear(Silent.writer()));
+            lock(&self.asks)(7);
+            Ok(Box::new(Given(self.left.clone())))
+        }
+        fn take(&self, number: u64, hear: HearOn) -> Result<Box<dyn Source>> {
+            let size = Size { rows: 24, columns: 80, width: 640, height: 384 };
+            drop(hear(State { bytes: b"", size, blank: false, redraws: false }, Silent.writer()));
+            lock(&self.asks)(number);
+            Ok(Box::new(Given(self.left.clone())))
+        }
+        fn yields(&self, wanted: Box<dyn Fn(u64) + Send>) {
+            *lock(&self.asks) = wanted;
+        }
+    }
+
+    #[test]
+    fn a_shell_that_is_asked_for_while_it_is_brought_is_given_up() {
+        let size = Size { rows: 24, columns: 80, width: 640, height: 384 };
+        let (left, gone) = channel();
+        let ((orders, mut to), (mut from, news)) = (pipe().unwrap(), pipe().unwrap());
+        let host = Hasty { asks: Mutex::new(Box::new(|_| ())), left };
+        let relaying = thread::spawn(move || relay(&host, orders, news));
+        to.write_all(&say(0, &Order::Hello { language: LANGUAGE, version: "0.8.0".into(), any_folder: true, parts: true }, &[]).unwrap()).unwrap();
+        assert!(begins(&mut from).unwrap());
+        // It is taken up again by the one that gave it up, and asked for once more.
+        for (shell, order) in [(1, Order::Start { spec: Spec::default(), size }), (2, Order::Take { number: 7 }), (3, Order::Take { number: 7 })] {
+            to.write_all(&say(shell, &order, &[]).unwrap()).unwrap();
+            to.write_all(&say(0, &Order::List, &[]).unwrap()).unwrap();
+            let mut over = false;
+            loop {
+                match next::<News>(&mut from).unwrap().unwrap() {
+                    (of, Frame::Say(News::Exited { code: 0 }, _)) => over |= of == shell,
+                    // What was asked for before this is done.
+                    (_, Frame::Say(News::Left { .. }, _)) => break,
+                    _ => {}
+                }
+            }
+            assert!(over && gone.try_recv().is_ok(), "{shell} is kept from who wants it");
+        }
+        drop((to, from));
+        let _ = relaying.join().unwrap();
     }
 
     #[test]
